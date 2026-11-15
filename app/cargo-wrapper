@@ -1,0 +1,7 @@
+#!/bin/sh
+# Wrapper do cargo que usa o toolchain GNU (roda neste sistema glibc)
+# O cargo padrão (.cargo/bin/cargo -> rustup) usa toolchain musl que não roda aqui.
+export RUSTUP_HOME=/home/samuteg/.cache/opencode/nexus-tools/rustup
+export CARGO_HOME=/home/samuteg/.cache/opencode/nexus-tools/cargo
+export PATH="/etc/custom-bin:$PATH"
+exec /home/samuteg/.cache/opencode/nexus-tools/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo "$@"

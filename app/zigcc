@@ -1,0 +1,9 @@
+#!/bin/sh
+filtered=""
+for arg in "$@"; do
+    case "$arg" in
+        -m64|-m32|-pthread) ;;
+        *) filtered="$filtered $arg" ;;
+    esac
+done
+exec /home/samuteg/.cache/opencode/nexus-tools/zig-x86_64-linux-0.15.2/zig cc -target x86_64-linux-gnu $filtered

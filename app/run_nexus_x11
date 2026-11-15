@@ -1,0 +1,6 @@
+#!/bin/sh
+# Run NEXUS with the X11 backend. winit 0.30 selects Wayland whenever
+# WAYLAND_DISPLAY is set, so hide it for this process only.
+unset WAYLAND_DISPLAY
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "$DIR/target/debug/nexus" "$@"

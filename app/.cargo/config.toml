@@ -1,0 +1,12 @@
+# Link against the system libc so the window backend can dlopen libX11 /
+# libwayland-client at runtime.
+#
+# Two configurations were broken before this file was trimmed:
+#   * the default (fully static musl) cannot dlopen at all, so winit aborts with
+#     `Dynamic loading not supported`;
+#   * `-C prefer-dynamic` makes rustc fall back to static linking on musl again,
+#     and pairing it with `-crt-static`/`-Bdynamic` produced binaries that failed
+#     to relocate with `symbol not found: rust_eh_personality`.
+# Disabling `crt-static` on its own is what produces a working dynamic binary.
+[build]
+rustflags = ["-C", "target-feature=-crt-static"]

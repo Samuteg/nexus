@@ -1,0 +1,8 @@
+#!/bin/sh
+# Project-level cargo wrapper for NEXUS.
+#
+# It used to point at a GNU toolchain under ~/.cache/opencode/nexus-tools,
+# which cannot run on this Alpine/musl machine (the gnu rustc needs glibc).
+# Plain `cargo` now works both here and inside Craft Anything's sandbox
+# (where it is forwarded to the host), so just use it.
+exec cargo "$@"

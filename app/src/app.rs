@@ -1,0 +1,2379 @@
+use crate::index::{self, Backlink, Index, IndexMsg, SearchHit};
+use crate::markdown::{self, MdBlock};
+use crate::save_queue::{SaveJob, SaveOutcome, SaveWorker};
+use crate::settings::{self, Settings, ThemeMode, WorkspaceState};
+use crate::theme::{self, Palette};
+use crate::vault::{self, recovery_key, today_key, Vault};
+use egui::Context;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant, SystemTime};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Welcome,
+    Workspace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sidebar {
+    Files,
+    Search,
+    Favorites,
+    Tags,
+    Today,
+    Tasks,
+}
+
+impl Sidebar {
+    pub fn key(self) -> &'static str {
+        match self {
+            Sidebar::Files => "files",
+            Sidebar::Search => "search",
+            Sidebar::Favorites => "favorites",
+            Sidebar::Tags => "tags",
+            Sidebar::Today => "today",
+            Sidebar::Tasks => "tasks",
+        }
+    }
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "search" => Sidebar::Search,
+            "favorites" => Sidebar::Favorites,
+            "tags" => Sidebar::Tags,
+            "today" => Sidebar::Today,
+            "tasks" => Sidebar::Tasks,
+            _ => Sidebar::Files,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    Edit,
+    Read,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveState {
+    Saved,
+    Dirty,
+    Saving,
+    Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub detail: Option<String>,
+    pub kind: ToastKind,
+    pub at: Instant,
+}
+
+/// Parsed reader blocks for the open note.
+///
+/// The reader is rebuilt every frame, and parsing a whole note allocates a fresh
+/// block tree each time. This keeps the last result keyed by note path and a
+/// digest of the text, so scrolling costs nothing and typing reparses once.
+#[derive(Default)]
+pub struct ReaderCache {
+    rel: String,
+    digest: u64,
+    blocks: Rc<Vec<(usize, MdBlock)>>,
+}
+
+impl ReaderCache {
+    pub fn blocks(&mut self, rel: &str, text: &str) -> Rc<Vec<(usize, MdBlock)>> {
+        let digest = digest_of(text);
+        if self.rel != rel || self.digest != digest {
+            let (_, end) = markdown::parse_frontmatter(text);
+            self.blocks = Rc::new(markdown::parse_blocks(text, end));
+            self.rel = rel.to_string();
+            self.digest = digest;
+        }
+        Rc::clone(&self.blocks)
+    }
+}
+
+fn digest_of(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub struct Tab {
+    pub rel: String,
+    pub text: String,
+    pub saved_text: String,
+    pub mode: ViewMode,
+    pub change_at: Option<Instant>,
+    pub last_recovery: Option<Instant>,
+    pub disk_mtime: Option<SystemTime>,
+    pub scroll_to_line: Option<usize>,
+    pub recovery: Option<String>,
+    pub external: Option<String>,
+    pub error: Option<String>,
+    /// Text already handed to the save worker and not yet confirmed on disk.
+    /// `None` means no write is in flight for this note.
+    pub pending_save: Option<String>,
+    /// Show a toast once the in-flight save completes (manual saves only).
+    pub announce_save: bool,
+    /// Cached counts for the status bar. Recomputed only when the text changes.
+    pub counts: (usize, usize),
+    counts_text: String,
+}
+
+impl Tab {
+    pub fn dirty(&self) -> bool {
+        self.text != self.saved_text
+    }
+
+    pub fn title(&self) -> String {
+        self.rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(&self.rel)
+            .trim_end_matches(".md")
+            .trim_end_matches(".markdown")
+            .to_string()
+    }
+
+    /// Recomputes the cached counts when the text differs from what was
+    /// counted. Returns `true` when the label changed.
+    pub fn refresh_counts(&mut self) -> bool {
+        let counts = (
+            crate::markdown::word_count(&self.text),
+            crate::markdown::char_count(&self.text),
+        );
+        if counts == self.counts {
+            return false;
+        }
+        self.counts = counts;
+        self.counts_text = format!("{} palavras · {} caracteres", counts.0, counts.1);
+        true
+    }
+
+    pub fn counts_label(&self) -> &str {
+        &self.counts_text
+    }
+
+    /// Replaces the tab text and refreshes cached counts. Returns `true` when
+    /// the label changed.
+    #[allow(dead_code)]
+    pub fn set_text(&mut self, text: String) -> bool {
+        self.text = text;
+        self.refresh_counts()
+    }
+
+    #[allow(dead_code)]
+    pub fn new(rel: &str, content: String, demo: bool) -> Self {
+        let counts = (
+            crate::markdown::word_count(&content),
+            crate::markdown::char_count(&content),
+        );
+        Self {
+            rel: rel.to_string(),
+            text: content.clone(),
+            saved_text: content,
+            mode: if demo { ViewMode::Read } else { ViewMode::Edit },
+            change_at: None,
+            last_recovery: None,
+            disk_mtime: None,
+            scroll_to_line: None,
+            recovery: None,
+            external: None,
+            error: None,
+            pending_save: None,
+            announce_save: false,
+            counts,
+            counts_text: format!("{} palavras · {} caracteres", counts.0, counts.1),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Dialog {
+    Rename {
+        rel: String,
+        is_dir: bool,
+        value: String,
+    },
+    NewFolder {
+        parent: String,
+        value: String,
+    },
+    NewNote {
+        parent: String,
+        value: String,
+    },
+    Trash {
+        rel: String,
+        is_dir: bool,
+    },
+    Move {
+        rel: String,
+        is_dir: bool,
+        destination: String,
+    },
+    Link {
+        target: String,
+        from: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrowserMode {
+    Open,
+    Import,
+    Create,
+}
+
+pub struct BrowserState {
+    pub path: PathBuf,
+    pub entries: Vec<PathBuf>,
+    pub error: Option<String>,
+    pub mode: BrowserMode,
+    pub name: String,
+    pub typed_path: String,
+    pub selected: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Connections {
+    pub rel: String,
+    pub backlinks: Vec<Backlink>,
+    pub outgoing: Vec<(String, Option<String>)>,
+    pub related: Vec<(String, usize)>,
+    pub built_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    NewNote,
+    NewFolder,
+    DailyNote,
+    Search,
+    ToggleTheme,
+    ToggleMode,
+    Settings,
+    Save,
+    CloseTab,
+    Home,
+    Reindex,
+    ToggleSidebar,
+    ToggleRight,
+    NextTab,
+    PrevTab,
+}
+
+#[derive(Clone, Debug)]
+pub struct TaskItem {
+    pub rel: String,
+    pub note_title: String,
+    pub line: usize,
+    pub done: bool,
+    pub text: String,
+}
+
+/// The application shell. Feature modules (vault, index, markdown, settings, theme)
+/// stay independent from the screens, so later phases (graph, canvas, sync, AI)
+/// can plug into the same core without a rewrite.
+pub struct NexusApp {
+    pub settings: Settings,
+    pub palette: Palette,
+    pub screen: Screen,
+    pub vault: Option<Vault>,
+    pub tabs: Vec<Tab>,
+    pub active: Option<usize>,
+    pub sidebar: Sidebar,
+    pub left_open: bool,
+    pub right_open: bool,
+    pub left_width: f32,
+    pub right_width: f32,
+    pub expanded: HashSet<String>,
+    pub selected_dir: String,
+    pub favorites: Vec<String>,
+    pub recent_notes: Vec<String>,
+    pub index: Option<Index>,
+    pub index_rx: Option<Receiver<IndexMsg>>,
+    pub index_progress: (usize, usize),
+    pub save_state: SaveState,
+    /// Background writer. `None` only after [`NexusApp::flush_dirty`] shuts it down.
+    pub saver: Option<SaveWorker>,
+    pub connections: Option<Connections>,
+    pub connections_due: Option<Instant>,
+    pub search_query: String,
+    pub search_results: Vec<SearchHit>,
+    pub search_last: String,
+    pub search_focus: bool,
+    pub search_due: Option<Instant>,
+    pub browser: Option<BrowserState>,
+    pub show_settings: bool,
+    pub settings_tab: usize,
+    pub palette_open: bool,
+    pub palette_query: String,
+    pub palette_sel: usize,
+    pub palette_focus: bool,
+    pub dialog: Option<Dialog>,
+    pub toast: Option<Toast>,
+    pub history: Vec<String>,
+    pub history_pos: usize,
+    pub textures: HashMap<String, egui::TextureHandle>,
+    pub context_menu: Option<(String, bool)>,
+    pub tasks: Vec<TaskItem>,
+    pub tasks_stamp: Option<Instant>,
+    pub tasks_show_done: bool,
+    pub demo_vault: bool,
+    pub shot: Option<PathBuf>,
+    pub settings_dirty: bool,
+    pub settings_save_at: Option<Instant>,
+    pub last_scan: Instant,
+    pub last_focus: bool,
+    pub last_external_check: Instant,
+    pub reader_font_size: f32,
+    pub now_label: String,
+    pub reader_cache: ReaderCache,
+    /// When the in-memory index last changed; drives periodic persistence.
+    pub index_dirty_at: Option<Instant>,
+}
+
+impl NexusApp {
+    pub fn new(settings: Settings, shot: Option<PathBuf>) -> Self {
+        let palette = Palette::new(settings.theme, settings.accent);
+        let sidebar = Sidebar::Files;
+        let mut app = Self {
+            settings,
+            palette,
+            screen: Screen::Welcome,
+            vault: None,
+            tabs: Vec::new(),
+            active: None,
+            sidebar,
+            left_open: true,
+            right_open: true,
+            left_width: 272.0,
+            right_width: 288.0,
+            expanded: HashSet::new(),
+            selected_dir: String::new(),
+            favorites: Vec::new(),
+            recent_notes: Vec::new(),
+            index: None,
+            index_rx: None,
+            index_progress: (0, 0),
+            save_state: SaveState::Saved,
+            saver: Some(SaveWorker::spawn()),
+            connections: None,
+            connections_due: None,
+            search_query: String::new(),
+            search_results: Vec::new(),
+            search_last: String::new(),
+            search_focus: false,
+            search_due: None,
+            browser: None,
+            show_settings: false,
+            settings_tab: 0,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_sel: 0,
+            palette_focus: false,
+            dialog: None,
+            toast: None,
+            history: Vec::new(),
+            history_pos: 0,
+            textures: HashMap::new(),
+            context_menu: None,
+            tasks: Vec::new(),
+            tasks_stamp: None,
+            tasks_show_done: false,
+            demo_vault: false,
+            shot,
+            settings_dirty: false,
+            settings_save_at: None,
+            last_scan: Instant::now(),
+            last_focus: true,
+            last_external_check: Instant::now(),
+            reader_font_size: 0.0,
+            now_label: String::new(),
+            reader_cache: ReaderCache::default(),
+            index_dirty_at: None,
+        };
+        app.reader_font_size = app.settings.reading_size;
+
+        if let Some(last) = app.settings.last_vault.clone() {
+            let path = PathBuf::from(last);
+            if path.is_dir() {
+                app.open_vault(path);
+            }
+        }
+        if app.shot.is_some() && app.screen == Screen::Welcome {
+            // The automatic picture needs the real workspace in view. If the person
+            // never chose a vault here, open a safe sample vault in the app data folder.
+            let demo = app.demo_vault_path();
+            if vault::seed_new_vault_if_empty(&demo).is_ok() {
+                app.demo_vault = true;
+                app.open_vault(demo);
+                if let Some(tab) = app.tabs.first_mut() {
+                    tab.mode = ViewMode::Read;
+                }
+                app.expanded.insert("Projetos".to_string());
+                app.expanded.insert("Referências".to_string());
+            }
+        }
+        app
+    }
+
+    pub fn demo_vault_path(&self) -> PathBuf {
+        settings::data_dir().join("vault-de-exemplo")
+    }
+
+    pub fn show_toast(&mut self, kind: ToastKind, text: impl Into<String>, detail: Option<String>) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            detail,
+            kind,
+            at: Instant::now(),
+        });
+    }
+
+    pub fn mark_settings_dirty(&mut self) {
+        self.settings_dirty = true;
+        self.settings_save_at = Some(Instant::now());
+    }
+
+    /// True while something on screen still needs frames: pending saves, the
+    /// indexer, the search debounce, a fading toast, or a task refresh. Without
+    /// this the UI freezes on its last frame until the next input event.
+    pub fn needs_animation(&self) -> bool {
+        self.settings_dirty
+            || self.index_rx.is_some()
+            || self.search_due.is_some()
+            || self.tasks_stamp.is_some()
+            || self.connections_due.is_some()
+            || self.toast.is_some()
+            || self
+                .tabs
+                .iter()
+                .any(|t| t.dirty() || t.pending_save.is_some())
+    }
+
+    /// A dialog or the command palette owns the keyboard.
+    pub fn shortcuts_blocked(&self) -> bool {
+        self.dialog.is_some() || self.palette_open
+    }
+
+    /// Durable pass for shutdown: unlike autosave, this queues every pending note,
+    /// asks for an fsync, and waits for the worker to finish before returning.
+    pub fn flush_dirty(&mut self) {
+        let Some(saver) = self.saver.take() else {
+            return;
+        };
+        let Some(root) = self.vault.as_ref().map(|vault| vault.root.clone()) else {
+            return;
+        };
+        for tab in &self.tabs {
+            if tab.dirty() || tab.pending_save.is_some() {
+                saver.submit(SaveJob {
+                    root: root.clone(),
+                    rel: tab.rel.clone(),
+                    text: tab.text.clone(),
+                    sync: true,
+                });
+            }
+        }
+        for outcome in saver.shutdown() {
+            self.apply_save_outcome(outcome);
+        }
+    }
+
+    pub fn sync_theme(&mut self, ctx: &Context) {
+        self.palette = Palette::new(self.settings.theme, self.settings.accent);
+        theme::apply(ctx, &self.settings);
+    }
+
+    pub fn vault_root(&self) -> Option<PathBuf> {
+        self.vault.as_ref().map(|v| v.root.clone())
+    }
+
+    // ---------------------------------------------------------------- vaults
+
+    pub fn open_vault(&mut self, path: PathBuf) {
+        match Vault::open(path) {
+            Ok(v) => {
+                // Demo mode belongs to the sample vault, not to the session: opening
+                // any other folder must clear it, otherwise real vaults inherit the
+                // demo's read-only mode and never persist their workspace.
+                let demo = same_path(&v.root, &self.demo_vault_path());
+                self.demo_vault = demo;
+                if !demo {
+                    self.settings.touch_recent(&v.root);
+                }
+                let ws = if demo {
+                    WorkspaceState::default()
+                } else {
+                    self.settings.workspace(&v.root)
+                };
+                let fresh = ws.sidebar.is_empty();
+                self.expanded = ws.expanded.iter().cloned().collect();
+                for node in &v.tree {
+                    if node.is_dir {
+                        self.expanded.insert(node.rel.clone());
+                    }
+                }
+                self.favorites = ws.favorites.clone();
+                self.recent_notes = ws.recent_notes.clone();
+                self.sidebar = Sidebar::from_key(&ws.sidebar);
+                self.left_open = if fresh { true } else { ws.left_open };
+                self.right_open = if fresh { true } else { ws.right_open };
+                self.vault = Some(v);
+                self.screen = Screen::Workspace;
+                self.tabs.clear();
+                self.active = None;
+                self.history.clear();
+                self.history_pos = 0;
+                self.selected_dir = String::new();
+                self.connections = None;
+                self.connections_due = None;
+                self.textures.clear();
+                self.start_index();
+                if !demo {
+                    self.mark_settings_dirty();
+                    self.settings.save();
+                }
+
+                let root = self.vault_root();
+                let last = if demo {
+                    Some("Bem-vindo ao NEXUS.md".to_string())
+                } else {
+                    ws.last_note.filter(|rel| {
+                        root.as_ref()
+                            .map(|r| r.join(rel).is_file())
+                            .unwrap_or(false)
+                    })
+                };
+                if let Some(rel) = last {
+                    self.open_note(&rel);
+                }
+                if let Some(tab) = self.tabs.first_mut() {
+                    tab.mode = if demo || ws.read_mode {
+                        ViewMode::Read
+                    } else {
+                        ViewMode::Edit
+                    };
+                }
+            }
+            Err(err) => {
+                self.show_toast(
+                    ToastKind::Error,
+                    "Não foi possível abrir a pasta",
+                    Some(err),
+                );
+            }
+        }
+    }
+
+    pub fn create_vault(&mut self, parent: &Path, name: &str) {
+        let clean = name.trim();
+        if clean.is_empty() {
+            self.show_toast(
+                ToastKind::Error,
+                "Dê um nome ao vault",
+                Some("O nome vira o nome da pasta no seu computador.".into()),
+            );
+            return;
+        }
+        let mut folder = parent.join(clean);
+        let mut n = 1;
+        while folder.exists() {
+            folder = parent.join(format!("{clean} {n}"));
+            n += 1;
+        }
+        // Test write access before creating vault structure.
+        if fs::create_dir_all(&folder).is_err() {
+            self.show_toast(
+                ToastKind::Error,
+                "Não foi possível criar o vault",
+                Some("A pasta escolhida não permite escrita. Escolha outro local.".into()),
+            );
+            return;
+        }
+        // Clean up test directory since seed_new_vault will recreate it.
+        let _ = fs::remove_dir_all(&folder);
+        match vault::seed_new_vault(&folder) {
+            Ok(()) => {
+                self.open_vault(folder);
+                self.show_toast(
+                    ToastKind::Success,
+                    "Vault criado",
+                    Some("As notas são arquivos Markdown comuns na pasta escolhida.".into()),
+                );
+            }
+            Err(err) => self.show_toast(
+                ToastKind::Error,
+                "Não foi possível criar o vault",
+                Some(err),
+            ),
+        }
+    }
+
+    pub fn remember_workspace(&mut self) {
+        if self.demo_vault {
+            return;
+        }
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let root = vault.root.clone();
+        let mut expanded: Vec<String> = self.expanded.iter().cloned().collect();
+        expanded.sort();
+        let last_note = self
+            .active
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| t.rel.clone());
+        let ws = WorkspaceState {
+            last_note,
+            expanded,
+            favorites: self.favorites.clone(),
+            recent_notes: self.recent_notes.clone(),
+            sidebar: self.sidebar.key().to_string(),
+            left_open: self.left_open,
+            right_open: self.right_open,
+            read_mode: self
+                .active
+                .and_then(|i| self.tabs.get(i))
+                .map(|t| t.mode == ViewMode::Read)
+                .unwrap_or(false),
+        };
+        let key = root.to_string_lossy().to_string();
+        // Only a real change deserves a settings write; otherwise every autosave
+        // rewrites settings.json while the person is typing.
+        if self.settings.vaults.get(&key) == Some(&ws) {
+            return;
+        }
+        self.settings.vaults.insert(key, ws);
+        self.mark_settings_dirty();
+    }
+
+    // ---------------------------------------------------------------- index
+
+    pub fn start_index(&mut self) {
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        // Prefer a persisted snapshot: it skips the full scan on relaunch.
+        if let Some(snap) = index::load_index(&vault.root) {
+            let mut idx = snap.into_index();
+            // Revalidate against the filesystem: entries that no longer exist
+            // are dropped, and changed files are re-read incrementally.
+            idx.sync_from_vault(vault);
+            self.index = Some(idx);
+            self.index_progress = (0, 0);
+            self.tasks_stamp = None;
+            self.refresh_connections(true);
+            self.search_last.clear();
+            return;
+        }
+        let rels = index::collect_note_rels(vault);
+        self.index_progress = (0, rels.len());
+        self.index = None;
+        self.index_rx = Some(index::spawn_build(vault.root.clone(), rels));
+        self.tasks_stamp = None;
+    }
+
+    pub fn poll_index(&mut self) {
+        let mut done = None;
+        if let Some(rx) = &self.index_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    IndexMsg::Progress { done: d, total } => self.index_progress = (d, total),
+                    IndexMsg::Done(idx) => done = Some(idx),
+                }
+            }
+        }
+        if let Some(idx) = done {
+            if let Some(vault) = self.vault.as_ref() {
+                let _ = index::save_index(&idx, &vault.root);
+            }
+            self.index = Some(idx);
+            self.index_rx = None;
+            self.tasks_stamp = None;
+            self.refresh_connections(true);
+            self.search_last.clear();
+        } else if let Some(idx) = self.index.as_ref() {
+            // Persist periodically when the in-memory index has been edited.
+            if idx
+                .index_dirty_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(30))
+            {
+                if let Some(vault) = self.vault.as_ref() {
+                    let _ = index::save_index(idx, &vault.root);
+                    self.index.as_mut().map(|i| i.index_dirty_at = None);
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- tabs
+
+    pub fn open_note(&mut self, rel: &str) {
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let content = match vault.load(rel) {
+            Ok(c) => c,
+            Err(err) => {
+                self.show_toast(ToastKind::Error, "Não foi possível ler a nota", Some(err));
+                return;
+            }
+        };
+        let mtime = settings::mtime_of(&vault.root.join(rel));
+        if let Some(pos) = self.tabs.iter().position(|t| t.rel == rel) {
+            self.active = Some(pos);
+            self.push_history(rel);
+            self.refresh_connections(true);
+            self.save_state = if self.tabs[pos].dirty() {
+                SaveState::Dirty
+            } else {
+                SaveState::Saved
+            };
+            return;
+        }
+        let counts = (
+            crate::markdown::word_count(&content),
+            crate::markdown::char_count(&content),
+        );
+        let tab = Tab {
+            rel: rel.to_string(),
+            text: content.clone(),
+            saved_text: content.clone(),
+            mode: if self.demo_vault {
+                ViewMode::Read
+            } else {
+                ViewMode::Edit
+            },
+            change_at: None,
+            last_recovery: None,
+            disk_mtime: mtime,
+            scroll_to_line: None,
+            recovery: None,
+            external: None,
+            error: None,
+            pending_save: None,
+            announce_save: false,
+            counts,
+            counts_text: format!("{} palavras · {} caracteres", counts.0, counts.1),
+        };
+        self.tabs.push(tab);
+        let pos = self.tabs.len() - 1;
+        self.active = Some(pos);
+        self.push_history(rel);
+        self.recent_notes.retain(|r| r != rel);
+        self.recent_notes.insert(0, rel.to_string());
+        self.recent_notes.truncate(12);
+        self.save_state = SaveState::Saved;
+        self.check_recovery(pos);
+        self.refresh_connections(true);
+        self.remember_workspace();
+    }
+
+    pub fn open_note_at(&mut self, rel: &str, line: usize) {
+        self.open_note(rel);
+        if let Some(i) = self.active {
+            self.tabs[i].scroll_to_line = Some(line);
+        }
+    }
+
+    fn push_history(&mut self, rel: &str) {
+        if self
+            .history
+            .get(self.history_pos)
+            .map(|s| s == rel)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.history.truncate(self.history_pos + 1);
+        self.history.push(rel.to_string());
+        self.history_pos = self.history.len().saturating_sub(1);
+        if self.history.len() > 80 {
+            self.history.remove(0);
+            self.history_pos = self.history_pos.saturating_sub(1);
+        }
+    }
+
+    pub fn go_back(&mut self) {
+        if self.history_pos > 0 {
+            self.history_pos -= 1;
+            if let Some(rel) = self.history.get(self.history_pos).cloned() {
+                self.open_note_no_history(&rel);
+            }
+        }
+    }
+
+    pub fn go_forward(&mut self) {
+        if self.history_pos + 1 < self.history.len() {
+            self.history_pos += 1;
+            if let Some(rel) = self.history.get(self.history_pos).cloned() {
+                self.open_note_no_history(&rel);
+            }
+        }
+    }
+
+    fn open_note_no_history(&mut self, rel: &str) {
+        if let Some(pos) = self.tabs.iter().position(|t| t.rel == rel) {
+            self.active = Some(pos);
+            self.refresh_connections(true);
+        } else {
+            self.open_note(rel);
+        }
+    }
+
+    pub fn close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[idx].dirty() {
+            // Save first, and only close if save succeeded
+            let rel = self.tabs[idx].rel.clone();
+            let Some(vault) = self.vault.as_ref() else {
+                return;
+            };
+            let text = self.tabs[idx].text.clone();
+            if let Err(err) = vault.save(&rel, &text) {
+                // Don't close the tab on save failure; show error instead
+                let err = err.to_string();
+                self.tabs[idx].error = Some(err.clone());
+                if Some(idx) == self.active {
+                    self.save_state = SaveState::Error(err);
+                }
+                self.show_toast(
+                    ToastKind::Error,
+                    "Falha ao salvar — aba mantida aberta",
+                    None,
+                );
+                return;
+            }
+            // Save succeeded, update tab state
+            let mtime = settings::mtime_of(&vault.root.join(&rel));
+            let app_folder = vault.root.join(vault::APP_FOLDER);
+            let tab = &mut self.tabs[idx];
+            tab.saved_text = text.clone();
+            tab.disk_mtime = mtime;
+            tab.error = None;
+            tab.change_at = None;
+            let _ = std::fs::remove_file(
+                app_folder
+                    .join("recovery")
+                    .join(format!("{}.md", recovery_key(&rel))),
+            );
+            if Some(idx) == self.active {
+                self.save_state = SaveState::Saved;
+            }
+            if let Some(index) = self.index.as_mut() {
+                index.upsert(&rel, &text);
+            }
+            self.refresh_connections(false);
+            self.tasks_stamp = None;
+        }
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            self.active = None;
+            self.save_state = SaveState::Saved;
+        } else if let Some(active) = self.active {
+            if active >= self.tabs.len() {
+                self.active = Some(self.tabs.len() - 1);
+            } else if active > idx {
+                self.active = Some(active - 1);
+            }
+            self.save_state = self
+                .active
+                .and_then(|i| self.tabs.get(i))
+                .map(|t| {
+                    if t.dirty() {
+                        SaveState::Dirty
+                    } else {
+                        SaveState::Saved
+                    }
+                })
+                .unwrap_or(SaveState::Saved);
+        }
+        self.refresh_connections(true);
+        self.remember_workspace();
+    }
+
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.active.and_then(|i| self.tabs.get(i))
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        let i = self.active?;
+        self.tabs.get_mut(i)
+    }
+
+    pub fn toggle_mode(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.mode = if tab.mode == ViewMode::Read {
+                ViewMode::Edit
+            } else {
+                ViewMode::Read
+            };
+        }
+        self.remember_workspace();
+    }
+
+    pub fn save_tab(&mut self, idx: usize, announce: bool) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let rel = self.tabs[idx].rel.clone();
+        let Some(root) = self.vault.as_ref().map(|vault| vault.root.clone()) else {
+            return;
+        };
+        let text = self.tabs[idx].text.clone();
+        // The same text is already queued: nothing to do. Without this the
+        // autosave timer would enqueue a duplicate job on every frame.
+        if self.tabs[idx].pending_save.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        let Some(saver) = self.saver.as_ref() else {
+            return;
+        };
+        saver.submit(SaveJob {
+            root,
+            rel,
+            text: text.clone(),
+            sync: false,
+        });
+        let tab = &mut self.tabs[idx];
+        tab.pending_save = Some(text);
+        tab.announce_save |= announce;
+        if Some(idx) == self.active {
+            self.save_state = SaveState::Saving;
+        }
+    }
+
+    /// Applies finished background writes. Called once per frame.
+    pub fn poll_saves(&mut self) {
+        let Some(saver) = self.saver.as_ref() else {
+            return;
+        };
+        for outcome in saver.drain() {
+            self.apply_save_outcome(outcome);
+        }
+    }
+
+    fn apply_save_outcome(&mut self, outcome: SaveOutcome) {
+        // The tab may have been closed or trashed while the write was in flight.
+        let Some(idx) = self.tabs.iter().position(|tab| tab.rel == outcome.rel) else {
+            return;
+        };
+        let confirmed = self.tabs[idx].pending_save.as_deref() == Some(outcome.text.as_str());
+        match outcome.result {
+            Ok(mtime) => {
+                let tab = &mut self.tabs[idx];
+                // `saved_text` mirrors the disk, which may already be behind the
+                // editor: the person can keep typing during the write.
+                tab.saved_text = outcome.text.clone();
+                tab.disk_mtime = mtime;
+                tab.error = None;
+                if confirmed {
+                    tab.pending_save = None;
+                }
+                let fully_saved = tab.text == outcome.text;
+                let announce = fully_saved && tab.announce_save;
+                if fully_saved {
+                    tab.announce_save = false;
+                }
+                if fully_saved {
+                    if let Some(index) = self.index.as_mut() {
+                        index.upsert(&outcome.rel, &outcome.text);
+                    }
+                    if let Some(vault) = self.vault.as_ref() {
+                        let _ = std::fs::remove_file(
+                            vault
+                                .root
+                                .join(vault::APP_FOLDER)
+                                .join("recovery")
+                                .join(format!("{}.md", recovery_key(&outcome.rel))),
+                        );
+                    }
+                    // Links depend on the text and are expensive to rebuild;
+                    // debounce instead of paying that cost on every write.
+                    self.connections_due = Some(Instant::now());
+                    self.tasks_stamp = None;
+                    if Some(idx) == self.active {
+                        self.save_state = SaveState::Saved;
+                    }
+                }
+                if announce {
+                    self.show_toast(ToastKind::Success, "Nota salva", Some(outcome.rel));
+                }
+            }
+            Err(err) => {
+                let tab = &mut self.tabs[idx];
+                tab.error = Some(err.clone());
+                // Retry only on the next edit or an explicit save: leaving
+                // `change_at` set would retry a read-only vault every frame.
+                tab.change_at = None;
+                if confirmed {
+                    tab.pending_save = None;
+                }
+                if Some(idx) == self.active {
+                    self.save_state = SaveState::Error(err.clone());
+                }
+                self.show_toast(ToastKind::Error, "Falha ao salvar", Some(err));
+            }
+        }
+        self.remember_workspace();
+    }
+
+    /// Forgets queued writes for `rel` (or for a folder and its children) and
+    /// makes the worker drop them. Used before trashing or renaming.
+    fn cancel_pending_saves(&mut self, rel: &str) {
+        let prefix = format!("{}/", rel);
+        let Some(root) = self.vault.as_ref().map(|vault| vault.root.clone()) else {
+            return;
+        };
+        for tab in &mut self.tabs {
+            if tab.rel == rel || tab.rel.starts_with(&prefix) {
+                tab.pending_save = None;
+                if let Some(saver) = self.saver.as_ref() {
+                    saver.cancel(&root, &tab.rel);
+                }
+            }
+        }
+    }
+
+    pub fn save_active(&mut self, announce: bool) {
+        if let Some(i) = self.active {
+            self.save_tab(i, announce);
+        }
+    }
+
+    pub fn mark_changed(&mut self, idx: usize) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.change_at = Some(Instant::now());
+            if Some(idx) == self.active {
+                self.save_state = SaveState::Dirty;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- files
+
+    pub fn create_note(&mut self, parent: &str, name: &str) {
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        match vault.create_note(parent, name) {
+            Ok(rel) => {
+                self.expanded.insert(parent.to_string());
+                // Add to index immediately
+                if let Some(vault) = self.vault.as_ref() {
+                    let path = vault.root.join(&rel);
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        if let Some(index) = self.index.as_mut() {
+                            index.upsert(&rel, &text);
+                        }
+                    }
+                }
+                self.open_note(&rel);
+                self.show_toast(ToastKind::Success, "Nota criada", Some(rel.clone()));
+                self.remember_workspace();
+            }
+            Err(err) => {
+                self.show_toast(ToastKind::Error, "Não foi possível criar a nota", Some(err))
+            }
+        }
+    }
+
+    pub fn create_folder(&mut self, parent: &str, name: &str) {
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        match vault.create_folder(parent, name) {
+            Ok(rel) => {
+                self.expanded.insert(parent.to_string());
+                self.expanded.insert(rel.clone());
+                self.selected_dir = rel.clone();
+                self.show_toast(ToastKind::Success, "Pasta criada", Some(rel));
+                self.remember_workspace();
+            }
+            Err(err) => self.show_toast(
+                ToastKind::Error,
+                "Não foi possível criar a pasta",
+                Some(err),
+            ),
+        }
+    }
+
+    pub fn rename_item(&mut self, rel: &str, new_name: &str) {
+        // A queued write for the old path would recreate the note after the
+        // rename, so cancel it first and flush the affected tabs afterwards.
+        self.cancel_pending_saves(rel);
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        match vault.rename(rel, new_name) {
+            Ok(new_rel) => {
+                if rel != new_rel {
+                    // Update tabs with prefix matching for folders
+                    for tab in self.tabs.iter_mut() {
+                        if tab.rel == rel {
+                            tab.rel = new_rel.clone();
+                        } else if tab.rel.starts_with(&format!("{}/", rel)) {
+                            tab.rel = format!("{}/{}", new_rel, &tab.rel[rel.len() + 1..]);
+                        }
+                    }
+                    if let Some(index) = self.index.as_mut() {
+                        index.rename_prefix(rel, &new_rel);
+                    }
+                    for fav in self.favorites.iter_mut() {
+                        if *fav == rel {
+                            *fav = new_rel.clone();
+                        } else if fav.starts_with(&format!("{}/", rel)) {
+                            *fav = format!("{}/{}", new_rel, &fav[rel.len() + 1..]);
+                        }
+                    }
+                    for recent in self.recent_notes.iter_mut() {
+                        if *recent == rel {
+                            *recent = new_rel.clone();
+                        } else if recent.starts_with(&format!("{}/", rel)) {
+                            *recent = format!("{}/{}", new_rel, &recent[rel.len() + 1..]);
+                        }
+                    }
+                    self.show_toast(ToastKind::Success, "Renomeado", Some(new_rel));
+                }
+                // Re-queue unsaved text for the notes that moved.
+                let dirty: Vec<usize> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tab)| tab.dirty())
+                    .map(|(idx, _)| idx)
+                    .collect();
+                for idx in dirty {
+                    self.save_tab(idx, false);
+                }
+                self.remember_workspace();
+            }
+            Err(err) => self.show_toast(ToastKind::Error, "Não foi possível renomear", Some(err)),
+        }
+    }
+
+    pub fn duplicate_item(&mut self, rel: &str) {
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        match vault.duplicate(rel) {
+            Ok(new_rel) => {
+                // Add to index immediately
+                if let Some(vault) = self.vault.as_ref() {
+                    let path = vault.root.join(&new_rel);
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        if let Some(index) = self.index.as_mut() {
+                            index.upsert(&new_rel, &text);
+                        }
+                    }
+                }
+                self.show_toast(ToastKind::Success, "Nota duplicada", Some(new_rel));
+            }
+            Err(err) => self.show_toast(ToastKind::Error, "Não foi possível duplicar", Some(err)),
+        }
+    }
+
+    pub fn trash_item(&mut self, rel: &str) {
+        // Drop queued writes for the note first: a save that lands after the
+        // trash would recreate the file outside the recycle bin.
+        self.cancel_pending_saves(rel);
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        match vault.trash(rel) {
+            Ok(target) => {
+                // Remove tabs with prefix matching for folders
+                let prefix = format!("{}/", rel);
+                // Save active tab rel before removing
+                let previous_active = self.active;
+                let active_rel = self
+                    .active
+                    .and_then(|i| self.tabs.get(i))
+                    .map(|t| t.rel.clone());
+                let active_survived = active_rel
+                    .as_ref()
+                    .is_some_and(|r| *r != rel && !r.starts_with(&prefix));
+                self.tabs
+                    .retain(|t| t.rel != rel && !t.rel.starts_with(&prefix));
+                let survived = if active_survived {
+                    active_rel
+                        .as_ref()
+                        .and_then(|r| self.tabs.iter().position(|t| &t.rel == r))
+                } else {
+                    None
+                };
+                self.active = active_after_removal(previous_active, survived, self.tabs.len());
+                if let Some(index) = self.index.as_mut() {
+                    index.remove_prefix(rel);
+                }
+                self.favorites
+                    .retain(|f| *f != rel && !f.starts_with(&prefix));
+                self.recent_notes
+                    .retain(|r| *r != rel && !r.starts_with(&prefix));
+                self.show_toast(
+                    ToastKind::Success,
+                    "Movido para a lixeira do vault",
+                    Some(format!("Recuperável em {}", target)),
+                );
+                self.remember_workspace();
+            }
+            Err(err) => self.show_toast(ToastKind::Error, "Não foi possível excluir", Some(err)),
+        }
+    }
+
+    pub fn move_item(&mut self, rel: &str, destination: &str) {
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        let source = match vault.absolute(rel) {
+            Ok(p) => p,
+            Err(err) => {
+                self.show_toast(ToastKind::Error, "Caminho inválido", Some(err));
+                return;
+            }
+        };
+        let dest_dir = match vault.absolute(destination) {
+            Ok(p) => p,
+            Err(err) => {
+                self.show_toast(ToastKind::Error, "Caminho inválido", Some(err));
+                return;
+            }
+        };
+        let name = source
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.is_empty() {
+            return;
+        }
+        let mut target = dest_dir.join(&name);
+        let mut n = 1;
+        while target.exists() {
+            let stem = Path::new(&name)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| name.clone());
+            let ext = Path::new(&name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_string())
+                .unwrap_or_default();
+            target = if ext.is_empty() {
+                dest_dir.join(format!("{stem} {n}"))
+            } else {
+                dest_dir.join(format!("{stem} {n}.{ext}"))
+            };
+            n += 1;
+        }
+        match std::fs::rename(&source, &target) {
+            Ok(()) => {
+                vault.rescan();
+                self.expanded.insert(destination.to_string());
+                if let Some(new_rel) = vault.rel_of(&target) {
+                    // Handle prefix matching for folders
+                    for tab in self.tabs.iter_mut() {
+                        if tab.rel == rel {
+                            tab.rel = new_rel.clone();
+                        } else if tab.rel.starts_with(&format!("{}/", rel)) {
+                            tab.rel = format!("{}/{}", new_rel, &tab.rel[rel.len() + 1..]);
+                        }
+                    }
+                    if let Some(index) = self.index.as_mut() {
+                        index.rename_prefix(rel, &new_rel);
+                    }
+                    for fav in self.favorites.iter_mut() {
+                        if *fav == rel {
+                            *fav = new_rel.clone();
+                        } else if fav.starts_with(&format!("{}/", rel)) {
+                            *fav = format!("{}/{}", new_rel, &fav[rel.len() + 1..]);
+                        }
+                    }
+                    for recent in self.recent_notes.iter_mut() {
+                        if *recent == rel {
+                            *recent = new_rel.clone();
+                        } else if recent.starts_with(&format!("{}/", rel)) {
+                            *recent = format!("{}/{}", new_rel, &recent[rel.len() + 1..]);
+                        }
+                    }
+                    self.show_toast(ToastKind::Success, "Movido", Some(new_rel));
+                }
+                self.remember_workspace();
+            }
+            Err(err) => self.show_toast(
+                ToastKind::Error,
+                "Não foi possível mover",
+                Some(err.to_string()),
+            ),
+        }
+    }
+
+    pub fn open_daily(&mut self) {
+        let key = today_key();
+        if self.vault.is_none() {
+            return;
+        }
+        let folder = "Diário";
+        let rel = format!("{folder}/{key}.md");
+        let exists = self
+            .vault
+            .as_ref()
+            .map(|v| v.notes.contains_key(&rel))
+            .unwrap_or(false);
+        if !exists {
+            if let Some(vault) = self.vault.as_mut() {
+                if !vault.root.join(folder).is_dir() {
+                    let _ = vault.create_folder("", folder);
+                }
+            }
+            let content = format!("# {key}\n\n## Hoje\n\n- [ ] \n\n## Notas\n\n\n#diário\n");
+            if let Some(vault) = self.vault.as_ref() {
+                let _ = vault.save(&rel, &content);
+            }
+            if let Some(vault) = self.vault.as_mut() {
+                vault.rescan();
+            }
+            if let Some(index) = self.index.as_mut() {
+                index.upsert(&rel, &content);
+            }
+        }
+        self.open_note(&rel);
+        self.expanded.insert(folder.to_string());
+    }
+
+    pub fn toggle_favorite(&mut self, rel: &str) {
+        if let Some(pos) = self.favorites.iter().position(|f| f == rel) {
+            self.favorites.remove(pos);
+        } else {
+            self.favorites.push(rel.to_string());
+            self.favorites.sort();
+        }
+        self.remember_workspace();
+    }
+
+    pub fn is_favorite(&self, rel: &str) -> bool {
+        self.favorites.iter().any(|f| f == rel)
+    }
+
+    // ---------------------------------------------------------------- browser
+
+    /// Folder picker used by the welcome screen to open, import or create vaults.
+    pub fn open_browser(&mut self, mode: BrowserMode) {
+        let start = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+        self.browser = Some(BrowserState {
+            path: start,
+            entries: Vec::new(),
+            error: None,
+            mode,
+            name: String::new(),
+            typed_path: String::new(),
+            selected: None,
+        });
+        self.refresh_browser();
+    }
+
+    pub fn refresh_browser(&mut self) {
+        let Some(browser) = self.browser.as_mut() else {
+            return;
+        };
+        browser.entries.clear();
+        browser.error = None;
+        match std::fs::read_dir(&browser.path) {
+            Ok(read) => {
+                for entry in read.flatten() {
+                    let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    if is_dir {
+                        browser.entries.push(entry.path());
+                    }
+                }
+            }
+            Err(err) => browser.error = Some(err.to_string()),
+        }
+        browser.entries.sort();
+    }
+
+    pub fn browser_navigate(&mut self, path: PathBuf) {
+        let Some(browser) = self.browser.as_mut() else {
+            return;
+        };
+        browser.path = path;
+        browser.selected = None;
+        self.refresh_browser();
+    }
+
+    pub fn browser_up(&mut self) {
+        let Some(browser) = self.browser.as_ref() else {
+            return;
+        };
+        let parent = browser.path.parent().map(|p| p.to_path_buf());
+        if let Some(parent) = parent {
+            self.browser_navigate(parent);
+        }
+    }
+
+    pub fn browser_confirm(&mut self) {
+        let Some(browser) = self.browser.as_ref() else {
+            return;
+        };
+        let mode = browser.mode.clone();
+        let typed = expand_tilde(&browser.typed_path);
+        let selected = browser.selected.clone().or(typed.clone());
+        let name = browser.name.trim().to_string();
+        match mode {
+            BrowserMode::Open | BrowserMode::Import => {
+                let path = selected.unwrap_or_else(|| browser.path.clone());
+                if !path.is_dir() {
+                    self.show_toast(
+                        ToastKind::Error,
+                        "Escolha uma pasta",
+                        Some("Selecione uma pasta na lista ou digite o caminho dela.".into()),
+                    );
+                    return;
+                }
+                let imported = mode == BrowserMode::Import;
+                self.browser = None;
+                self.open_vault(path);
+                if imported && self.vault.is_some() {
+                    self.show_toast(
+                        ToastKind::Info,
+                        "Vault importado",
+                        Some(
+                            "Os arquivos originais continuam intactos — nada foi modificado."
+                                .into(),
+                        ),
+                    );
+                }
+            }
+            BrowserMode::Create => {
+                if name.is_empty() {
+                    self.show_toast(
+                        ToastKind::Error,
+                        "Dê um nome ao vault",
+                        Some("O nome vira o nome da pasta criada no computador.".into()),
+                    );
+                    return;
+                }
+                let parent = browser
+                    .selected
+                    .clone()
+                    .unwrap_or_else(|| browser.path.clone());
+                self.browser = None;
+                self.create_vault(&parent, &name);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- search
+
+    pub fn note_search_query(&mut self, query: &str) {
+        if self.search_query != query {
+            self.search_query = query.to_string();
+            self.search_due = Some(Instant::now());
+        }
+    }
+
+    fn run_search_now(&mut self) {
+        self.search_last = self.search_query.clone();
+        self.search_due = None;
+        let Some(index) = self.index.as_ref() else {
+            self.search_results.clear();
+            return;
+        };
+        self.search_results = index.search(&self.search_query, 60);
+    }
+
+    // ---------------------------------------------------------------- external
+
+    pub fn open_external(&mut self, url: &str) {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        }
+        self.show_toast(
+            ToastKind::Info,
+            "Abrindo link externo",
+            Some(url.to_string()),
+        );
+    }
+
+    /// Discard the local copy and adopt the version that is on disk.
+    pub fn load_external(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return;
+        };
+        if let Some(content) = tab.external.take() {
+            tab.text = content;
+            tab.saved_text = tab.text.clone();
+        }
+        let disk = self
+            .vault
+            .as_ref()
+            .and_then(|v| v.load(&tab.rel).ok())
+            .or_else(|| Some(tab.text.clone()));
+        if let Some(content) = disk {
+            let tab = &mut self.tabs[idx];
+            tab.text = content.clone();
+            tab.saved_text = content;
+            tab.disk_mtime = self
+                .vault
+                .as_ref()
+                .and_then(|v| settings::mtime_of(&v.root.join(&tab.rel)));
+            tab.error = None;
+        }
+        if Some(idx) == self.active {
+            self.save_state = SaveState::Saved;
+        }
+        self.refresh_connections(true);
+    }
+
+    /// Keep the local edits; the disk version stays visible in the banner.
+    pub fn keep_external(&mut self, idx: usize) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.external = None;
+        }
+    }
+
+    // ---------------------------------------------------------------- tasks
+
+    /// Toggle a task whether or not the note is open, without losing edits.
+    pub fn toggle_task_any(&mut self, rel: &str, line: usize) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.rel == rel) {
+            let text = self.tabs[idx].text.clone();
+            if let Some((range, new_line)) = markdown::toggle_task(&text, line) {
+                let updated = format!("{}{}{}", &text[..range.start], new_line, &text[range.end..]);
+                self.tabs[idx].text = updated;
+                self.mark_changed(idx);
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    tab.scroll_to_line = None;
+                }
+            }
+            self.tasks_stamp = None;
+            return;
+        }
+        self.toggle_task(rel, line);
+    }
+
+    // ---------------------------------------------------------------- connections
+
+    pub fn refresh_connections(&mut self, force: bool) {
+        let Some(tab) = self.active_tab() else {
+            self.connections = None;
+            return;
+        };
+        if !force {
+            if let Some(conn) = &self.connections {
+                if conn.rel == tab.rel && conn.built_at.elapsed() < Duration::from_secs(3) {
+                    return;
+                }
+            }
+        }
+        let rel = tab.rel.clone();
+        let (vault, index) = match (self.vault.as_ref(), self.index.as_ref()) {
+            (Some(v), Some(i)) => (v, i),
+            _ => {
+                self.connections = Some(Connections {
+                    rel,
+                    backlinks: Vec::new(),
+                    outgoing: Vec::new(),
+                    related: Vec::new(),
+                    built_at: Instant::now(),
+                });
+                return;
+            }
+        };
+        let backlinks = index.backlinks(vault, &rel);
+        let outgoing = index.outgoing(vault, &rel);
+        let mut related: Vec<(String, usize)> = Vec::new();
+        if let Some(entry) = index.get(&rel) {
+            for other in index.entries.values() {
+                if other.rel == rel {
+                    continue;
+                }
+                let shared = other
+                    .tags
+                    .iter()
+                    .filter(|t| entry.tags.iter().any(|e| e.eq_ignore_ascii_case(t)))
+                    .count();
+                if shared > 0 {
+                    related.push((other.rel.clone(), shared));
+                }
+            }
+        }
+        related.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        related.truncate(6);
+        self.connections = Some(Connections {
+            rel,
+            backlinks,
+            outgoing,
+            related,
+            built_at: Instant::now(),
+        });
+    }
+
+    // ---------------------------------------------------------------- recovery
+
+    fn recovery_path(&self, rel: &str) -> Option<PathBuf> {
+        let vault = self.vault.as_ref()?;
+        Some(
+            vault
+                .root
+                .join(vault::APP_FOLDER)
+                .join("recovery")
+                .join(format!("{}.md", recovery_key(rel))),
+        )
+    }
+
+    pub fn check_recovery(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        let rel = tab.rel.clone();
+        let Some(path) = self.recovery_path(&rel) else {
+            return;
+        };
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if !text.is_empty() && text != tab.saved_text {
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    tab.recovery = Some(text);
+                }
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    pub fn discard_recovery(&mut self, idx: usize) {
+        let rel = self.tabs.get(idx).map(|t| t.rel.clone());
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.recovery = None;
+        }
+        if let Some(rel) = rel {
+            if let Some(path) = self.recovery_path(&rel) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    pub fn restore_recovery(&mut self, idx: usize) {
+        let content = self.tabs.get(idx).and_then(|t| t.recovery.clone());
+        if let Some(content) = content {
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                tab.text = content;
+                tab.recovery = None;
+                tab.change_at = Some(Instant::now());
+            }
+            self.mark_changed(idx);
+            self.save_tab(idx, false);
+            self.show_toast(
+                ToastKind::Success,
+                "Versão recuperada",
+                Some("O conteúdo foi restaurado e salvo.".into()),
+            );
+        }
+    }
+
+    pub fn write_recovery(&mut self) {
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let app_dir = vault.root.join(vault::APP_FOLDER).join("recovery");
+        if std::fs::create_dir_all(&app_dir).is_err() {
+            return;
+        }
+        let now = Instant::now();
+        for tab in &mut self.tabs {
+            if !tab.dirty() {
+                continue;
+            }
+            let due = tab
+                .last_recovery
+                .map(|t| now.duration_since(t) >= Duration::from_secs(2))
+                .unwrap_or(true);
+            let settled = tab
+                .change_at
+                .map(|t| now.duration_since(t) >= Duration::from_millis(500))
+                .unwrap_or(false);
+            if due && settled {
+                let path = app_dir.join(format!("{}.md", recovery_key(&tab.rel)));
+                if std::fs::write(path, &tab.text).is_ok() {
+                    tab.last_recovery = Some(now);
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- watchers
+
+    pub fn check_external_changes(&mut self, ctx: &Context) {
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let focus_gained = focused && !self.last_focus;
+        self.last_focus = focused;
+        if focus_gained {
+            if let Some(vault) = self.vault.as_mut() {
+                vault.rescan();
+                if let Some(index) = self.index.as_mut() {
+                    index.sync_from_vault(vault);
+                }
+            }
+            self.last_scan = Instant::now();
+            self.tasks_stamp = None;
+        }
+        if self.last_external_check.elapsed() < Duration::from_millis(1100) {
+            return;
+        }
+        self.last_external_check = Instant::now();
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let root = vault.root.clone();
+        let mut updated_rel: Option<String> = None;
+        for i in 0..self.tabs.len() {
+            // A write in flight is about to change the mtime; checking now would
+            // read a half-updated state and report a bogus external edit.
+            if self.tabs[i].pending_save.is_some() {
+                continue;
+            }
+            let rel = self.tabs[i].rel.clone();
+            let disk = settings::mtime_of(&root.join(&rel));
+            if disk == self.tabs[i].disk_mtime {
+                continue;
+            }
+            let Ok(content) = vault.load(&rel) else {
+                continue;
+            };
+            let tab = &mut self.tabs[i];
+            if tab.dirty() {
+                if tab.external.is_none() && content != tab.text {
+                    tab.external = Some(content);
+                }
+            } else {
+                tab.text = content.clone();
+                tab.saved_text = content.clone();
+                tab.disk_mtime = disk;
+                tab.external = None;
+                if Some(i) == self.active {
+                    updated_rel = Some(tab.rel.clone());
+                }
+                // Update index on external reload
+                if let Some(index) = self.index.as_mut() {
+                    index.upsert(&rel, &content);
+                }
+            }
+        }
+        if let Some(rel) = updated_rel {
+            self.show_toast(
+                ToastKind::Info,
+                "Nota atualizada por outro programa",
+                Some(rel),
+            );
+        }
+    }
+
+    pub fn rescan_if_stale(&mut self) {
+        if self.last_scan.elapsed() < Duration::from_secs(20) {
+            return;
+        }
+        self.last_scan = Instant::now();
+        if let Some(vault) = self.vault.as_mut() {
+            vault.rescan();
+            // Incremental reindex: only notes whose mtime changed are re-read,
+            // and notes deleted outside NEXUS are dropped.
+            if let Some(index) = self.index.as_mut() {
+                index.sync_from_vault(vault);
+                index.mark_dirty();
+                self.flush_index();
+            }
+        }
+        self.tasks_stamp = None;
+    }
+
+    /// Persists the index to disk when it has been dirty for a while. Cheap
+    /// no-op when nothing changed since the last save.
+    fn flush_index(&mut self) {
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let Some(index) = self.index.as_ref() else {
+            return;
+        };
+        let stale = self
+            .index_dirty_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+        if !stale {
+            return;
+        }
+        let _ = index::save_index(index, &vault.root);
+        self.index_dirty_at = None;
+    }
+
+    // ---------------------------------------------------------------- tasks
+
+    pub fn refresh_tasks(&mut self) {
+        let Some(index) = self.index.as_ref() else {
+            self.tasks.clear();
+            return;
+        };
+        let mut tasks = Vec::new();
+        for entry in index.entries.values() {
+            let mut in_code = false;
+            for (line_no, line) in entry.content.lines().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                    in_code = !in_code;
+                    continue;
+                }
+                if in_code {
+                    continue;
+                }
+                let (done, text) = if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
+                    (false, rest)
+                } else if let Some(rest) = trimmed.strip_prefix("* [ ] ") {
+                    (false, rest)
+                } else if let Some(rest) = trimmed
+                    .strip_prefix("- [x] ")
+                    .or_else(|| trimmed.strip_prefix("- [X] "))
+                    .or_else(|| trimmed.strip_prefix("* [x] "))
+                    .or_else(|| trimmed.strip_prefix("* [X] "))
+                {
+                    (true, rest)
+                } else {
+                    continue;
+                };
+                tasks.push(TaskItem {
+                    rel: entry.rel.clone(),
+                    note_title: entry.title.clone(),
+                    line: line_no,
+                    done,
+                    text: text.trim().to_string(),
+                });
+            }
+        }
+        tasks.sort_by(|a, b| a.done.cmp(&b.done).then_with(|| a.rel.cmp(&b.rel)));
+        self.tasks = tasks;
+        self.tasks_stamp = Some(Instant::now());
+    }
+
+    pub fn toggle_task(&mut self, rel: &str, line: usize) {
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let Ok(content) = vault.load(rel) else {
+            return;
+        };
+        let Some((range, new_line)) = markdown::toggle_task(&content, line) else {
+            return;
+        };
+        let updated = format!(
+            "{}{}{}",
+            &content[..range.start],
+            new_line,
+            &content[range.end..]
+        );
+        if let Err(err) = vault.save(rel, &updated) {
+            self.show_toast(
+                ToastKind::Error,
+                "Não foi possível atualizar a tarefa",
+                Some(err),
+            );
+            return;
+        }
+        if let Some(index) = self.index.as_mut() {
+            index.upsert(rel, &updated);
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.rel == rel) {
+            if !tab.dirty() {
+                tab.text = updated.clone();
+                tab.saved_text = updated;
+                tab.disk_mtime = settings::mtime_of(&vault.root.join(rel));
+            }
+        }
+        self.tasks_stamp = None;
+        self.tasks.clear();
+    }
+
+    // ---------------------------------------------------------------- commands
+
+    pub fn run_command(&mut self, command: Command) {
+        match command {
+            Command::NewNote => {
+                if self.vault.is_some() {
+                    self.dialog = Some(Dialog::NewNote {
+                        parent: self.selected_dir.clone(),
+                        value: String::new(),
+                    });
+                }
+            }
+            Command::NewFolder => {
+                if self.vault.is_some() {
+                    self.dialog = Some(Dialog::NewFolder {
+                        parent: self.selected_dir.clone(),
+                        value: String::new(),
+                    });
+                }
+            }
+            Command::DailyNote => self.open_daily(),
+            Command::Search => {
+                if self.vault.is_none() {
+                    return;
+                }
+                self.screen = Screen::Workspace;
+                self.sidebar = Sidebar::Search;
+                self.left_open = true;
+                self.search_focus = true;
+            }
+            Command::ToggleTheme => {
+                self.settings.theme = match self.settings.theme {
+                    ThemeMode::Dark => ThemeMode::Light,
+                    ThemeMode::Light => ThemeMode::Dark,
+                };
+                self.mark_settings_dirty();
+            }
+            Command::ToggleMode => self.toggle_mode(),
+            Command::Settings => self.show_settings = true,
+            Command::Save => self.save_active(true),
+            Command::CloseTab => {
+                if let Some(i) = self.active {
+                    self.close_tab(i);
+                }
+            }
+            Command::Home => {
+                self.remember_workspace();
+                self.settings.save();
+                self.screen = Screen::Welcome;
+            }
+            Command::Reindex => {
+                self.start_index();
+                self.show_toast(
+                    ToastKind::Info,
+                    "Reindexando o vault",
+                    Some("A busca e as conexões serão atualizadas em segundo plano.".into()),
+                );
+            }
+            Command::ToggleSidebar => {
+                self.left_open = !self.left_open;
+                self.remember_workspace();
+            }
+            Command::ToggleRight => {
+                self.right_open = !self.right_open;
+                self.remember_workspace();
+            }
+            Command::NextTab => {
+                if !self.tabs.is_empty() {
+                    let i = self.active.unwrap_or(0);
+                    self.active = Some((i + 1) % self.tabs.len());
+                    self.refresh_connections(true);
+                }
+            }
+            Command::PrevTab => {
+                if !self.tabs.is_empty() {
+                    let i = self.active.unwrap_or(0);
+                    self.active = Some((i + self.tabs.len() - 1) % self.tabs.len());
+                    self.refresh_connections(true);
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- frame
+
+    pub fn tick(&mut self, ctx: &Context) {
+        self.poll_saves();
+        self.poll_index();
+        self.check_external_changes(ctx);
+        self.rescan_if_stale();
+        self.write_recovery();
+        // Keep the cached status-bar counts fresh for the active tab.
+        if let Some(tab) = self.active_tab_mut() {
+            tab.refresh_counts();
+        }
+
+        if self
+            .connections_due
+            .map(|t| t.elapsed() >= Duration::from_millis(400))
+            .unwrap_or(false)
+        {
+            self.connections_due = None;
+            self.refresh_connections(false);
+        }
+
+        // Debounced search: run shortly after the last keystroke, not on every frame.
+        if self.index.is_some() && self.search_last != self.search_query {
+            let due = self
+                .search_due
+                .map(|d| d.elapsed() >= Duration::from_millis(160))
+                .unwrap_or(true);
+            if due {
+                self.run_search_now();
+            }
+        }
+
+        let autosave = Duration::from_millis(self.settings.autosave_ms.max(300));
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if tab.dirty()
+                && tab
+                    .change_at
+                    .map(|t| now.duration_since(t) >= autosave)
+                    .unwrap_or(false)
+            {
+                due.push(i);
+            }
+        }
+        for i in due {
+            self.save_tab(i, false);
+        }
+
+        if let Some(settings_at) = self.settings_save_at {
+            if settings_at.elapsed() >= Duration::from_millis(700) {
+                self.settings.save();
+                self.settings_dirty = false;
+                self.settings_save_at = None;
+            }
+        }
+        if self
+            .tasks_stamp
+            .map(|t| t.elapsed() > Duration::from_secs(2))
+            .unwrap_or(false)
+        {
+            self.tasks_stamp = None;
+        }
+        if self.sidebar == Sidebar::Tasks && self.tasks_stamp.is_none() && self.index.is_some() {
+            self.refresh_tasks();
+        }
+        if self
+            .toast
+            .as_ref()
+            .map(|t| t.at.elapsed() > Duration::from_secs(6))
+            .unwrap_or(false)
+        {
+            self.toast = None;
+        }
+        self.now_label = settings::format_timestamp(settings::now_secs());
+    }
+
+    pub fn handle_shortcuts(&mut self, ctx: &Context) {
+        use egui::{Key, Modifiers};
+        // While a dialog or the palette is open it owns the keyboard. Without
+        // this, Ctrl+W closed a tab and Ctrl+S saved a note behind the dialog
+        // the person was typing into.
+        if self.shortcuts_blocked() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                ctx.input_mut(|i| {
+                    i.consume_key(Modifiers::NONE, Key::Escape);
+                });
+                self.palette_open = false;
+                self.dialog = None;
+                self.context_menu = None;
+            }
+            return;
+        }
+        let mut commands: Vec<Command> = Vec::new();
+        ctx.input_mut(|i| {
+            if i.consume_key(Modifiers::CTRL, Key::S) {
+                commands.push(Command::Save);
+            }
+            if i.consume_key(Modifiers::CTRL, Key::N) {
+                commands.push(Command::NewNote);
+            }
+            if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::D) {
+                commands.push(Command::DailyNote);
+            }
+            if i.consume_key(Modifiers::CTRL, Key::F) {
+                commands.push(Command::Search);
+            }
+            if i.consume_key(Modifiers::CTRL, Key::K) || i.consume_key(Modifiers::CTRL, Key::P) {
+                self.palette_open = true;
+                self.palette_query.clear();
+                self.palette_sel = 0;
+                self.palette_focus = true;
+            }
+            if i.consume_key(Modifiers::CTRL, Key::E) {
+                commands.push(Command::ToggleMode);
+            }
+            if i.consume_key(Modifiers::CTRL, Key::W) {
+                commands.push(Command::CloseTab);
+            }
+            if i.consume_key(Modifiers::CTRL, Key::Comma) {
+                commands.push(Command::Settings);
+            }
+            if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::R) {
+                commands.push(Command::Reindex);
+            }
+            if i.consume_key(Modifiers::CTRL, Key::Tab) {
+                commands.push(Command::NextTab);
+            }
+            if i.consume_key(Modifiers::ALT, Key::ArrowLeft) {
+                self.go_back();
+            }
+            if i.consume_key(Modifiers::ALT, Key::ArrowRight) {
+                self.go_forward();
+            }
+            if i.consume_key(Modifiers::CTRL, Key::Slash) {
+                commands.push(Command::ToggleSidebar);
+            }
+            if i.consume_key(Modifiers::CTRL, Key::Backslash) {
+                commands.push(Command::ToggleRight);
+            }
+            for n in 1..=9 {
+                let key = match n {
+                    1 => Key::Num1,
+                    2 => Key::Num2,
+                    3 => Key::Num3,
+                    4 => Key::Num4,
+                    5 => Key::Num5,
+                    6 => Key::Num6,
+                    7 => Key::Num7,
+                    8 => Key::Num8,
+                    _ => Key::Num9,
+                };
+                if i.consume_key(Modifiers::CTRL, key) && n <= self.tabs.len() {
+                    self.active = Some(n - 1);
+                    self.refresh_connections(true);
+                }
+            }
+            if i.key_pressed(Key::Escape) {
+                self.palette_open = false;
+                self.dialog = None;
+                self.browser = None;
+                self.show_settings = false;
+                self.context_menu = None;
+            }
+        });
+        for command in commands {
+            self.run_command(command);
+        }
+    }
+}
+
+/// Compares two folders after resolving symlinks when possible, so the sample
+/// vault is recognised even when opened through a relative path.
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Expands a leading `~` so the person can type `~/Documentos` in the browser.
+pub fn expand_tilde(path: &str) -> Option<PathBuf> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let home = || dirs::home_dir();
+    if trimmed == "~" {
+        return home();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return home().map(|h| h.join(rest));
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+/// Chooses the active tab after some tabs were removed. Prefers the tab that
+/// was active when it survived; otherwise keeps the same position clamped to
+/// the remaining tabs (so removing a middle tab lands on its neighbour).
+fn active_after_removal(
+    previous: Option<usize>,
+    survived: Option<usize>,
+    remaining: usize,
+) -> Option<usize> {
+    if remaining == 0 {
+        return None;
+    }
+    survived.or_else(|| Some(previous.unwrap_or(0).min(remaining - 1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{active_after_removal, same_path, Dialog, NexusApp, ReaderCache, ToastKind};
+    use crate::settings::Settings;
+    use std::fs;
+    use std::time::Instant;
+
+    #[test]
+    fn keeps_active_index_after_removing_earlier_tabs() {
+        assert_eq!(active_after_removal(Some(2), None, 2), Some(1));
+        assert_eq!(active_after_removal(Some(0), None, 2), Some(0));
+        assert_eq!(active_after_removal(Some(5), None, 2), Some(1));
+        assert_eq!(active_after_removal(None, None, 2), Some(0));
+        assert_eq!(active_after_removal(Some(1), Some(1), 3), Some(1));
+        assert_eq!(active_after_removal(Some(1), None, 0), None);
+    }
+
+    #[test]
+    fn same_path_sees_through_relative_segments() {
+        let dir = std::env::temp_dir().join(format!("nexus-same-path-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let canonical = dir.canonicalize().unwrap();
+        let roundabout = dir.join(".").join("..").join(dir.file_name().unwrap());
+        assert!(same_path(&canonical, &roundabout));
+        assert!(!same_path(&canonical, &dir.join("outra-pasta")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animation_frames_are_requested_while_work_is_pending() {
+        let mut app = NexusApp::new(Settings::default(), None);
+        assert!(!app.needs_animation(), "app ocioso não precisa de frames");
+
+        app.show_toast(ToastKind::Success, "ok", None);
+        assert!(app.needs_animation(), "toast em fade precisa de frames");
+
+        app.toast = None;
+        app.search_due = Some(Instant::now());
+        assert!(app.needs_animation(), "busca debounced precisa de frames");
+    }
+
+    #[test]
+    fn shortcuts_are_blocked_while_a_dialog_or_palette_is_open() {
+        let mut app = NexusApp::new(Settings::default(), None);
+        assert!(!app.shortcuts_blocked());
+
+        app.dialog = Some(Dialog::NewNote {
+            parent: String::new(),
+            value: String::new(),
+        });
+        assert!(app.shortcuts_blocked());
+
+        app.dialog = None;
+        app.palette_open = true;
+        assert!(app.shortcuts_blocked());
+    }
+
+    #[test]
+    fn reader_cache_reuses_blocks_until_the_text_changes() {
+        let mut cache = ReaderCache::default();
+        let first = cache.blocks("nota.md", "# Título\n\ncorpo");
+        let again = cache.blocks("nota.md", "# Título\n\ncorpo");
+        assert!(
+            std::rc::Rc::ptr_eq(&first, &again),
+            "mesmo texto e mesma nota devem reaproveitar o parse"
+        );
+
+        let changed = cache.blocks("nota.md", "# Título\n\noutro corpo");
+        assert!(
+            !std::rc::Rc::ptr_eq(&first, &changed),
+            "texto novo exige novo parse"
+        );
+        assert!(!changed.is_empty());
+
+        let other_note = cache.blocks("outra.md", "# Título\n\noutro corpo");
+        assert!(
+            !std::rc::Rc::ptr_eq(&changed, &other_note),
+            "nota diferente exige novo parse"
+        );
+    }
+
+    fn app_with_note(name: &str, body: &str) -> (NexusApp, std::path::PathBuf) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("nexus-app-{name}-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("nota.md"), body).unwrap();
+        let mut app = NexusApp::new(Settings::default(), None);
+        // Skip `open_vault` so the test never writes the real settings file.
+        app.demo_vault = false;
+        app.vault = Some(crate::vault::Vault::open(dir.clone()).unwrap());
+        app.open_note("nota.md");
+        (app, dir)
+    }
+
+    /// Gives the worker thread a chance to answer, without depending on wall-clock
+    /// timing beyond a generous timeout.
+    fn wait_for_saves(app: &mut NexusApp) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while app.tabs.iter().any(|tab| tab.pending_save.is_some()) {
+            app.poll_saves();
+            if Instant::now() > deadline {
+                panic!("o worker de saves não respondeu a tempo");
+            }
+        }
+    }
+
+    #[test]
+    fn autosave_writes_through_the_worker() {
+        let (mut app, dir) = app_with_note("worker", "antigo");
+        app.tabs[0].text = "novo".into();
+        app.save_tab(0, false);
+
+        assert!(
+            app.tabs[0].pending_save.is_some(),
+            "o autosave apenas enfileira"
+        );
+        assert!(app.tabs[0].dirty(), "nada foi confirmado ainda");
+
+        wait_for_saves(&mut app);
+
+        assert_eq!(fs::read_to_string(dir.join("nota.md")).unwrap(), "novo");
+        assert_eq!(app.tabs[0].saved_text, "novo");
+        assert!(!app.tabs[0].dirty());
+        assert!(app.tabs[0].pending_save.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_late_save_does_not_mark_newer_text_as_saved() {
+        let (mut app, dir) = app_with_note("stale", "base");
+        app.tabs[0].text = "versão A".into();
+        app.save_tab(0, false);
+        // The person keeps typing while the write is in flight.
+        app.tabs[0].text = "versão B".into();
+
+        wait_for_saves(&mut app);
+
+        assert_eq!(fs::read_to_string(dir.join("nota.md")).unwrap(), "versão A");
+        assert_eq!(app.tabs[0].saved_text, "versão A");
+        assert!(app.tabs[0].dirty(), "B ainda não foi para o disco");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn flush_dirty_persists_every_pending_note_before_exiting() {
+        let (mut app, dir) = app_with_note("flush", "inicial");
+        app.tabs[0].text = "final".into();
+        app.save_tab(0, false);
+
+        app.flush_dirty();
+
+        assert_eq!(fs::read_to_string(dir.join("nota.md")).unwrap(), "final");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn trash_cancels_a_pending_save_instead_of_resurrecting_the_note() {
+        let (mut app, dir) = app_with_note("trash-pending", "conteúdo original");
+        app.tabs[0].text = "conteúdo nunca salvo".into();
+        app.save_tab(0, false);
+        assert!(app.tabs[0].pending_save.is_some());
+
+        app.trash_item("nota.md");
+        app.flush_dirty();
+
+        assert!(
+            !dir.join("nota.md").exists(),
+            "a nota voltou depois da lixeira"
+        );
+        assert!(dir.join(".nexus/trash").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+}

@@ -1,0 +1,6 @@
+#!/bin/sh
+export RUSTUP_HOME=/home/samuteg/.cache/opencode/nexus-tools/rustup
+export CARGO_HOME=/home/samuteg/.cache/opencode/nexus-tools/cargo
+export RUSTC=/home/samuteg/.cache/opencode/nexus-tools/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc
+export RUSTFLAGS="-C linker=/home/samuteg/.cache/opencode/nexus-tools/zigcc"
+exec /home/samuteg/.cache/opencode/nexus-tools/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo "$@"

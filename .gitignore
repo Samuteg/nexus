@@ -1,0 +1,30 @@
+# Build artifacts
+target/
+*.bak
+
+# Logs
+*.log
+feed.json
+transcript.json
+craft.json
+
+# IDE/editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+
+# Temporary files
+/tmp/
+checks/
+investigation.cany/
+
+# NEXUS app shots (screenshots from --screenshot)
+app/app/shots/
+app/shots/
+
+# NEXUS data directory (created at runtime)
+.nexus/

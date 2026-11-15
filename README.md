@@ -1,0 +1,64 @@
+# NEXUS
+
+Sistema de conhecimento pessoal local-first: as notas são arquivos Markdown
+comuns em uma pasta do seu computador, sem banco de dados e sem nuvem.
+
+- `app/` — aplicativo desktop em Rust + egui/eframe.
+- `PRODUCT.md`, `PRD.md`, `REDESIGN_PLAN.md` — produto, requisitos e plano de
+  redesenho. **Atenção:** esses documentos descrevem a visão de produto
+  (Tauri + React + SQLite/FTS5), não a implementação atual. O app hoje é egui
+  puro, com índice em memória e configuração em JSON.
+
+## Requisitos
+
+- Rust estável (`rustup`).
+- Linux: bibliotecas de X11 ou Wayland em runtime (`libX11`, `libwayland-client`,
+  `libxkbcommon`).
+
+## Compilar e executar
+
+```sh
+cd app
+cargo run
+```
+
+```sh
+cd app
+cargo test          # testes unitários
+cargo build --release
+```
+
+### Sobre o link (`app/.cargo/config.toml`)
+
+O app carrega `libX11`/`libwayland-client` em tempo de execução (`dlopen`).
+Binários musl totalmente estáticos não suportam `dlopen`, e o winit aborta com
+`Dynamic loading not supported`. A configuração suportada é:
+
+```toml
+[build]
+rustflags = ["-C", "target-feature=-crt-static"]
+```
+
+Não use `-C prefer-dynamic`: em musl ele volta a linkar estaticamente, e
+combiná-lo com `-crt-static`/`-Bdynamic` gerou binários que falhavam ao
+relocar (`symbol not found: rust_eh_personality`).
+
+## Onde ficam os dados
+
+- **Notas:** na pasta do vault escolhido (Markdown puro).
+- **Configuração e estado:** `$XDG_DATA_HOME/nexus/settings.json`
+  (normalmente `~/.local/share/nexus/settings.json`).
+- **Vault de exemplo:** `$XDG_DATA_HOME/nexus/vault-de-exemplo`, criado apenas
+  quando o app é aberto com `--screenshot` e não há vault configurado.
+
+## Verificação rápida
+
+O binário sabe tirar um screenshot de si mesmo, o que serve como smoke test de
+que a janela abre e o tema renderiza:
+
+```sh
+cd app
+cargo run -- --screenshot /tmp/nexus.png
+```
+
+Sai com código 0 e grava o PNG; se falhar, o erro aparece no stderr.

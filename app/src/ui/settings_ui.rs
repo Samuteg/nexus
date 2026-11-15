@@ -1,0 +1,190 @@
+use crate::app::NexusApp;
+use crate::settings::ThemeMode;
+use crate::theme::{self, Palette};
+use crate::ui::widgets;
+use egui::{Align, Layout, Margin, RichText, Ui};
+
+pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
+    if !app.show_settings {
+        return;
+    }
+
+    let mut open = app.show_settings;
+    let p = app.palette.clone();
+    egui::Window::new("Configurações")
+        .open(&mut open)
+        .default_size([520.0, 420.0])
+        .show(ctx, |ui| {
+            ui.set_min_width(ui.available_width().min(420.0));
+
+            ui.horizontal(|ui| {
+                if widgets::ghost_button(ui, "Aparência", &p, app.settings_tab == 0).clicked() {
+                    app.settings_tab = 0;
+                }
+                if widgets::ghost_button(ui, "Editor", &p, app.settings_tab == 1).clicked() {
+                    app.settings_tab = 1;
+                }
+                if widgets::ghost_button(ui, "Geral", &p, app.settings_tab == 2).clicked() {
+                    app.settings_tab = 2;
+                }
+            });
+            ui.add_space(12.0);
+            egui::Frame::none()
+                .fill(p.card)
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                .rounding(egui::Rounding::same(6.0))
+                .inner_margin(Margin::same(12.0))
+                .show(ui, |ui| match app.settings_tab {
+                    0 => settings_appearance(app, ui, &p),
+                    1 => settings_editor(app, ui, &p),
+                    _ => settings_general(app, ui, &p),
+                });
+        });
+    app.show_settings = open;
+}
+
+fn settings_appearance(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
+    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+        ui.label(
+            RichText::new("Tema")
+                .font(theme::font(13.0, theme::semibold()))
+                .color(p.strong),
+        );
+        ui.add_space(6.0);
+
+        let mut theme = app.settings.theme;
+        if widgets::ghost_button(ui, "Escuro", p, theme == ThemeMode::Dark).clicked() {
+            theme = ThemeMode::Dark;
+        }
+        ui.add_space(6.0);
+        if widgets::ghost_button(ui, "Claro", p, theme == ThemeMode::Light).clicked() {
+            theme = ThemeMode::Light;
+        }
+        if theme != app.settings.theme {
+            app.settings.theme = theme;
+            app.sync_theme(ui.ctx());
+            app.mark_settings_dirty();
+        }
+
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new("Acento")
+                .font(theme::font(13.0, theme::semibold()))
+                .color(p.strong),
+        );
+        ui.add_space(6.0);
+        egui::ComboBox::from_label("")
+            .selected_text(crate::theme::ACCENTS[app.settings.accent].0.to_string())
+            .show_ui(ui, |ui| {
+                for (i, (name, _color)) in crate::theme::ACCENTS.iter().enumerate() {
+                    let selected = app.settings.accent == i;
+                    if ui.selectable_label(selected, *name).clicked() {
+                        app.settings.accent = i;
+                        app.sync_theme(ui.ctx());
+                        app.mark_settings_dirty();
+                    }
+                }
+            });
+
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new("Tamanho da fonte da interface")
+                .font(theme::font(13.0, theme::semibold()))
+                .color(p.strong),
+        );
+        ui.add_space(6.0);
+        let mut size = app.settings.font_size;
+        ui.add(
+            egui::DragValue::new(&mut size)
+                .range(10.0..=24.0)
+                .speed(0.5),
+        );
+        if size != app.settings.font_size {
+            app.settings.font_size = size;
+            app.mark_settings_dirty();
+        }
+    });
+}
+
+fn settings_editor(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
+    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+        ui.label(
+            RichText::new("Tamanho da fonte de leitura")
+                .font(theme::font(13.0, theme::semibold()))
+                .color(p.strong),
+        );
+        ui.add_space(6.0);
+        let mut size = app.settings.reading_size;
+        ui.add(
+            egui::DragValue::new(&mut size)
+                .range(10.0..=30.0)
+                .speed(0.5),
+        );
+        if size != app.settings.reading_size {
+            app.settings.reading_size = size;
+            app.mark_settings_dirty();
+        }
+
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new("Autosave (ms)")
+                .font(theme::font(13.0, theme::semibold()))
+                .color(p.strong),
+        );
+        ui.add_space(6.0);
+        let mut ms = app.settings.autosave_ms;
+        ui.add(
+            egui::DragValue::new(&mut ms)
+                .range(300..=10_000)
+                .speed(50.0),
+        );
+        if ms != app.settings.autosave_ms {
+            app.settings.autosave_ms = ms;
+            app.mark_settings_dirty();
+        }
+    });
+}
+
+fn settings_general(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
+    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+        ui.label(
+            RichText::new("Vault atual")
+                .font(theme::font(13.0, theme::semibold()))
+                .color(p.strong),
+        );
+        ui.add_space(6.0);
+        if let Some(vault) = &app.vault {
+            ui.label(
+                RichText::new(&vault.name)
+                    .font(theme::font(13.0, theme::proportional()))
+                    .color(p.text),
+            );
+            ui.label(
+                RichText::new(vault.root.display().to_string())
+                    .font(theme::font(11.0, theme::proportional()))
+                    .color(p.muted),
+            );
+        } else {
+            ui.label(RichText::new("Nenhum vault aberto").color(p.muted));
+        }
+
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new("Sobre")
+                .font(theme::font(13.0, theme::semibold()))
+                .color(p.strong),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("NEXUS — sistema de conhecimento pessoal local-first")
+                .font(theme::font(12.0, theme::proportional()))
+                .color(p.text),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Versão 0.1.0 — Fase 1 (MVP)")
+                .font(theme::font(11.0, theme::proportional()))
+                .color(p.faint),
+        );
+    });
+}
