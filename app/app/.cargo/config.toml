@@ -1,7 +1,0 @@
-[env]
-RUSTUP_HOME = "/home/samuteg/.cache/opencode/nexus-tools/rustup"
-CARGO_HOME = "/home/samuteg/.cache/opencode/nexus-tools/cargo"
-
-[target.x86_64-unknown-linux-gnu]
-linker = "/home/samuteg/.cache/opencode/nexus-tools/zig-x86_64-linux-0.15.2/zig"
-rustflags = ["-C", "link-arg=-target", "-C", "link-arg=x86_64-linux-gnu"]
