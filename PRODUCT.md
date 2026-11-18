@@ -7,7 +7,7 @@
 web
 
 ## Stack
-Rust + egui (eframe) + Tauri 2
+Rust + egui (eframe) — aplicação desktop nativa pura (sem Tauri, sem WebView)
 
 ## Users
 
@@ -48,7 +48,7 @@ Success means:
 NEXUS differentiates from other PKM systems by:
 - Being built as a native desktop application using modern Rust + egui architecture
 - Having a modular architecture with clear separation of concerns (Core Engine, Vault Manager, Search Engine, Graph Engine, etc.)
-- Supporting multiple storage backends (SQLite for indexing, native file system for content)
+- Persistência em arquivos Markdown nativos (vault local), com índice em memória (<vault>/.nexus/index.json) — sem banco de dados relacional
 - Offering a sophisticated three-panel interface design
 - Being designed for performance on modest hardware
 - Having strict data ownership principles (user data belongs to the user)
@@ -65,9 +65,9 @@ The application operates as:
 
 The development environment uses:
 - Rust programming language with egui for UI
-- Tauri 2 for desktop application wrapper
-- SQLite for indexing and metadata
-- Web technologies for UI components
+- eframe 0.29.1 as the native windowing/application shell (X11/Wayland, Linux)
+- In-memory index (BTreeMap, persisted to <vault>/.nexus/index.json) for search and metadata
+- Markdown files (.md) as the single source of truth for content — no relational database
 
 ## Capabilities and Constraints
 
@@ -89,7 +89,7 @@ Confirmed functionality:
 Technical constraints:
 - Performance: Application should work efficiently on modest hardware
 - Architecture: Modular design with independent engines
-- Storage: Files are the source of truth, SQLite for derived data
+- Storage: Files are the source of truth (Markdown); derived data (links, headings, tags) lives in an in-memory index persisted to <vault>/.nexus/index.json — no SQLite
 - Synchronization: Local-first with optional WebDAV synchronization
 - Privacy: No telemetry by default, user data belongs to user
 - Compatibility: Supports common Markdown formats, wiki links, tags, YAML frontmatter
@@ -111,7 +111,7 @@ No explicit brand commitments identified from the code or documentation.
 - Source code: Rust implementation with egui UI
 - Modular architecture: Clear separation of concerns
 - Feature set: Supports all major PKM functionality
-- Technology stack: Rust + egui + Tauri  Wives 2
+- Technology stack: Rust + egui (eframe) — desktop nativo puro; persistência em Markdown + índice em memória
 - Design principles: Inspired by Obsidian's elegance and simplicity
 
 Absence: No explicit brand guidelines, logo, or marketing materials found.

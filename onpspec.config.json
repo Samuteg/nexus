@@ -1,14 +1,11 @@
 {
-  "testCommand": "node --test",
+  "testCommand": "cd app && cargo test",
   "reporter": "tap",
   "testGlobs": [
-    "test/**",
-    "tests/**",
-    "src/**/*.test.*",
-    "src/**/*.spec.*",
-    "__tests__/**"
+    "app/src/**/*.rs",
+    "app/tests/**"
   ],
   "srcGlobs": [
-    "src/**"
+    "app/src/**"
   ]
 }
