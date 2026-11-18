@@ -1517,10 +1517,28 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "nexus-core",
+ "nexus-storage",
+ "winit",
+]
+
+[[package]]
+name = "nexus-core"
+version = "0.1.0"
+dependencies = [
  "libc",
  "serde",
+]
+
+[[package]]
+name = "nexus-storage"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "libc",
+ "nexus-core",
+ "serde",
  "serde_json",
- "winit",
 ]
 
 [[package]]

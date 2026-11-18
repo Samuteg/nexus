@@ -219,7 +219,7 @@ fn build_rows(app: &NexusApp) -> Vec<Row> {
             push_note(&mut rows, rel, &title);
         }
     } else if let Some(index) = app.index.as_ref() {
-        let mut matches: Vec<(&String, &crate::index::IndexedNote)> = index
+        let mut matches: Vec<(&String, &nexus_storage::index::IndexedNote)> = index
             .entries
             .iter()
             .filter(|(_, note)| {

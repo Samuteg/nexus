@@ -4,11 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ThemeMode {
-    Dark,
-    Light,
-}
+pub use nexus_core::theme_types::{accent_count, ThemeMode};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -99,7 +95,7 @@ impl Settings {
             Err(_) => Self::default(),
         };
         // Clamp accent index to valid range
-        if settings.accent >= crate::theme::ACCENTS.len() {
+        if settings.accent >= accent_count() {
             settings.accent = 0;
         }
         settings
@@ -145,12 +141,12 @@ impl Settings {
 }
 
 pub fn now_secs() -> u64 {
-    crate::clock::now_secs()
+    nexus_core::clock::now_secs()
 }
 
 /// Display timestamp in the machine's timezone.
 pub fn format_timestamp(seconds: u64) -> String {
-    crate::clock::timestamp(seconds)
+    nexus_core::clock::timestamp(seconds)
 }
 
 pub fn mtime_of(path: &Path) -> Option<SystemTime> {

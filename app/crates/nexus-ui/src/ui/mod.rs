@@ -11,12 +11,12 @@ pub mod widgets;
 
 use crate::app::{NexusApp, SaveState, Screen, Sidebar, ToastKind};
 use crate::icons::{self, Icon};
-use crate::settings::ThemeMode;
 use crate::theme;
 use egui::{
     Align, Color32, Frame, Layout, Margin, RichText, Rounding, Sense, Stroke, TopBottomPanel, Ui,
     Vec2,
 };
+use nexus_storage::settings::ThemeMode;
 
 pub fn root(app: &mut NexusApp, ctx: &egui::Context) {
     match app.screen {

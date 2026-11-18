@@ -2,11 +2,11 @@ use crate::app::{Command, Dialog, NexusApp, Sidebar};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::ui::{search, widgets};
-use crate::vault::TreeNode;
 use egui::{
     pos2, Align2, Color32, Context, Frame, Id, Key, Margin, Order, RichText, Rounding, ScrollArea,
     Sense, Stroke, Ui, Vec2,
 };
+use nexus_storage::vault::TreeNode;
 
 pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     match app.sidebar {
@@ -332,7 +332,7 @@ fn today_panel(app: &mut NexusApp, ui: &mut Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             panel_header(app, ui, "Hoje", &p);
-            let key = crate::vault::today_key();
+            let key = nexus_storage::vault::today_key();
             ui.label(
                 RichText::new(&key)
                     .font(theme::font(13.0, theme::semibold()))

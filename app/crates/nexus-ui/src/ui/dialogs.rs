@@ -1,8 +1,8 @@
 use crate::app::{Dialog, NexusApp, ToastKind};
 use crate::theme::{self, Palette};
 use crate::ui::widgets;
-use crate::vault;
 use egui::{Align2, Key, RichText, Ui, Vec2};
+use nexus_storage::vault;
 
 /// Modal dialogs. The dialog state lives in `app.dialog`; every frame we take a
 /// copy, render, and write the (possibly edited) value back, so typed text is

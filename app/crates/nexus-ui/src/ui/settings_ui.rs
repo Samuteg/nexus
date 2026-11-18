@@ -1,8 +1,8 @@
 use crate::app::NexusApp;
-use crate::settings::ThemeMode;
 use crate::theme::{self, Palette};
 use crate::ui::widgets;
 use egui::{Align, Layout, Margin, RichText, Ui};
+use nexus_storage::settings::ThemeMode;
 
 pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
     if !app.show_settings {

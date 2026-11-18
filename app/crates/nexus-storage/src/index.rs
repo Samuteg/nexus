@@ -1,5 +1,5 @@
-use crate::markdown::{self, Heading, LinkRef};
 use crate::vault::{safe_join, Vault};
+use nexus_core::markdown::{self, Heading, LinkRef};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;

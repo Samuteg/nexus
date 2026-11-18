@@ -1,8 +1,8 @@
-use crate::settings::{Settings, ThemeMode};
 use egui::{
     Color32, FontData, FontDefinitions, FontFamily, FontId, Margin, Rounding, Shadow, Stroke,
     Style, TextStyle, Vec2, Visuals,
 };
+use nexus_storage::settings::{Settings, ThemeMode};
 use std::sync::Arc;
 
 pub const ACCENTS: [(&str, Color32); 4] = [
@@ -137,23 +137,27 @@ pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         "inter".to_owned(),
-        FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")),
+        FontData::from_static(include_bytes!("../../../assets/fonts/Inter-Regular.ttf")),
     );
     fonts.font_data.insert(
         "inter-medium".to_owned(),
-        FontData::from_static(include_bytes!("../assets/fonts/Inter-Medium.ttf")),
+        FontData::from_static(include_bytes!("../../../assets/fonts/Inter-Medium.ttf")),
     );
     fonts.font_data.insert(
         "inter-semibold".to_owned(),
-        FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")),
+        FontData::from_static(include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf")),
     );
     fonts.font_data.insert(
         "reading".to_owned(),
-        FontData::from_static(include_bytes!("../assets/fonts/SourceSerif4-Regular.ttf")),
+        FontData::from_static(include_bytes!(
+            "../../../assets/fonts/SourceSerif4-Regular.ttf"
+        )),
     );
     fonts.font_data.insert(
         "jetbrains".to_owned(),
-        FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")),
+        FontData::from_static(include_bytes!(
+            "../../../assets/fonts/JetBrainsMono-Regular.ttf"
+        )),
     );
 
     if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
@@ -284,8 +288,8 @@ pub fn apply(ctx: &egui::Context, settings: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::Palette;
-    use crate::settings::ThemeMode;
     use egui::Color32;
+    use nexus_storage::settings::ThemeMode;
 
     fn channel(c: u8) -> f32 {
         let c = c as f32 / 255.0;

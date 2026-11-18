@@ -1,0 +1,14 @@
+[package]
+name = "nexus-storage"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+nexus-core = { path = "../nexus-core" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+dirs = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

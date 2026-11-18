@@ -1,12 +1,12 @@
 use crate::app::{Command, Dialog, NexusApp, ViewMode};
 use crate::icons::{self, Icon};
-use crate::markdown::{self, InlineStyle, LinkTarget, MdBlock};
 use crate::theme::{self, Palette};
 use crate::ui::widgets;
 use egui::{
     pos2, Align, Align2, Color32, FontFamily, Frame, Id, Layout, Margin, RichText, Rounding,
     ScrollArea, Sense, Stroke, Ui, Vec2,
 };
+use nexus_core::markdown::{self, InlineStyle, LinkTarget, MdBlock};
 use std::path::{Component, Path, PathBuf};
 
 pub fn show(app: &mut NexusApp, ui: &mut Ui) {

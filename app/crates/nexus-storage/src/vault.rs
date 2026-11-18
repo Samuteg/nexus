@@ -483,7 +483,7 @@ pub fn collect_dirs(tree: &[TreeNode]) -> Vec<String> {
 }
 
 pub fn today_key() -> String {
-    crate::clock::date_key_now()
+    nexus_core::clock::date_key_now()
 }
 
 pub fn seed_new_vault(root: &Path) -> Result<(), String> {
@@ -610,10 +610,10 @@ mod tests {
 
     #[test]
     fn today_key_matches_the_local_date() {
-        let now = crate::clock::now_secs();
+        let now = nexus_core::clock::now_secs();
         assert_eq!(
             today_key(),
-            crate::clock::date_key_at(now, crate::clock::local_offset_secs(now))
+            nexus_core::clock::date_key_at(now, nexus_core::clock::local_offset_secs(now))
         );
     }
 

@@ -1,10 +1,10 @@
-use crate::index::{self, Backlink, Index, IndexMsg, SearchHit};
-use crate::markdown::{self, MdBlock};
-use crate::save_queue::{SaveJob, SaveOutcome, SaveWorker};
-use crate::settings::{self, Settings, ThemeMode, WorkspaceState};
 use crate::theme::{self, Palette};
-use crate::vault::{self, recovery_key, today_key, Vault};
 use egui::Context;
+use nexus_core::markdown::{self, MdBlock};
+use nexus_storage::index::{self, Backlink, Index, IndexMsg, SearchHit};
+use nexus_storage::save_queue::{SaveJob, SaveOutcome, SaveWorker};
+use nexus_storage::settings::{self, Settings, ThemeMode, WorkspaceState};
+use nexus_storage::vault::{self, recovery_key, today_key, Vault};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -152,8 +152,8 @@ impl Tab {
     /// counted. Returns `true` when the label changed.
     pub fn refresh_counts(&mut self) -> bool {
         let counts = (
-            crate::markdown::word_count(&self.text),
-            crate::markdown::char_count(&self.text),
+            nexus_core::markdown::word_count(&self.text),
+            nexus_core::markdown::char_count(&self.text),
         );
         if counts == self.counts {
             return false;
@@ -178,8 +178,8 @@ impl Tab {
     #[allow(dead_code)]
     pub fn new(rel: &str, content: String, demo: bool) -> Self {
         let counts = (
-            crate::markdown::word_count(&content),
-            crate::markdown::char_count(&content),
+            nexus_core::markdown::word_count(&content),
+            nexus_core::markdown::char_count(&content),
         );
         Self {
             rel: rel.to_string(),
@@ -748,8 +748,8 @@ impl NexusApp {
             return;
         }
         let counts = (
-            crate::markdown::word_count(&content),
-            crate::markdown::char_count(&content),
+            nexus_core::markdown::word_count(&content),
+            nexus_core::markdown::char_count(&content),
         );
         let tab = Tab {
             rel: rel.to_string(),
@@ -2204,7 +2204,7 @@ fn active_after_removal(
 #[cfg(test)]
 mod tests {
     use super::{active_after_removal, same_path, Dialog, NexusApp, ReaderCache, ToastKind};
-    use crate::settings::Settings;
+    use nexus_storage::settings::Settings;
     use std::fs;
     use std::time::Instant;
 
@@ -2293,7 +2293,7 @@ mod tests {
         let mut app = NexusApp::new(Settings::default(), None);
         // Skip `open_vault` so the test never writes the real settings file.
         app.demo_vault = false;
-        app.vault = Some(crate::vault::Vault::open(dir.clone()).unwrap());
+        app.vault = Some(nexus_storage::vault::Vault::open(dir.clone()).unwrap());
         app.open_note("nota.md");
         (app, dir)
     }

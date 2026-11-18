@@ -1,15 +1,7 @@
-mod app;
-mod clock;
-mod icons;
-mod index;
-mod markdown;
-mod save_queue;
-mod settings;
-mod theme;
-mod ui;
-mod vault;
-
-use app::{NexusApp, Screen};
+use nexus::app::{NexusApp, Screen};
+use nexus::theme;
+use nexus_core::theme_types::ThemeMode;
+use nexus_storage::settings::Settings;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use winit::platform::x11::EventLoopBuilderExtX11;
@@ -19,7 +11,7 @@ struct Shell {
     shot: Option<PathBuf>,
     frames: u32,
     requested: bool,
-    theme_applied: Option<(settings::ThemeMode, usize, u32, u32)>,
+    theme_applied: Option<(ThemeMode, usize, u32, u32)>,
     finished: bool,
 }
 
@@ -42,7 +34,7 @@ impl eframe::App for Shell {
             self.app.screen = Screen::Welcome;
         }
 
-        ui::root(&mut self.app, ctx);
+        nexus::ui::root(&mut self.app, ctx);
 
         // Keep frames coming while background work is pending (indexing, search
         // debounce, toast fade, autosave); otherwise the UI freezes on its last
@@ -108,7 +100,7 @@ fn main() -> eframe::Result<()> {
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from);
 
-    let mut app = NexusApp::new(settings::Settings::load(), shot.clone());
+    let mut app = NexusApp::new(Settings::load(), shot.clone());
 
     // Optional convenience: `nexus /caminho/do/vault` opens that folder.
     let mut i = 1;
