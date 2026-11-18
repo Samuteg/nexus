@@ -38,9 +38,20 @@ app/
 - **Arquivos:** Todo o diretório `app/src/ui/`.
 - **Tarefa:** Criar crate `nexus-ui`, definir interfaces para o estado do app.
 
-### 3.4. Redução do `NexusApp`
+### 3.4. Redução do `NexusApp` — ADIADA PARA A ETAPA 4 (2026-11-18)
 - **Foco:** Transformar `NexusApp` em uma estrutura leve que apenas delega para os crates isolados.
 - **Tarefa:** Eliminar dependências circulares, simplificar a estrutura de módulos.
+- **Status:** NÃO EXECUTADA na ETAPA 3. Justificativa: a ETAPA 3 autorizada tinha
+  escopo de extração de crates (3.1/3.2/3.3) sem quebrar comportamento; reduzir
+  NexusApp exigiria redistribuir ~88 funções e ~20 chamadas std::fs, com risco de
+  regressão fora do escopo. Circular settings↔theme já eliminada (ADR-0002).
+- **Trabalho pendente (ETAPA 4):**
+  - Reduzir as responsabilidades concentradas em `NexusApp`.
+  - Transferir operações de filesystem da UI para abstrações apropriadas em `nexus-storage`.
+  - Preservar o comportamento atual.
+  - Evitar uma refatoração ampla e não testável.
+- **Registro:** adiamento documentado no ledger docs/superpowers/sdd/modularizacao/progress.md
+  e no CHANGELOG.md; decisão do usuário em m01896 (autorização de fechamento).
 
 ### 3.5. Validação Final
 - **Foco:** Garantir que tudo continua funcionando.
