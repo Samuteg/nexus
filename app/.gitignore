@@ -6,15 +6,14 @@
 # Estes diretórios contêm caches, advisory-db clone e binários baixados —
 # não pertencem ao repositório de código-fonte.
 
-app/.cargo/
-app/target/
-app/nextest_output.log
-app/licenses.json
+.cargo/
+target/
+nextest_output.log
 licenses.json
 
 # Binários baixados e banco de dados de advisories (regeneráveis via
-# app/tools/install.sh). Mantém app/tools/install.sh e app/tools/README.md
+# tools/install.sh). Mantém tools/install.sh e tools/README.md
 # rastreados.
-app/tools/advisory-db/
-app/tools/audit/
-app/tools/bin/
+tools/advisory-db/
+tools/audit/
+tools/bin/

@@ -4,13 +4,7 @@ members = [
     "crates/nexus-core",
     "crates/nexus-storage",
     "crates/nexus-ui",
-    ".",
 ]
-
-[workspace.package]
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
 
 [workspace.dependencies]
 eframe = { version = "0.29.1", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "persistence"] }

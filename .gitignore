@@ -27,4 +27,7 @@ app/app/shots/
 app/shots/
 
 # NEXUS data directory (created at runtime)
-.nexus/
+.nexus/licenses.json
+
+# cargo-deny generated license report
+licenses.json

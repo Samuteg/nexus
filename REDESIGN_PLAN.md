@@ -11,7 +11,7 @@ This document outlines a practical redesign strategy for the NEXUS Personal Know
 3. **Advanced Features**: Comprehensive feature set matching PRD
 4. **Performance**: Efficient indexing and search capabilities
 5. **Recovery System**: Robust backup and recovery mechanism
-6. **Modern Architecture**: Rust + egui + Tauri 2 stack
+6. **Modern Architecture**: Rust + egui (eframe) — desktop nativa pura, sem Tauri, sem WebView
 
 ### Areas for Improvement
 1. **Visual Design**: Lacks modern, sophisticated aesthetic (based on Obsidian inspiration)
