@@ -152,3 +152,151 @@ pub fn format_timestamp(seconds: u64) -> String {
 pub fn mtime_of(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
+
+// Trait implementation for SettingsRepository
+use crate::repository::RepoResult;
+use crate::{RepositoryError, SettingsRepository};
+
+impl SettingsRepository for Settings {
+    fn save(&self) {
+        Settings::save(self);
+    }
+    fn touch_recent(&mut self, root: &Path) {
+        Settings::touch_recent(self, root);
+    }
+    fn forget_recent(&mut self, root: &Path) {
+        Settings::forget_recent(self, root);
+    }
+    fn workspace(&self, root: &Path) -> WorkspaceState {
+        Settings::workspace(self, root)
+    }
+    fn theme(&self) -> ThemeMode {
+        self.theme
+    }
+    fn accent(&self) -> usize {
+        self.accent
+    }
+    fn font_size(&self) -> f32 {
+        self.font_size
+    }
+    fn reading_size(&self) -> f32 {
+        self.reading_size
+    }
+    fn autosave_ms(&self) -> u64 {
+        self.autosave_ms
+    }
+    fn last_vault(&self) -> Option<&str> {
+        self.last_vault.as_deref()
+    }
+    fn recent_vaults(&self) -> &[String] {
+        &self.recent_vaults
+    }
+    fn onboarding_seen(&self) -> bool {
+        self.onboarding_seen
+    }
+    fn set_theme(&mut self, theme: ThemeMode) {
+        self.theme = theme;
+    }
+    fn set_accent(&mut self, accent: usize) {
+        self.accent = accent;
+    }
+    fn set_font_size(&mut self, size: f32) {
+        self.font_size = size;
+    }
+    fn set_reading_size(&mut self, size: f32) {
+        self.reading_size = size;
+    }
+    fn set_autosave_ms(&mut self, ms: u64) {
+        self.autosave_ms = ms;
+    }
+    fn set_last_vault(&mut self, vault: Option<String>) {
+        self.last_vault = vault;
+    }
+    fn set_onboarding_seen(&mut self, seen: bool) {
+        self.onboarding_seen = seen;
+    }
+}
+
+impl SettingsRepository for Box<dyn SettingsRepository> {
+    fn save(&self) {
+        (**self).save();
+    }
+    fn touch_recent(&mut self, root: &Path) {
+        (**self).touch_recent(root);
+    }
+    fn forget_recent(&mut self, root: &Path) {
+        (**self).forget_recent(root);
+    }
+    fn workspace(&self, root: &Path) -> WorkspaceState {
+        (**self).workspace(root)
+    }
+    fn theme(&self) -> ThemeMode {
+        (**self).theme()
+    }
+    fn accent(&self) -> usize {
+        (**self).accent()
+    }
+    fn font_size(&self) -> f32 {
+        (**self).font_size()
+    }
+    fn reading_size(&self) -> f32 {
+        (**self).reading_size()
+    }
+    fn autosave_ms(&self) -> u64 {
+        (**self).autosave_ms()
+    }
+    fn last_vault(&self) -> Option<&str> {
+        (**self).last_vault()
+    }
+    fn recent_vaults(&self) -> &[String] {
+        (**self).recent_vaults()
+    }
+    fn onboarding_seen(&self) -> bool {
+        (**self).onboarding_seen()
+    }
+    fn set_theme(&mut self, theme: ThemeMode) {
+        (**self).set_theme(theme);
+    }
+    fn set_accent(&mut self, accent: usize) {
+        (**self).set_accent(accent);
+    }
+    fn set_font_size(&mut self, size: f32) {
+        (**self).set_font_size(size);
+    }
+    fn set_reading_size(&mut self, size: f32) {
+        (**self).set_reading_size(size);
+    }
+    fn set_autosave_ms(&mut self, ms: u64) {
+        (**self).set_autosave_ms(ms);
+    }
+    fn set_last_vault(&mut self, vault: Option<String>) {
+        (**self).set_last_vault(vault);
+    }
+    fn set_onboarding_seen(&mut self, seen: bool) {
+        (**self).set_onboarding_seen(seen);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trait_check_settings_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Settings>();
+    }
+
+    #[test]
+    fn trait_check_workspacestate_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<WorkspaceState>();
+    }
+
+    #[test]
+    fn trait_check_dyn_settings_repo_send_sync() {
+        // Box<dyn SettingsRepository> must be Send + Sync
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Box<dyn crate::repository::SettingsRepository>>();
+    }
+}

@@ -6,6 +6,7 @@
 //! the same note, so a burst of typing costs one write, and it reports every
 //! outcome back so the tab can adopt the new mtime and know what is on disk.
 
+use crate::repository::RepoResult;
 use crate::vault;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,12 +24,12 @@ pub struct SaveJob {
     pub sync: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct SaveOutcome {
     pub rel: String,
     pub text: String,
     /// New modification time on success, the error message otherwise.
-    pub result: Result<Option<SystemTime>, String>,
+    pub result: RepoResult<Option<SystemTime>>,
 }
 
 /// Keeps only the newest job per note, preserving the order in which each note
@@ -114,6 +115,39 @@ impl SaveWorker {
     }
 }
 
+// Trait implementation for SaveQueueRepository
+use crate::SaveQueueRepository;
+
+impl SaveQueueRepository for SaveWorker {
+    fn submit(&self, job: SaveJob) {
+        SaveWorker::submit(self, job);
+    }
+    fn cancel(&self, root: &Path, rel: &str) {
+        SaveWorker::cancel(self, root, rel);
+    }
+    fn drain(&self) -> Vec<SaveOutcome> {
+        SaveWorker::drain(self)
+    }
+    fn shutdown_box(self: Box<Self>) -> Vec<SaveOutcome> {
+        (*self).shutdown()
+    }
+}
+
+impl SaveQueueRepository for Box<dyn SaveQueueRepository> {
+    fn submit(&self, job: SaveJob) {
+        (**self).submit(job);
+    }
+    fn cancel(&self, root: &Path, rel: &str) {
+        (**self).cancel(root, rel);
+    }
+    fn drain(&self) -> Vec<SaveOutcome> {
+        (**self).drain()
+    }
+    fn shutdown_box(self: Box<Self>) -> Vec<SaveOutcome> {
+        (*self).shutdown_box()
+    }
+}
+
 fn worker_loop(
     jobs: Receiver<SaveJob>,
     results: Sender<SaveOutcome>,
@@ -128,7 +162,7 @@ fn worker_loop(
             }
             let result = match vault::write_note_at(&job.root, &job.rel, &job.text, job.sync) {
                 Ok(()) => Ok(mtime_of(&job.root, &job.rel)),
-                Err(err) => Err(err),
+                Err(err) => Err(crate::repository::RepositoryError::Vault(err)),
             };
             let outcome = SaveOutcome {
                 rel: job.rel,
@@ -160,7 +194,7 @@ fn mtime_of(root: &Path, rel: &str) -> Option<SystemTime> {
 
 #[cfg(test)]
 mod tests {
-    use super::{coalesce, SaveJob, SaveWorker};
+    use super::{coalesce, SaveJob, SaveOutcome, SaveWorker};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -264,5 +298,40 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "temporários restantes: {leftovers:?}");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    // Trait auto-checks (compile-time)
+    #[test]
+    fn trait_check_saveworker_send() {
+        // SaveWorker: Sender<SaveJob> (Send+Sync), Receiver<SaveOutcome> (Send),
+        // Arc<Mutex<>> (Send+Sync), JoinHandle (Send+Sync) = Send + !Sync
+        fn assert_send<T: Send>() {}
+        assert_send::<SaveWorker>();
+    }
+
+    #[test]
+    fn trait_check_saveworker_not_sync() {
+        // SaveWorker contains Receiver which is !Sync
+        // fn assert_sync<T: Sync>() {}
+        // assert_sync::<SaveWorker>();
+    }
+
+    #[test]
+    fn trait_check_savejob_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SaveJob>();
+    }
+
+    #[test]
+    fn trait_check_saveoutcome_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SaveOutcome>();
+    }
+
+    #[test]
+    fn trait_check_dyn_savequeue_repo_send() {
+        // Box<dyn SaveQueueRepository> must be Send (not Sync due to SaveWorker !Sync)
+        fn assert_send<T: Send>() {}
+        assert_send::<Box<dyn crate::repository::SaveQueueRepository>>();
     }
 }

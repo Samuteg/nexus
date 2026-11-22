@@ -389,6 +389,16 @@ impl Vault {
     pub fn absolute(&self, rel: &str) -> Result<PathBuf, String> {
         safe_join(&self.root, rel)
     }
+
+    /// Returns all note relative paths (required by IndexRepository).
+    pub fn all_note_rels(&self) -> Vec<String> {
+        self.notes.keys().cloned().collect()
+    }
+
+    /// Returns NoteMeta for a given relative path (required by IndexRepository).
+    pub fn get_note_meta(&self, rel: &str) -> Option<&NoteMeta> {
+        self.notes.get(rel)
+    }
 }
 
 pub fn scan_dir(
@@ -546,6 +556,66 @@ pub fn seed_new_vault_if_empty(root: &Path) -> Result<(), String> {
     seed_new_vault(root)
 }
 
+// Trait implementation for VaultRepository
+use crate::repository::{RepoResult, RepositoryError, VaultRepository};
+
+impl VaultRepository for Vault {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn tree(&self) -> &[TreeNode] {
+        &self.tree
+    }
+    fn notes(&self) -> &std::collections::BTreeMap<String, NoteMeta> {
+        &self.notes
+    }
+    fn errors(&self) -> &[String] {
+        &self.errors
+    }
+    fn rescan(&mut self) {
+        Vault::rescan(self);
+    }
+    fn rel_of(&self, path: &Path) -> Option<String> {
+        Vault::rel_of(self, path)
+    }
+    fn load(&self, rel: &str) -> RepoResult<String> {
+        Vault::load(self, rel).map_err(|e| RepositoryError::Vault(e))
+    }
+    fn save(&self, rel: &str, content: &str) -> RepoResult<()> {
+        Vault::save(self, rel, content).map_err(|e| RepositoryError::Vault(e))
+    }
+    fn save_quick(&self, rel: &str, content: &str) -> RepoResult<()> {
+        Vault::save_quick(self, rel, content).map_err(|e| RepositoryError::Vault(e))
+    }
+    fn create_note(&mut self, dir_rel: &str, name: &str) -> RepoResult<String> {
+        Vault::create_note(self, dir_rel, name).map_err(|e| RepositoryError::Vault(e))
+    }
+    fn create_folder(&mut self, dir_rel: &str, name: &str) -> RepoResult<String> {
+        Vault::create_folder(self, dir_rel, name).map_err(|e| RepositoryError::Vault(e))
+    }
+    fn rename(&mut self, from: &str, to: &str) -> RepoResult<String> {
+        Vault::rename(self, from, to).map_err(|e| RepositoryError::Vault(e))
+    }
+    fn trash(&mut self, rel: &str) -> RepoResult<String> {
+        Vault::trash(self, rel).map_err(|e| RepositoryError::Vault(e))
+    }
+    fn resolve_link(&self, target: &str, from_rel: &str) -> Option<String> {
+        Vault::resolve_link(self, target, from_rel)
+    }
+    fn absolute(&self, rel: &str) -> RepoResult<std::path::PathBuf> {
+        Vault::absolute(self, rel).map_err(|e| RepositoryError::Vault(e))
+    }
+    fn all_note_rels(&self) -> Vec<String> {
+        Vault::all_note_rels(self)
+    }
+    fn get_note_meta(&self, rel: &str) -> Option<&NoteMeta> {
+        Vault::get_note_meta(self, rel)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,5 +749,26 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "temporários sobrando: {leftovers:?}");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    // Trait auto-checks (compile-time)
+    #[test]
+    fn trait_check_vault_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Vault>();
+    }
+
+    #[test]
+    fn trait_check_vault_sync() {
+        // Vault contains no RefCell/Mutex/UnsafeCell, so it IS Sync
+        fn assert_sync<T: Sync>() {}
+        assert_sync::<Vault>();
+    }
+
+    #[test]
+    fn trait_check_dyn_vault_repo_send_sync() {
+        // Box<dyn VaultRepository> must be Send + Sync
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Box<dyn crate::repository::VaultRepository>>();
     }
 }

@@ -131,38 +131,33 @@ impl Index {
         self.mark_dirty();
     }
 
-    pub fn sync_from_vault(&mut self, vault: &Vault) {
-        for rel in vault.notes.keys() {
-            let Ok(path) = safe_join(&vault.root, rel) else {
-                continue;
-            };
-            let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-            if self
-                .entries
-                .get(rel)
-                .is_some_and(|entry| entry.mtime.is_some() && entry.mtime == mtime)
-            {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let Ok(content) = String::from_utf8(bytes) else {
-                continue;
-            };
-            self.upsert(rel, &content);
-            if let Some(entry) = self.entries.get_mut(rel) {
-                entry.mtime = mtime;
+    /// Upsert using NoteMeta from Vault and content loaded via VaultRepository.
+    fn upsert_with_meta_and_content(&mut self, rel: &str, meta: &NoteMeta, content: &str) {
+        self.upsert(rel, content);
+        if let Some(entry) = self.entries.get_mut(rel) {
+            entry.title = meta.title.clone();
+        }
+    }
+
+    pub fn sync_from_vault(&mut self, vault: &dyn VaultRepository) {
+        let rels = vault.all_note_rels();
+        for rel in rels {
+            if let Some(meta) = vault.get_note_meta(&rel) {
+                // Load content via trait
+                if let Ok(content) = vault.load(&rel) {
+                    self.upsert_with_meta_and_content(&rel, meta, &content);
+                }
             }
         }
 
-        let stale: Vec<String> = self
-            .entries
-            .keys()
-            .filter(|rel| !vault.notes.contains_key(*rel))
+        // Remove stale entries
+        let existing_rels: std::collections::HashSet<_> = self.entries.keys().cloned().collect();
+        let vault_rels: std::collections::HashSet<_> = vault.all_note_rels().into_iter().collect();
+        for rel in existing_rels
+            .difference(&vault_rels)
             .cloned()
-            .collect();
-        for rel in stale {
+            .collect::<Vec<_>>()
+        {
             self.remove(&rel);
         }
     }
@@ -404,7 +399,7 @@ impl Index {
         out
     }
 
-    pub fn backlinks(&self, vault: &Vault, target_rel: &str) -> Vec<Backlink> {
+    pub fn backlinks(&self, vault: &dyn VaultRepository, target_rel: &str) -> Vec<Backlink> {
         let mut out = Vec::new();
         for entry in self.entries.values() {
             if entry.rel == target_rel {
@@ -429,7 +424,11 @@ impl Index {
         out
     }
 
-    pub fn outgoing(&self, vault: &Vault, rel: &str) -> Vec<(String, Option<String>)> {
+    pub fn outgoing(
+        &self,
+        vault: &dyn VaultRepository,
+        rel: &str,
+    ) -> Vec<(String, Option<String>)> {
         let mut out = Vec::new();
         if let Some(entry) = self.entries.get(rel) {
             for link in &entry.links {
@@ -635,6 +634,62 @@ pub fn spawn_build(root: PathBuf, rels: Vec<String>) -> Receiver<IndexMsg> {
     rx
 }
 
+// Trait implementation for IndexRepository
+use crate::repository::{IndexRepository, RepoResult, RepositoryError, VaultRepository};
+use crate::NoteMeta;
+
+impl IndexRepository for Index {
+    fn get(&self, rel: &str) -> Option<&IndexedNote> {
+        Index::get(self, rel)
+    }
+    fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+        Index::search(self, query, limit)
+    }
+    fn all_tags(&self) -> Vec<(String, usize)> {
+        Index::all_tags(self)
+    }
+    fn backlinks(&self, vault: &dyn VaultRepository, target_rel: &str) -> Vec<Backlink> {
+        Index::backlinks(self, vault, target_rel)
+    }
+    fn outgoing(&self, vault: &dyn VaultRepository, rel: &str) -> Vec<(String, Option<String>)> {
+        Index::outgoing(self, vault, rel)
+    }
+    fn sync_from_vault(&mut self, vault: &dyn VaultRepository) {
+        Index::sync_from_vault(self, vault)
+    }
+    fn upsert(&mut self, rel: &str, content: &str) {
+        Index::upsert(self, rel, content);
+    }
+    fn rename(&mut self, old: &str, new: &str) {
+        // Delegate to Index::rename_prefix which handles both files and folders
+        Index::rename_prefix(self, old, new);
+    }
+    fn rename_prefix(&mut self, old: &str, new: &str) {
+        Index::rename_prefix(self, old, new);
+    }
+    fn remove(&mut self, rel: &str) {
+        Index::remove(self, rel);
+    }
+    fn remove_prefix(&mut self, prefix: &str) {
+        Index::remove_prefix(self, prefix);
+    }
+    fn snapshot(&self) -> RepoResult<IndexSnapshot> {
+        Ok(IndexSnapshot::from_index(self))
+    }
+    fn mark_dirty(&mut self) {
+        Index::mark_dirty(self);
+    }
+    fn rebuild_inverted(&self) {
+        Index::rebuild_inverted(self);
+    }
+    fn inverted(&self, word: &str) -> Vec<(String, usize)> {
+        Index::inverted(self, word)
+    }
+    fn save_index(&self, path: &Path) -> RepoResult<()> {
+        crate::index::save_index(self, path).map_err(RepositoryError::Io)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,5 +856,26 @@ mod tests {
                 assert!(hit_rels.contains(rel), "search missed {rel} for {term}");
             }
         }
+    }
+
+    // Trait auto-checks (compile-time)
+    #[test]
+    fn trait_check_index_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Index>();
+    }
+
+    #[test]
+    fn trait_check_index_not_sync() {
+        // Index contains RefCell/Cell for inverted index
+        // fn assert_sync<T: Sync>() {}
+        // assert_sync::<Index>();
+    }
+
+    #[test]
+    fn trait_check_dyn_index_repo_send() {
+        // Box<dyn IndexRepository> must be Send (not Sync due to RefCell/Cell)
+        fn assert_send<T: Send>() {}
+        assert_send::<Box<dyn crate::repository::IndexRepository>>();
     }
 }
