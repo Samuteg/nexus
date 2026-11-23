@@ -569,6 +569,91 @@ pub fn load_index(root: &Path) -> Option<IndexSnapshot> {
     Some(snap)
 }
 
+/// Hybrid index that syncs in-memory Index with SQLite backend.
+/// Part of ETAPA 4 integration.
+pub struct IndexWithSqlite {
+    /// Primary in-memory index (fast lookups)
+    pub inner: Index,
+    /// Optional SQLite backend for persistence/search acceleration
+    sqlite: Option<SqliteIndex>,
+    /// Root path for locating the vault
+    root: PathBuf,
+}
+
+impl IndexWithSqlite {
+    /// Creates a new hybrid index, loading from SQLite if available.
+    pub fn open(root: PathBuf) -> Self {
+        let sqlite = open_sqlite_if_exists(&root);
+        Self {
+            inner: Index::default(),
+            sqlite,
+            root,
+        }
+    }
+
+    /// Opens an index and syncs from vault if needed.
+    pub fn open_and_sync(&mut self, vault: &dyn crate::VaultRepository) {
+        self.inner.sync_from_vault(vault);
+        // Also update SQLite if available
+        if let Some(ref sqlite) = self.sqlite {
+            for entry in self.inner.entries.values() {
+                let _ = sqlite.upsert(entry);
+            }
+        }
+    }
+
+    /// Persists changes to SQLite and JSON snapshot.
+    pub fn persist(&self) -> RepoResult<()> {
+        // Persist to SQLite
+        if let Some(ref sqlite) = self.sqlite {
+            for entry in self.inner.entries.values() {
+                let _ = sqlite.upsert(entry);
+            }
+        }
+
+        // Also save JSON snapshot as backup
+        let _ = save_index(&self.inner, &self.root);
+
+        Ok(())
+    }
+
+    /// Searches using SQLite FTS5 if available, falls back to in-memory.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+        if let Some(ref sqlite) = self.sqlite {
+            // Try FTS5 search first
+            if let Ok(results) = sqlite.search(query, limit) {
+                if !results.is_empty() {
+                    return results;
+                }
+            }
+        }
+        self.inner.search(query, limit)
+    }
+
+    /// Gets all tags, using SQLite if available.
+    pub fn all_tags(&self) -> Vec<(String, usize)> {
+        if let Some(ref sqlite) = self.sqlite {
+            sqlite.all_tags().unwrap_or_else(|_| self.inner.all_tags())
+        } else {
+            self.inner.all_tags()
+        }
+    }
+
+    /// Returns the SQLite database path if it exists.
+    pub fn sqlite_path(&self) -> Option<&Path> {
+        self.sqlite.as_ref().map(|s| s.path())
+    }
+}
+
+impl std::fmt::Debug for IndexWithSqlite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexWithSqlite")
+            .field("inner", &self.inner)
+            .field("sqlite", &self.sqlite)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 fn index_with(notes: &[(&str, &str)]) -> Index {
     let mut idx = Index::default();

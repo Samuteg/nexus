@@ -28,7 +28,7 @@ pub use crate::vault::{NoteMeta, TreeNode};
 
 // ETAPA 4: SQLite backend re-exports
 pub use crate::index::{
-    is_sqlite_enabled, open_sqlite_if_exists, sqlite_db_exists, sqlite_db_path,
+    is_sqlite_enabled, open_sqlite_if_exists, sqlite_db_exists, sqlite_db_path, IndexWithSqlite,
 };
 pub use crate::sqlite::SqliteIndex;
 
