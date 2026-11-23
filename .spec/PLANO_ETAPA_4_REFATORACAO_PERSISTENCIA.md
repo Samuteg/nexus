@@ -152,9 +152,9 @@ pub trait IndexDb: Send + Sync {
 
 ### Build & Test
 - [x] `cargo build --workspace` limpo (sem warnings)
-- [x] `cargo test --workspace` 100% passando (40 testes)
+- [x] `cargo test --workspace` 100% passando (102 testes)
 - [x] `cargo clippy --workspace` sem novos warnings
-- [ ] `cargo fmt --check` aprovado
+- [x] `cargo fmt --check` aprovado
 
 ### Funcionalidade
 - [x] Busca usa SQLite FTS5 (implementado em `sqlite.rs`)
