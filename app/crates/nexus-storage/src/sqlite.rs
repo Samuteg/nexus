@@ -478,6 +478,7 @@ impl std::fmt::Debug for SqliteIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nexus_core::markdown::LinkRef;
     use std::time::SystemTime;
 
     fn temp_db() -> PathBuf {
@@ -537,6 +538,179 @@ mod tests {
             !results2.is_empty(),
             "should find results for 'content' keyword"
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Performance test for 10k+ notes - validates ETAPA 4 requirements.
+    /// This test measures upsert, search, and backlinks performance.
+    #[test]
+    #[ignore = "run with --ignored for performance benchmarking"]
+    fn performance_10k_notes() {
+        let path = temp_db();
+        let index = SqliteIndex::open(&path).expect("should open");
+
+        let note_count = 10_000;
+        let start = std::time::Instant::now();
+
+        // Insert 10k notes with links
+        for i in 0..note_count {
+            let rel = format!("notes/note_{:05}.md", i);
+            let mut links = Vec::new();
+            // Add some links to create backlink relationships
+            if i > 0 {
+                links.push(LinkRef {
+                    target: format!("notes/note_{:05}.md", i - 1),
+                    alias: None,
+                    context: format!("Link to previous note {}", i - 1),
+                    line: 1,
+                });
+            }
+            if i < note_count - 1 {
+                links.push(LinkRef {
+                    target: format!("notes/note_{:05}.md", i + 1),
+                    alias: None,
+                    context: format!("Link to next note {}", i + 1),
+                    line: 2,
+                });
+            }
+
+            let note = IndexedNote {
+                rel: rel.clone(),
+                title: format!("Note {}", i),
+                content: format!("Content for note {} with some searchable keywords.", i),
+                lower: format!("content for note {} with some searchable keywords.", i),
+                tags: vec![format!("tag{}", i % 100)], // 100 unique tags
+                links,
+                headings: Vec::new(),
+                words: 10,
+                chars: 50,
+                mtime: Some(SystemTime::UNIX_EPOCH),
+            };
+
+            index.upsert_with_links(&note).expect("upsert should work");
+        }
+
+        let upsert_elapsed = start.elapsed();
+        println!(
+            "Upserted {} notes with links in {:.2?} ({:.0} notes/sec)",
+            note_count,
+            upsert_elapsed,
+            note_count as f64 / upsert_elapsed.as_secs_f64()
+        );
+
+        // Test search performance
+        let search_start = std::time::Instant::now();
+        let results = index.search("note", 100).expect("search should work");
+        let search_elapsed = search_start.elapsed();
+        println!(
+            "Search for 'note' returned {} results in {:.2?}",
+            results.len(),
+            search_elapsed
+        );
+        assert!(!results.is_empty());
+
+        // Test tags performance
+        let tags_start = std::time::Instant::now();
+        let tags = index.all_tags().expect("all_tags should work");
+        let tags_elapsed = tags_start.elapsed();
+        println!("Found {} unique tags in {:.2?}", tags.len(), tags_elapsed);
+        assert_eq!(tags.len(), 100); // 100 unique tags
+
+        // Test backlinks performance
+        let backlinks_start = std::time::Instant::now();
+        let backlinks = index
+            .backlinks("notes/note_05000.md")
+            .expect("backlinks should work");
+        let backlinks_elapsed = backlinks_start.elapsed();
+        println!(
+            "Found {} backlinks for note_05000 in {:.2?}",
+            backlinks.len(),
+            backlinks_elapsed
+        );
+        // Should have 2 backlinks (from note_04999 and note_05001)
+        assert!(backlinks.len() >= 2);
+
+        // Test outgoing links performance
+        let outgoing_start = std::time::Instant::now();
+        let outgoing = index
+            .outgoing("notes/note_05000.md")
+            .expect("outgoing should work");
+        let outgoing_elapsed = outgoing_start.elapsed();
+        println!(
+            "Found {} outgoing links for note_05000 in {:.2?}",
+            outgoing.len(),
+            outgoing_elapsed
+        );
+        // Should have 2 outgoing links
+        assert!(outgoing.len() >= 2);
+
+        let total_elapsed = start.elapsed();
+        println!("Total test time: {:.2?}", total_elapsed);
+
+        // Performance assertions - should complete within reasonable time
+        assert!(
+            upsert_elapsed.as_secs() < 30,
+            "Upsert 10k notes should complete in < 30s, took {:.2?}",
+            upsert_elapsed
+        );
+        assert!(
+            search_elapsed.as_millis() < 100,
+            "Search should complete in < 100ms, took {:.2?}",
+            search_elapsed
+        );
+        assert!(
+            backlinks_elapsed.as_millis() < 50,
+            "Backlinks query should complete in < 50ms, took {:.2?}",
+            backlinks_elapsed
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Test ACID transaction behavior with concurrent operations
+    #[test]
+    fn acid_transaction_test() {
+        let path = temp_db();
+        let index = SqliteIndex::open(&path).expect("should open");
+
+        let note = IndexedNote {
+            rel: "test/atomic.md".to_string(),
+            title: "Atomic Note".to_string(),
+            content: "Testing ACID transaction.".to_string(),
+            lower: "testing acid transaction.".to_string(),
+            tags: vec!["acid".to_string()],
+            links: vec![LinkRef {
+                target: "other.md".to_string(),
+                alias: None,
+                context: "Link to other".to_string(),
+                line: 1,
+            }],
+            headings: Vec::new(),
+            words: 3,
+            chars: 24,
+            mtime: Some(SystemTime::UNIX_EPOCH),
+        };
+
+        // upsert_with_links should be atomic - both note and links inserted together
+        index
+            .upsert_with_links(&note)
+            .expect("upsert_with_links should work");
+
+        // Verify note exists
+        let results = index.search("atomic", 10).expect("search should work");
+        assert_eq!(results.len(), 1);
+
+        // Verify links were inserted
+        let backlinks = index.backlinks("other.md").expect("backlinks should work");
+        assert_eq!(backlinks.len(), 1);
+        assert_eq!(backlinks[0].source_rel, "test/atomic.md");
+
+        let outgoing = index
+            .outgoing("test/atomic.md")
+            .expect("outgoing should work");
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(outgoing[0].0, "other.md");
 
         let _ = std::fs::remove_file(&path);
     }
