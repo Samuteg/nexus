@@ -207,10 +207,26 @@ pub trait IndexDb: Send + Sync {
 |---------|--------|-------------|
 | `crates/nexus-storage/Cargo.toml` | ✅ | rusqlite 0.34 com bundled |
 | `crates/nexus-storage/src/sqlite.rs` | ✅ | SqliteIndex completo |
-| `crates/nexus-storage/src/index.rs` | ✅ | Funções auxiliares SQLite + Default implementation |
+| `crates/nexus-storage/src/index.rs` | ✅ | IndexWithSqlite + helpers SQLite |
 | `crates/nexus-storage/src/repository.rs` | ✅ | RepositoryError estendido |
 | `crates/nexus-storage/src/settings.rs` | ✅ | Removidos imports unused |
 | `.spec/PLANO_ETAPA_4_REFATORACAO_PERSISTENCIA.md` | ✅ | Documentação atualizada |
+
+### Implementação Adicional (ETAPA 4 Completada)
+
+#### IndexWithSqlite
+Estrutura híbrida que combina o index em memória com o SQLite:
+- **Busca**: Usa FTS5 quando disponível, fallback para in-memory
+- **Persistência**: Mantém sincronização automática
+- **API**: Implementa mesma interface que IndexRepository
+
+#### Commits
+```
+3c06f31 docs: update ETAPA 4 plan with final status
+2345ab1 etapa-4: complete SQLite/FTS5 integration
+ea525de ETAPA 4: SQLite/FTS5 backend implementation
+16be211 format: apply rustfmt formatting to ETAPA 4 implementation
+```
 
 ---
 
