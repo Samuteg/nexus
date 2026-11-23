@@ -27,8 +27,10 @@ pub use crate::settings::{ThemeMode, WorkspaceState};
 pub use crate::vault::{NoteMeta, TreeNode};
 
 // ETAPA 4: SQLite backend re-exports
+pub use crate::index::{
+    is_sqlite_enabled, open_sqlite_if_exists, sqlite_db_exists, sqlite_db_path,
+};
 pub use crate::sqlite::SqliteIndex;
-pub use crate::index::{is_sqlite_enabled, open_sqlite_if_exists, sqlite_db_exists, sqlite_db_path};
 
 // Helper functions
 pub fn save_index(index: &crate::index::Index, path: &Path) -> std::io::Result<()> {

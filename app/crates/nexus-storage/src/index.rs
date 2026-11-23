@@ -1,5 +1,5 @@
-use crate::vault::{safe_join, Vault};
 use crate::sqlite::SqliteIndex;
+use crate::vault::{safe_join, Vault};
 use nexus_core::markdown::{self, Heading, LinkRef};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};

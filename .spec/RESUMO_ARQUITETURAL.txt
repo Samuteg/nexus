@@ -1,0 +1,398 @@
+NEXUS — Mega Resumo Arquitetural Página 1
+NEXUS
+MEGA RESUMO — CONTEXTO,
+STACK E DECISÕES
+ARQUITETURAIS
+Documento de continuidade técnica para encerrar a reconstrução arquitetural sem
+reabrir decisões já estabelecidas.
+METADADO REGISTRO
+Data de consolidação 22 de novembro de 2026
+Produto Aplicativo desktop de PKM (Personal Knowledge Management), local-first
+Stack principal conhecida Rust + egui/eframe
+Implementação identificada nexus-core, nexus-storage, nexus-ui
+Situação de governança Fase A concluída; Fase B ainda sem aprovação final; Fase C bloqueada
+Uso deste documento Fonte consolidada de contexto e checklist de fechamento; não substitui inspeção do
+repositório
+LEITURA IMPORTANTE: este resumo separa fatos conhecidos, decisões registradas,
+arquitetura-alvo proposta e pendências. Onde o histórico recuperado não comprova uma
+decisão, isso é explicitamente indicado — nenhuma assinatura, funcionalidade ou
+implementação é inventada.
+Índice
+1. Identidade e objetivo do produto
+2. Stack tecnológica e estado de implementação
+3. Arquitetura atual versus arquitetura-alvo
+4. Regras arquiteturais e dependências
+5. Persistência, Vault e modelo de dados
+6. Contratos, traits, factories e object safety
+7. Concorrência, fila de salvamento e erros
+8. Decisões registradas nas Fases A e B
+9. Auditoria B.7–B.12 e motivos do bloqueio
+10. Registro mestre de decisões
+11. Pendências concretas para encerramento
+12. Plano mínimo de fechamento e critérios de aceite
+13. Fora de escopo / futuro — não tratar como implementado
+
+-- 1 of 11 --
+
+NEXUS — Mega Resumo Arquitetural Página 2
+14. Prompt-base para continuar o trabalho em outra sessão
+
+-- 2 of 11 --
+
+NEXUS — Mega Resumo Arquitetural Página 3
+1. Identidade e objetivo do produto
+NEXUS é um aplicativo de Personal Knowledge Management (PKM), desktop e local-first. A proposta
+central é permitir que o usuário organize conhecimento pessoal com notas armazenadas localmente,
+usando Markdown como formato de conteúdo.
+• Local-first: os dados primários pertencem ao ambiente local do usuário; o funcionamento essencial não
+deve depender de um backend remoto.
+• Desktop nativo: aplicação desenvolvida em Rust, com interface baseada em egui/eframe.
+• Notas em Markdown: Markdown é a fonte de verdade do conteúdo das notas.
+• Indexação: o índice é mantido em memória e existe um snapshot JSON para persistência/restauração do
+estado indexado.
+• Configuração: Settings/configurações são persistidas em JSON.
+• Escopo desta reconstrução: arquitetura, contratos, limites entre camadas, dependências,
+comportamento e evidências. Redesign visual não é o foco.
+O histórico recuperado não contém uma especificação funcional completa de todas as
+telas, comandos, tipos de nota, busca, tags ou fluxos do produto. Esses itens devem ser
+extraídos do código e não presumidos.
+2. Stack tecnológica e estado de implementação
+Área Tecnologia / decisão Estado conhecido
+Linguagem Rust Stack principal confirmada
+Aplicação desktop egui / eframe Tecnologia de UI confirmada
+Conteúdo das notas Markdown em arquivos locais Fonte de verdade confirmada
+Índice Estrutura em memória Implementação atual descrita
+Snapshot do índice JSON Implementação atual descrita
+Configurações JSON Implementação atual descrita
+Persistência relacional SQLite / FTS5 Não implementado na base descrita
+Editor avançado Ropey / Yrs Direcionamento futuro, não implementação confirmada
+Backend remoto Java / Spring / PostgreSQL Direcionamento futuro, não implementado
+Colaboração / realtime WebSocket Direcionamento futuro, não implementado
+Serviços gerenciados Supabase / E2EE Possibilidades futuras, não implementadas
+Regra de leitura da stack: separar dependências efetivamente presentes no workspace
+das tecnologias citadas como possibilidades futuras. Não adicionar crates, serviços ou
+bancos ao desenho atual sem verificar Cargo.toml, Cargo.lock e código.
+3. Arquitetura atual versus arquitetura-alvo
+3.1 Arquitetura atual identificada
+Crate Responsabilidade conhecida
+nexus-core Núcleo/domínio e tipos centrais
+nexus-storage Persistência, Vault/Markdown, índice/snapshot e mecanismos de armazenamento
+nexus-ui Interface desktop egui/eframe
+
+-- 3 of 11 --
+
+NEXUS — Mega Resumo Arquitetural Página 4
+Esta é a estrutura reportada como implementação atual. Deve ser confirmada no workspace Cargo antes
+de qualquer alteração.
+3.2 Arquitetura-alvo proposta
+Crate Papel proposto Observação
+nexus-app Composition root: inicialização, montagem de dependências e
+ciclo de vida
+Proposta
+nexus-ui Interface egui/eframe; apresenta estado e encaminha
+intenções
+Proposta de limite
+nexus-core Domínio, tipos e contratos independentes de infraestrutura Direção central
+nexus-editor Responsabilidades específicas de edição de conteúdo Proposta; não presumir
+implementado
+nexus-storage Adaptadores de persistência local e repositórios Evolução do crate existente
+nexus-infrastructure Adaptadores e integrações externas/sistema operacional Proposta; não presumir
+implementado
+3.3 Direção das dependências
+A arquitetura-alvo pretende manter o domínio independente da interface e dos detalhes de persistência.
+A UI não deve acessar diretamente o armazenamento; a composição concreta deve ocorrer na aplicação.
+Não pode haver ciclos entre crates.
+O desenho é uma orientação lógica, não uma afirmação de que todos os seis crates existem ou de que
+cada aresta de dependência já foi implementada. A direção exata deve ser registrada a partir dos imports
+e manifests reais.
+4. Regras arquiteturais e dependências
+• Separação de responsabilidades: domínio, interface, persistência, edição e composição não devem ser
+misturados.
+• Inversão de dependência: consumidores dependem de contratos; implementações concretas ficam nos
+adaptadores.
+• Composition root: instancia implementações concretas e injeta abstrações nos consumidores.
+• Sem ciclos: dependências entre crates devem formar um grafo acíclico.
+• Sem vazamento de infraestrutura: tipos de UI, filesystem, banco ou framework não devem contaminar
+contratos de domínio sem justificativa.
+• Abstração com propósito: não criar traits/factories preventivos sem consumidor ou necessidade
+concreta.
+• Compatibilidade comportamental: refatorar contratos não pode alterar silenciosamente semântica de
+salvamento, cancelamento, erros ou persistência.
+• Evidência antes de conclusão: documentação e relatórios anteriores não substituem compilação, testes,
+diff e inspeção do código.
+5. Persistência, Vault e modelo de dados
+5.1 Decisões conhecidas
+• Markdown é a fonte de verdade do conteúdo das notas.
+• O Vault representa o espaço/repositório local que contém o conteúdo e os artefatos associados.
+• O índice existe em memória.
+• Há snapshot JSON do índice.
+
+-- 4 of 11 --
+
+NEXUS — Mega Resumo Arquitetural Página 5
+• Settings/configurações usam JSON.
+• SQLite não faz parte da implementação atual descrita.
+5.2 Implicações arquiteturais
+• O índice é derivado/reconstruível a partir do conteúdo persistido; não deve se tornar acidentalmente a
+fonte primária das notas.
+• A leitura/escrita de arquivos deve ficar atrás de uma fronteira de armazenamento.
+• A serialização do snapshot deve ser distinguida do modelo vivo de índice.
+• Falhas ao carregar snapshot devem ter comportamento explícito e testado (por exemplo, reconstrução
+ou erro), conforme o comportamento já implementado — não inventar uma política nova nesta fase.
+• Configurações globais e estado de workspace devem ter responsabilidades distintas, mesmo que a
+implementação atual ainda não tenha contratos separados.
+5.3 Itens a verificar no código
+• Formato e localização do Vault; normalização/canonicalização de caminhos; regras para arquivos e
+diretórios.
+• Identidade de notas, metadados, relações entre notas e tratamento de arquivos
+removidos/renomeados.
+• Formato/versionamento do snapshot JSON e compatibilidade com snapshots antigos.
+• Política de consistência entre Markdown, índice em memória e snapshot.
+• Semântica de operações concorrentes e falhas parciais de I/O.
+6. Contratos, traits, factories e object safety
+A reconstrução discutiu contratos para isolar consumidores das implementações concretas. Os nomes e
+escopos recuperados incluem VaultRepository, IndexRepository, SaveQueue/SaveWorker e SettingsStore,
+além da separação conceitual Settings/Workspace. A lista exata de quatro traits/factories auditados deve
+ser confirmada no código final.
+6.1 VaultRepository
+• Objetivo: oferecer acesso ao Vault por contrato, sem acoplar consumidores à implementação concreta.
+• O Index foi discutido como consumidor de &dyn VaultRepository.
+• O contrato deve refletir operações reais já usadas pelos consumidores; não acrescentar métodos
+hipotéticos.
+• Erros devem preservar contexto e semântica.
+6.2 IndexRepository
+• Objetivo: encapsular operações de consulta/atualização e, quando aplicável, persistência do snapshot.
+• A divisão entre leitura, mutação e snapshot foi discutida, mas não há prova suficiente para afirmar que
+três contratos separados foram aprovados.
+• Evitar expor estruturas internas como BTreeMap ou RefCell quando uma API de domínio mais estreita
+for suficiente.
+6.3 SaveQueue / SaveWorker
+• A fila precisa preservar a semântica já existente de submissão, cancelamento, drenagem e
+encerramento.
+• Existe divergência histórica entre os nomes/assinaturas submit e enqueue; resolver olhando a
+implementação e os consumidores, não escolhendo pelo relatório.
+
+-- 5 of 11 --
+
+NEXUS — Mega Resumo Arquitetural Página 6
+• wait_for_saves foi citado como ponto de divergência de testes e precisa de rastreabilidade.
+• Não alterar ordem, garantias ou momento de conclusão das operações sem testes de caracterização.
+6.4 SettingsStore e Workspace
+• Settings/configurações persistidas em JSON são conhecidas.
+• Settings e Workspace foram distinguidos conceitualmente.
+• Não há comprovação recuperada de que existam traits independentes e aprovados para ambos.
+6.5 Object safety e Factory
+Na B.1 foi identificado que um método de fábrica que retorna Self não pode ser chamado através de um
+trait object comum. O exemplo discutido foi:
+pub trait Vault { fn open(path: PathBuf) -> Result; }
+A direção adotada foi separar criação e uso: uma factory constrói uma implementação que depois é
+consumida pela abstração dinâmica. Exemplo ilustrativo da ideia, não assinatura final garantida:
+pub trait VaultFactory {\n fn open(&self;) -> Result, VaultError>;\n}
+A assinatura real deve ser lida do repositório. Não usar este exemplo para sobrescrever a API existente.
+6.6 Send / Sync
+• Send: valor pode ser transferido entre threads.
+• Sync: referências compartilhadas podem ser usadas com segurança entre threads.
+• Os bounds devem corresponder ao modelo real de concorrência e aos campos das implementações.
+• Adicionar Send + Sync a um trait não torna automaticamente sua implementação compatível.
+• A auditoria anterior registrou Vault como Send + Sync e SaveWorker como Send + !Sync; tratar isso
+como resultado a revalidar contra as assinaturas e tipos concretos.
+6.7 Erros
+Decisão registrada na B.3: não criar uma conversão universal From para todos os erros. Os erros devem
+manter tipo, origem e contexto; conversões específicas devem ser explícitas e semanticamente corretas.
+7. Concorrência, fila de salvamento e erros
+• A fila de salvamento é uma fronteira sensível: contratos não podem apagar a distinção entre aceitar
+uma tarefa, executá-la, concluí-la, cancelá-la e drenar o trabalho pendente.
+• A semântica de shutdown/Drop e o que acontece com operações pendentes precisam estar
+documentados.
+• A interface não deve bloquear indevidamente o event loop aguardando I/O; confirmar no código como o
+trabalho é agendado.
+• Erros de filesystem, serialização, validação e domínio devem continuar distinguíveis.
+• Não presumir runtime assíncrono específico (Tokio/async-std) sem verificar dependências e
+implementação.
+
+-- 6 of 11 --
+
+NEXUS — Mega Resumo Arquitetural Página 7
+8. Decisões registradas nas Fases A e B
+Fase Tema Registro consolidado
+Fase A Direção do produto e
+arquitetura
+Base local-first; Rust + egui/eframe; foco em arquitetura, não redesign
+B.1 Contratos / object safety Problema de Self em método de fábrica; direção Factory pattern
+B.2 Acoplamento do Index Uso discutido de &dyn; VaultRepository
+B.3 Índice / metadados /
+snapshot
+all_note_rels; get_note_meta; IndexSnapshot::into_index(); Index::default()
+B.3 Configurações e erros Settings em JSON; sem From universal
+B.4–B.6 Reconstrução e validação Detalhes completos não disponíveis no contexto recuperado; não inventar
+B.7 Auditoria de traits Quatro traits/factories examinados; Send/Sync e object safety avaliados
+B.10 Conformidade Auditoria posterior indicou reprovação / inconsistências
+B.11 Evidências Relatório citou quatro traits/factories, 14 trait_check e 30 testes
+caracterizadores
+B.12 Reconciliação final Reprovada; cinco pontos de divergência investigados, mas a base atual não
+permite afirmar fechamento técnico
+9. Auditoria B.7–B.12 e motivos do bloqueio
+O histórico registra que a B.12 foi apresentada como reconciliação final, mas o usuário contestou que o
+problema continuava sem solução. A decisão operacional posterior foi não avançar para B.13 nem Fase C
+e tentar uma abordagem diferente: inspeção direta e reprodutível do repositório, em vez de continuar
+produzindo relatórios narrativos.
+Divergências conhecidas
+Ponto Divergência relatada Como fechar
+Warnings Tabela apontava três preexistentes e dez
+introduzidos, mas os outputs não sustentavam
+uma conclusão consistente.
+Capturar baseline e estado atual completos, com
+mesmo comando/toolchain.
+Testes
+caracterizadores
+Contagem de testes renomeados/movidos variava
+entre cinco e sete; wait_for_saves aparecia como
+ponto de inconsistência.
+Listar nomes e módulos antes/depois; mapear cada
+teste por comportamento.
+Contratos Assinaturas finais divergiam radicalmente de
+auditorias anteriores.
+Extrair diretamente declarações e implementações
+do HEAD/working tree.
+Evidências Outputs incompletos impediam auditoria
+independente.
+Guardar saída integral de comandos e
+hashes/commit.
+Git repository.rs estava untracked e não aparecia no
+diff stat.
+Verificar status, conteúdo, intenção e
+inclusão/exclusão explícita.
+Conclusão: não declarar a Fase B aprovada até que cada divergência tenha uma evidência
+objetiva associada e a matriz de contratos corresponda exatamente ao código existente.
+
+-- 7 of 11 --
+
+NEXUS — Mega Resumo Arquitetural Página 8
+10. Registro mestre de decisões
+ID Decisão / regra Classificação
+N-001 NEXUS é um PKM desktop local-first. Confirmada
+N-002 Rust é a linguagem principal. Confirmada
+N-003 egui/eframe é a stack de UI desktop. Confirmada
+N-004 Markdown é a fonte de verdade das notas. Confirmada
+N-005 Índice em memória + snapshot JSON. Implementação descrita
+N-006 Settings/configuração em JSON. Implementação descrita
+N-007 SQLite/FTS5 não está implementado na base descrita. Confirmada no contexto
+N-008 Separar domínio, UI, persistência, edição e composição. Direção arquitetural
+N-009 nexus-app como composition root. Proposta
+N-010 nexus-editor e nexus-infrastructure como crates separados. Proposta
+N-011 Core não depende de UI ou SQLite. Regra arquitetural
+N-012 UI não acessa storage diretamente. Regra arquitetural
+N-013 Sem dependências circulares entre crates. Regra arquitetural
+N-014 Factory pattern para separar criação de uso via trait object. Direção adotada
+N-015 Index usando contrato VaultRepository dinâmico. Decisão registrada
+N-016 Não universalizar From para erros. Decisão registrada
+N-017 all_note_rels e get_note_meta foram adicionados como requisitos de contrato. Decisão registrada
+N-018 IndexSnapshot::into_index() e Index::default() foram registrados. Decisão registrada
+N-019 Preservar semântica da fila e de wait_for_saves. Obrigação de
+compatibilidade
+N-020 Validar Send/Sync nas implementações reais. Obrigação de auditoria
+N-021 Não avançar Fase C antes de aprovação técnica da B. Bloqueio operacional
+N-022 Não fazer commits ou alterações extras durante a auditoria congelada. Restrição operacional
+
+-- 8 of 11 --
+
+NEXUS — Mega Resumo Arquitetural Página 9
+11. Pendências concretas para encerramento
+ID Pendência Evidência mínima de fechamento
+P-01 Inventário real de crates e dependências Cargo.toml de workspace/crates + grafo de dependências/imports
+P-02 Assinaturas finais dos traits/factories Trechos integrais do código no estado auditado
+P-03 Correspondência trait ↔ implementação Tabela método por método, tipos, erros e bounds
+P-04 Object safety Prova de uso dos trait objects exigidos; compilação
+P-05 Send/Sync Bounds declarados + tipos concretos + testes/compilação
+P-06 SaveQueue Semântica documentada e testes de submit/enqueue, cancelamento,
+drain, shutdown
+P-07 wait_for_saves Teste(s) identificado(s), localização e comportamento coberto
+P-08 30 testes caracterizadores Inventário com nome, módulo, comportamento e status
+P-09 Warnings Baseline e estado atual obtidos pelo mesmo comando
+P-10 repository.rs Status Git, conteúdo, razão de untracked e decisão explícita
+P-11 Snapshot / Settings Fluxos de load/save e compatibilidade testados
+P-12 Arquitetura de seis crates Decisão explícita: manter proposta ou adotar; não migrar durante
+auditoria
+12. Plano mínimo de fechamento e critérios de
+aceite
+A meta é encerrar a arquitetura com o menor número de ciclos, sem criar uma nova sequência de
+relatórios que repita as mesmas alegações. O processo deve produzir um único pacote de evidências.
+Etapa 1 — Congelar a base
+• Registrar commit/HEAD, branch e estado completo do working tree.
+• Não modificar arquivos durante a coleta.
+• Identificar arquivos untracked, ignored e staged.
+Etapa 2 — Extrair a verdade do código
+• Listar todos os crates, manifests, dependências e módulos públicos.
+• Extrair os quatro traits/factories (ou corrigir a contagem caso o código mostre outra quantidade).
+• Extrair implementações concretas e todos os consumidores.
+• Gerar matriz: contrato → método → implementação → consumidor → teste.
+Etapa 3 — Validar
+• Executar comandos de formatação, check/build e testes já adotados pelo projeto, registrando versões e
+outputs completos.
+• Executar testes caracterizadores individualmente quando necessário.
+• Comparar warnings contra baseline equivalente.
+• Verificar object safety, Send/Sync e semântica de SaveQueue.
+Etapa 4 — Reconciliar e encerrar
+• Resolver cada divergência com referência a arquivo/linha, teste ou saída de comando.
+
+-- 9 of 11 --
+
+NEXUS — Mega Resumo Arquitetural Página 10
+• Não alterar código apenas para fazer contagens baterem.
+• Emitir relatório final com PASS/FAIL por critério, evidência e responsável pela decisão.
+• Aprovar a Fase B somente se todos os critérios obrigatórios passarem; caso contrário, manter bloqueio
+apenas nos itens que falharam.
+Critérios de aceite da arquitetura
+Critério Condição de aprovação
+Estrutura Crates reais e responsabilidades documentadas sem contradição.
+Dependências Grafo acíclico e limites de camada respeitados.
+Contratos Assinaturas documentadas são idênticas ao código.
+Implementações Cada método exigido possui implementação e consumidor identificados.
+Rust traits Object safety e Send/Sync comprovados para os usos necessários.
+Comportamento Testes caracterizadores cobrem semânticas críticas sem perda silenciosa.
+Qualidade Warnings comparados com baseline válido.
+Git Nenhum arquivo relevante omitido da auditoria; untracked explicado.
+Rastreabilidade Toda conclusão aponta para código, teste, comando ou decisão explícita.
+13. Fora de escopo / futuro — não tratar como
+implementado
+Tecnologia / capacidade Tratamento correto
+SQLite / FTS5 Possível evolução de indexação/pesquisa; não implementado na base descrita.
+Ropey Possível base para edição eficiente de texto; futuro.
+Yrs Possível suporte a estruturas colaborativas/CRDT; futuro.
+Java / Spring / PostgreSQL Possível backend remoto futuro; não faz parte do núcleo local atual.
+WebSocket Possível canal realtime futuro; não implementado.
+Supabase Possível serviço gerenciado futuro; não implementado.
+E2EE Direção/consideração futura; não presumir desenho criptográfico aprovado.
+Redesign visual Fora do escopo desta reconstrução arquitetural.
+Não criar interfaces ou dependências agora para acomodar essas tecnologias futuras, a menos que exista
+requisito concreto aprovado. A arquitetura deve permanecer simples e coerente com o produto que existe
+hoje.
+14. Prompt-base para continuar o trabalho
+O texto abaixo pode ser usado como instrução inicial em uma nova sessão ou agente de engenharia:
+Você está trabalhando no NEXUS, um aplicativo desktop de PKM local-first em Rust com egui/eframe. A
+implementação conhecida contém nexus-core, nexus-storage e nexus-ui. Markdown é a fonte de verdade
+das notas; o índice é mantido em memória com snapshot JSON; Settings/configurações usam JSON.
+SQLite/FTS5, Ropey/Yrs, backend Java/Spring/PostgreSQL, WebSocket, Supabase e E2EE são
+possibilidades futuras, não funcionalidades implementadas confirmadas. A arquitetura-alvo discutida
+inclui nexus-app (composition root), nexus-ui, nexus-core, nexus-editor, nexus-storage e
+nexus-infrastructure, mas os crates adicionais são proposta até verificação no workspace. O domínio não
+
+-- 10 of 11 --
+
+NEXUS — Mega Resumo Arquitetural Página 11
+deve depender da UI nem de detalhes de banco; UI não acessa storage diretamente; dependências não
+podem formar ciclos; abstrações somente quando necessárias. A B.1 discutiu Factory pattern para object
+safety; a B.2 registrou Index dependendo de &dyn; VaultRepository; a B.3 registrou all_note_rels,
+get_note_meta, IndexSnapshot::into_index(), Index::default(), Settings em JSON e rejeição de From
+universal. A auditoria B.12 não foi aceita como fechamento definitivo. Divergências relatadas: warnings,
+contagem/localização de testes caracterizadores e wait_for_saves, assinaturas de contratos divergentes,
+evidências incompletas e repository.rs untracked. A Fase B está congelada, a Fase C bloqueada, sem
+autorização para commits, refatorações ou alterações adicionais. Não produza outro relatório narrativo
+baseado em suposições. Inspecione primeiro o repositório real e gere uma matriz verificável de crates,
+contratos, implementações, consumidores, testes e estado Git. Diferencie explicitamente confirmado,
+proposto, pendente e reprovado. Só declare a arquitetura encerrada quando cada critério tiver evidência
+reproduzível.
+FIM DO DOCUMENTO — Mega resumo arquitetural NEXUS | 22/11/2026
+
+-- 11 of 11 --
+
