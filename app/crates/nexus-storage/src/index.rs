@@ -1,4 +1,5 @@
 use crate::vault::{safe_join, Vault};
+use crate::sqlite::SqliteIndex;
 use nexus_core::markdown::{self, Heading, LinkRef};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -53,6 +54,28 @@ impl Default for Index {
             index_dirty_at: None,
         }
     }
+}
+
+/// Path to the SQLite database for index persistence.
+/// Part of ETAPA 4: SQLite/FTS5 backend for index storage.
+pub fn sqlite_db_path(root: &Path) -> PathBuf {
+    root.join(".nexus").join("index.db")
+}
+
+/// Checks if SQLite is available (rusqlite feature enabled).
+pub fn is_sqlite_enabled() -> bool {
+    true // Always true when built with rusqlite dependency
+}
+
+/// Checks if a SQLite index database exists.
+pub fn sqlite_db_exists(root: &Path) -> bool {
+    sqlite_db_path(root).exists()
+}
+
+/// Opens a SQLite index if it exists, returns None otherwise.
+pub fn open_sqlite_if_exists(root: &Path) -> Option<SqliteIndex> {
+    let path = sqlite_db_path(root);
+    SqliteIndex::open(&path).ok()
 }
 
 #[derive(Clone, Debug)]

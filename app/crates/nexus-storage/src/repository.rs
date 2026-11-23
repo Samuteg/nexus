@@ -21,6 +21,9 @@ pub enum RepositoryError {
     SaveQueue(String),
     Settings(String),
     Io(std::io::Error),
+    Sqlite(rusqlite::Error),
+    Serde(serde_json::Error),
+    LockPoison,
 }
 
 impl std::fmt::Display for RepositoryError {
@@ -31,6 +34,9 @@ impl std::fmt::Display for RepositoryError {
             RepositoryError::SaveQueue(e) => write!(f, "SaveQueue error: {e}"),
             RepositoryError::Settings(e) => write!(f, "Settings error: {e}"),
             RepositoryError::Io(e) => write!(f, "IO error: {e}"),
+            RepositoryError::Sqlite(e) => write!(f, "SQLite error: {e}"),
+            RepositoryError::Serde(e) => write!(f, "Serde error: {e}"),
+            RepositoryError::LockPoison => write!(f, "Lock poisoning occurred"),
         }
     }
 }

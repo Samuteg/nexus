@@ -37,7 +37,7 @@ pub struct Heading {
     pub line: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct LinkRef {
     pub target: String,
     // Kept for Phase 2 (link graph and rename-refactor); unused in Phase 1.

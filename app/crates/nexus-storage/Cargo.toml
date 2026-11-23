@@ -9,6 +9,7 @@ nexus-core = { path = "../nexus-core" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 dirs = { workspace = true }
+rusqlite = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

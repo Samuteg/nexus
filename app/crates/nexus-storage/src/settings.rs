@@ -154,8 +154,7 @@ pub fn mtime_of(path: &Path) -> Option<SystemTime> {
 }
 
 // Trait implementation for SettingsRepository
-use crate::repository::RepoResult;
-use crate::{RepositoryError, SettingsRepository};
+use crate::SettingsRepository;
 
 impl SettingsRepository for Settings {
     fn save(&self) {
