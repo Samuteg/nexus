@@ -12,6 +12,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+/// Link information extracted from indexed notes.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LinkInfo {
+    /// Relative path of the note containing the link
+    pub source_rel: String,
+    /// Type of link: "wiki", "tag", or "inline"
+    pub link_type: String,
+    /// Optional display text for the link
+    pub text: Option<String>,
+}
+
 /// SQLite-backed index implementation.
 #[derive(Clone)]
 pub struct SqliteIndex {
@@ -67,6 +78,31 @@ impl SqliteIndex {
         tx.execute(
             "CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts \
             USING fts5(title, content, tokenize='unicode61')",
+            params![],
+        )
+        .map_err(RepositoryError::Sqlite)?;
+
+        // Links table for backlinks (source -> target relationships)
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS note_links (\
+                source_rel TEXT NOT NULL,\
+                target_rel TEXT NOT NULL,\
+                link_type TEXT NOT NULL,\
+                text TEXT\
+            )",
+            params![],
+        )
+        .map_err(RepositoryError::Sqlite)?;
+
+        // Indexes for fast link queries
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_note_links_source ON note_links(source_rel)",
+            params![],
+        )
+        .map_err(RepositoryError::Sqlite)?;
+
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_note_links_target ON note_links(target_rel)",
             params![],
         )
         .map_err(RepositoryError::Sqlite)?;
@@ -236,6 +272,198 @@ impl SqliteIndex {
     /// Returns the database path.
     pub fn path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// Gets backlinks for a target note (notes that link to this note).
+    pub fn backlinks(&self, target_rel: &str) -> RepoResult<Vec<LinkInfo>> {
+        let conn = self.conn.lock().map_err(|_| RepositoryError::LockPoison)?;
+
+        let sql = "SELECT source_rel, link_type, text \
+             FROM note_links \
+             WHERE target_rel = ?1";
+
+        let mut stmt = conn.prepare(&sql).map_err(RepositoryError::Sqlite)?;
+        let rows = stmt
+            .query_map(params![target_rel], |row| {
+                Ok(LinkInfo {
+                    source_rel: row.get(0)?,
+                    link_type: row.get(1)?,
+                    text: row.get(2)?,
+                })
+            })
+            .map_err(RepositoryError::Sqlite)?;
+
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Gets outgoing links from a source note.
+    pub fn outgoing(&self, source_rel: &str) -> RepoResult<Vec<(String, Option<String>)>> {
+        let conn = self.conn.lock().map_err(|_| RepositoryError::LockPoison)?;
+
+        let sql = format!(
+            "SELECT target_rel, text \
+             FROM note_links \
+             WHERE source_rel = ?1"
+        );
+
+        let mut stmt = conn.prepare(&sql).map_err(RepositoryError::Sqlite)?;
+        let rows = stmt
+            .query_map(params![source_rel], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(RepositoryError::Sqlite)?;
+
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Updates links for a note - rebuilds the link table entry.
+    pub fn update_links(&self, note: &IndexedNote) -> RepoResult<()> {
+        let mut conn = self.conn.lock().map_err(|_| RepositoryError::LockPoison)?;
+        let tx = conn.transaction().map_err(RepositoryError::Sqlite)?;
+
+        // Remove existing links for this note
+        tx.execute(
+            "DELETE FROM note_links WHERE source_rel = ?1",
+            params![&note.rel],
+        )
+        .map_err(RepositoryError::Sqlite)?;
+
+        // Add new links
+        for link in &note.links {
+            tx.execute(
+                "INSERT INTO note_links (source_rel, target_rel, link_type, text) \
+                 VALUES (?1, ?2, 'wiki', NULL)",
+                params![&note.rel, &link.target],
+            )
+            .map_err(RepositoryError::Sqlite)?;
+        }
+
+        tx.commit().map_err(RepositoryError::Sqlite)?;
+        Ok(())
+    }
+
+    /// Performs an atomic upsert of note and its links (ACID transaction).
+    pub fn upsert_with_links(&self, note: &IndexedNote) -> RepoResult<()> {
+        let mut conn = self.conn.lock().map_err(|_| RepositoryError::LockPoison)?;
+        let tx = conn.transaction().map_err(RepositoryError::Sqlite)?;
+
+        let tags_json = serde_json::to_string(&note.tags).map_err(RepositoryError::Serde)?;
+        let links_json = serde_json::to_string(&note.links).map_err(RepositoryError::Serde)?;
+
+        let mtime_ms = note
+            .mtime
+            .map(|t| {
+                t.duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+
+        // Upsert into main metadata table
+        tx.execute(
+            "INSERT OR REPLACE INTO notes_meta \
+            (rel, title, words, chars, mtime, tags, links, content)\
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &note.rel,
+                &note.title,
+                note.words,
+                note.chars,
+                mtime_ms,
+                &tags_json,
+                &links_json,
+                &note.content
+            ],
+        )
+        .map_err(RepositoryError::Sqlite)?;
+
+        // Get the rowid for the FTS5 index
+        let rowid: i64 = tx
+            .query_row(
+                "SELECT rowid FROM notes_meta WHERE rel = ?1",
+                params![&note.rel],
+                |row| row.get(0),
+            )
+            .map_err(RepositoryError::Sqlite)?;
+
+        // Insert into FTS5 index
+        tx.execute(
+            "INSERT OR REPLACE INTO notes_fts(rowid, title, content) VALUES (?1, ?2, ?3)",
+            params![rowid, &note.title, &note.content],
+        )
+        .map_err(RepositoryError::Sqlite)?;
+
+        // Update links table
+        tx.execute(
+            "DELETE FROM note_links WHERE source_rel = ?1",
+            params![&note.rel],
+        )
+        .map_err(RepositoryError::Sqlite)?;
+
+        for link in &note.links {
+            tx.execute(
+                "INSERT INTO note_links (source_rel, target_rel, link_type, text) \
+                 VALUES (?1, ?2, 'wiki', NULL)",
+                params![&note.rel, &link.target],
+            )
+            .map_err(RepositoryError::Sqlite)?;
+        }
+
+        tx.commit().map_err(RepositoryError::Sqlite)?;
+        Ok(())
+    }
+
+    /// Rebuilds the note_links table from all notes (useful for migration).
+    pub fn rebuild_links_table(&self) -> RepoResult<()> {
+        let conn = self.conn.lock().map_err(|_| RepositoryError::LockPoison)?;
+
+        // Add note_links table if it doesn't exist
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS note_links (\
+                source_rel TEXT NOT NULL,\
+                target_rel TEXT NOT NULL,\
+                link_type TEXT NOT NULL,\
+                text TEXT\
+            )",
+            params![],
+        )
+        .map_err(RepositoryError::Sqlite)?;
+
+        conn.execute("DELETE FROM note_links", params![])
+            .map_err(RepositoryError::Sqlite)?;
+
+        // Add index for faster backlink queries
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_note_links_target ON note_links(target_rel)",
+            params![],
+        )
+        .map_err(RepositoryError::Sqlite)?;
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_note_links_source ON note_links(source_rel)",
+            params![],
+        )
+        .map_err(RepositoryError::Sqlite)?;
+
+        Ok(())
+    }
+
+    /// Migrates links from JSON snapshot to separate note_links table.
+    pub fn migrate_links_from_json(&self, notes: Vec<IndexedNote>) -> RepoResult<()> {
+        let mut conn = self.conn.lock().map_err(|_| RepositoryError::LockPoison)?;
+        let tx = conn.transaction().map_err(RepositoryError::Sqlite)?;
+
+        for note in notes {
+            for link in &note.links {
+                tx.execute(
+                    "INSERT INTO note_links (source_rel, target_rel, link_type, text) \
+                     VALUES (?1, ?2, 'wiki', NULL)",
+                    params![&note.rel, &link.target],
+                )
+                .map_err(RepositoryError::Sqlite)?;
+            }
+        }
+
+        tx.commit().map_err(RepositoryError::Sqlite)?;
+        Ok(())
     }
 }
 

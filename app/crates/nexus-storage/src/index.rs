@@ -569,6 +569,50 @@ pub fn load_index(root: &Path) -> Option<IndexSnapshot> {
     Some(snap)
 }
 
+/// Attempts to migrate from JSON index to SQLite. Returns true if migration was performed.
+pub fn migrate_json_to_sqlite(sqlite: &SqliteIndex, root: &Path) -> std::io::Result<bool> {
+    let json_path = index_path(root);
+
+    // Check if JSON exists
+    if !json_path.exists() {
+        return Ok(false);
+    }
+
+    // Check if SQLite already has data
+    if sqlite_db_exists(root) {
+        // SQLite exists, no migration needed
+        return Ok(false);
+    }
+
+    // Load from JSON
+    let snap = match load_index(root) {
+        Some(s) => s,
+        None => return Ok(false),
+    };
+
+    // Migrate entries - PersistedEntry doesn't have links/headings/mtime
+    for entry in snap.entries.iter() {
+        let note = IndexedNote {
+            rel: entry.rel.clone(),
+            title: entry.title.clone(),
+            content: entry.content.clone(),
+            lower: entry.lower.clone(),
+            tags: entry.tags.clone(),
+            links: Vec::new(), // Links will be re-parsed on next sync
+            headings: Vec::new(),
+            words: entry.words,
+            chars: entry.chars,
+            mtime: None,
+        };
+        if let Err(e) = sqlite.upsert(&note) {
+            eprintln!("Failed to migrate note {}: {:?}", entry.rel, e);
+            continue;
+        }
+    }
+
+    Ok(true)
+}
+
 /// Hybrid index that syncs in-memory Index with SQLite backend.
 /// Part of ETAPA 4 integration.
 pub struct IndexWithSqlite {
@@ -604,10 +648,10 @@ impl IndexWithSqlite {
 
     /// Persists changes to SQLite and JSON snapshot.
     pub fn persist(&self) -> RepoResult<()> {
-        // Persist to SQLite
+        // Persist to SQLite with links
         if let Some(ref sqlite) = self.sqlite {
             for entry in self.inner.entries.values() {
-                let _ = sqlite.upsert(entry);
+                let _ = sqlite.upsert_with_links(entry);
             }
         }
 
@@ -639,6 +683,60 @@ impl IndexWithSqlite {
         }
     }
 
+    /// Gets backlinks for a target note.
+    pub fn backlinks(&self, target_rel: &str) -> Vec<Backlink> {
+        if let Some(ref sqlite) = self.sqlite {
+            // Try SQLite backlinks first
+            if let Ok(links) = sqlite.backlinks(target_rel) {
+                return links
+                    .into_iter()
+                    .map(|info| {
+                        let source = info.source_rel.clone();
+                        Backlink {
+                            rel: source.clone(),
+                            title: source,
+                            context: info.text.unwrap_or_default(),
+                        }
+                    })
+                    .collect();
+            }
+        }
+        // Fallback to in-memory index
+        self.inner
+            .entries
+            .iter()
+            .filter_map(|(_, note)| {
+                note.links
+                    .iter()
+                    .find(|link| link.target == target_rel)
+                    .map(|link| Backlink {
+                        rel: note.rel.clone(),
+                        title: note.title.clone(),
+                        context: link.context.clone(),
+                    })
+            })
+            .collect()
+    }
+
+    /// Gets outgoing links from a source note.
+    pub fn outgoing(&self, source_rel: &str) -> Vec<(String, Option<String>)> {
+        if let Some(ref sqlite) = self.sqlite {
+            if let Ok(links) = sqlite.outgoing(source_rel) {
+                return links;
+            }
+        }
+        self.inner
+            .entries
+            .get(source_rel)
+            .map(|note| {
+                note.links
+                    .iter()
+                    .map(|link| (link.target.clone(), link.alias.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Returns the SQLite database path if it exists.
     pub fn sqlite_path(&self) -> Option<&Path> {
         self.sqlite.as_ref().map(|s| s.path())
@@ -651,6 +749,86 @@ impl std::fmt::Debug for IndexWithSqlite {
             .field("inner", &self.inner)
             .field("sqlite", &self.sqlite)
             .finish()
+    }
+}
+
+impl IndexRepository for IndexWithSqlite {
+    fn get(&self, rel: &str) -> Option<&IndexedNote> {
+        self.inner.get(rel)
+    }
+
+    fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+        IndexWithSqlite::search(self, query, limit)
+    }
+
+    fn all_tags(&self) -> Vec<(String, usize)> {
+        IndexWithSqlite::all_tags(self)
+    }
+
+    fn backlinks(&self, _vault: &dyn VaultRepository, target_rel: &str) -> Vec<Backlink> {
+        IndexWithSqlite::backlinks(self, target_rel)
+    }
+
+    fn outgoing(&self, _vault: &dyn VaultRepository, rel: &str) -> Vec<(String, Option<String>)> {
+        IndexWithSqlite::outgoing(self, rel)
+    }
+
+    fn sync_from_vault(&mut self, vault: &dyn VaultRepository) {
+        self.inner.sync_from_vault(vault);
+        if let Some(ref sqlite) = self.sqlite {
+            for entry in self.inner.entries.values() {
+                let _ = sqlite.upsert_with_links(entry);
+            }
+        }
+    }
+
+    fn upsert(&mut self, rel: &str, content: &str) {
+        self.inner.upsert(rel, content);
+        if let Some(ref sqlite) = self.sqlite {
+            if let Some(note) = self.inner.entries.get(rel) {
+                let _ = sqlite.upsert_with_links(note);
+            }
+        }
+    }
+
+    fn rename(&mut self, old: &str, new: &str) {
+        self.inner.rename(old, new);
+        // Note: SQLite doesn't know about renamed notes, they'll be re-upserted on next persist
+    }
+
+    fn rename_prefix(&mut self, old: &str, new: &str) {
+        self.inner.rename_prefix(old, new);
+    }
+
+    fn remove(&mut self, rel: &str) {
+        if let Some(ref sqlite) = self.sqlite {
+            let _ = sqlite.remove(rel);
+        }
+        self.inner.remove(rel);
+    }
+
+    fn remove_prefix(&mut self, prefix: &str) {
+        self.inner.remove_prefix(prefix);
+    }
+
+    fn snapshot(&self) -> RepoResult<IndexSnapshot> {
+        Ok(IndexSnapshot::from_index(&self.inner))
+    }
+
+    fn mark_dirty(&mut self) {
+        self.inner.mark_dirty();
+    }
+
+    fn rebuild_inverted(&self) {
+        self.inner.rebuild_inverted();
+    }
+
+    fn inverted(&self, word: &str) -> Vec<(String, usize)> {
+        self.inner.inverted(word)
+    }
+
+    fn save_index(&self, path: &Path) -> RepoResult<()> {
+        crate::index::save_index(&self.inner, path).map_err(RepositoryError::Io)
     }
 }
 
