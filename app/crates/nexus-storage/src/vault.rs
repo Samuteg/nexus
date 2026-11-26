@@ -582,31 +582,31 @@ impl VaultRepository for Vault {
         Vault::rel_of(self, path)
     }
     fn load(&self, rel: &str) -> RepoResult<String> {
-        Vault::load(self, rel).map_err(|e| RepositoryError::Vault(e))
+        Vault::load(self, rel).map_err(RepositoryError::Vault)
     }
     fn save(&self, rel: &str, content: &str) -> RepoResult<()> {
-        Vault::save(self, rel, content).map_err(|e| RepositoryError::Vault(e))
+        Vault::save(self, rel, content).map_err(RepositoryError::Vault)
     }
     fn save_quick(&self, rel: &str, content: &str) -> RepoResult<()> {
-        Vault::save_quick(self, rel, content).map_err(|e| RepositoryError::Vault(e))
+        Vault::save_quick(self, rel, content).map_err(RepositoryError::Vault)
     }
     fn create_note(&mut self, dir_rel: &str, name: &str) -> RepoResult<String> {
-        Vault::create_note(self, dir_rel, name).map_err(|e| RepositoryError::Vault(e))
+        Vault::create_note(self, dir_rel, name).map_err(RepositoryError::Vault)
     }
     fn create_folder(&mut self, dir_rel: &str, name: &str) -> RepoResult<String> {
-        Vault::create_folder(self, dir_rel, name).map_err(|e| RepositoryError::Vault(e))
+        Vault::create_folder(self, dir_rel, name).map_err(RepositoryError::Vault)
     }
     fn rename(&mut self, from: &str, to: &str) -> RepoResult<String> {
-        Vault::rename(self, from, to).map_err(|e| RepositoryError::Vault(e))
+        Vault::rename(self, from, to).map_err(RepositoryError::Vault)
     }
     fn trash(&mut self, rel: &str) -> RepoResult<String> {
-        Vault::trash(self, rel).map_err(|e| RepositoryError::Vault(e))
+        Vault::trash(self, rel).map_err(RepositoryError::Vault)
     }
     fn resolve_link(&self, target: &str, from_rel: &str) -> Option<String> {
         Vault::resolve_link(self, target, from_rel)
     }
     fn absolute(&self, rel: &str) -> RepoResult<std::path::PathBuf> {
-        Vault::absolute(self, rel).map_err(|e| RepositoryError::Vault(e))
+        Vault::absolute(self, rel).map_err(RepositoryError::Vault)
     }
     fn all_note_rels(&self) -> Vec<String> {
         Vault::all_note_rels(self)

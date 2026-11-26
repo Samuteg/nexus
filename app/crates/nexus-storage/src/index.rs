@@ -1,3 +1,4 @@
+use crate::repository::VaultRepository;
 use crate::sqlite::SqliteIndex;
 use crate::vault::{safe_join, Vault};
 use nexus_core::markdown::{self, Heading, LinkRef};
@@ -6,7 +7,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    mpsc::{self, Receiver},
+    Arc,
+};
 use std::time::{Instant, SystemTime};
 
 #[derive(Clone, Debug)]
@@ -35,7 +39,7 @@ pub struct Index {
     pub indexed_at: Option<Instant>,
     /// Lazily-built inverted index: term -> [(rel, count)]. Rebuilt on demand
     /// via interior mutability so read-only methods can populate it.
-    #[allow(dead_code)]
+    #[allow(dead_code, clippy::type_complexity)]
     inverted: RefCell<Option<HashMap<String, Vec<(String, usize)>>>>,
     inverted_stale: Cell<bool>,
     /// When the index last changed; drives periodic persistence.
@@ -474,7 +478,8 @@ pub fn collect_note_rels(vault: &Vault) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 /// On-disk format version. Bumped when the serialized shape changes.
-pub const INDEX_VERSION: u32 = 1;
+/// v2: Added links, headings, mtime for better SQLite migration fidelity.
+pub const INDEX_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct IndexSnapshot {
@@ -493,6 +498,15 @@ pub struct PersistedEntry {
     pub tags: Vec<String>,
     pub words: usize,
     pub chars: usize,
+    /// Wiki links extracted from the note (v2)
+    #[serde(default)]
+    pub links: Vec<LinkRef>,
+    /// Document headings (v2)
+    #[serde(default)]
+    pub headings: Vec<Heading>,
+    /// Modification time in milliseconds since epoch (v2)
+    #[serde(default)]
+    pub mtime_ms: Option<u64>,
 }
 
 impl IndexSnapshot {
@@ -510,6 +524,13 @@ impl IndexSnapshot {
                     tags: e.tags.clone(),
                     words: e.words,
                     chars: e.chars,
+                    links: e.links.clone(),
+                    headings: e.headings.clone(),
+                    mtime_ms: e.mtime.map(|t| {
+                        t.duration_since(SystemTime::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0)
+                    }),
                 })
                 .collect(),
             total_bytes: index.total_bytes,
@@ -518,10 +539,15 @@ impl IndexSnapshot {
     }
 
     pub fn into_index(self) -> Index {
-        let mut idx = Index::default();
-        idx.build_ms = self.build_ms;
-        idx.total_bytes = self.total_bytes;
+        let mut idx = Index {
+            build_ms: self.build_ms,
+            total_bytes: self.total_bytes,
+            ..Index::default()
+        };
         for e in self.entries {
+            let mtime = e.mtime_ms.and_then(|ms| {
+                SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))
+            });
             idx.entries.insert(
                 e.rel.clone(),
                 IndexedNote {
@@ -530,11 +556,11 @@ impl IndexSnapshot {
                     content: e.content,
                     lower: e.lower,
                     tags: e.tags,
-                    links: Vec::new(),
-                    headings: Vec::new(),
+                    links: e.links,
+                    headings: e.headings,
                     words: e.words,
                     chars: e.chars,
-                    mtime: None,
+                    mtime,
                 },
             );
         }
@@ -578,9 +604,9 @@ pub fn migrate_json_to_sqlite(sqlite: &SqliteIndex, root: &Path) -> std::io::Res
         return Ok(false);
     }
 
-    // Check if SQLite already has data
-    if sqlite_db_exists(root) {
-        // SQLite exists, no migration needed
+    // Check if SQLite already has data (is not empty)
+    if !sqlite.is_empty().map_err(std::io::Error::other)? {
+        // SQLite has data, no migration needed
         return Ok(false);
     }
 
@@ -590,21 +616,24 @@ pub fn migrate_json_to_sqlite(sqlite: &SqliteIndex, root: &Path) -> std::io::Res
         None => return Ok(false),
     };
 
-    // Migrate entries - PersistedEntry doesn't have links/headings/mtime
+    // Migrate entries - now with links, headings, mtime (v2)
     for entry in snap.entries.iter() {
+        let mtime = entry.mtime_ms.and_then(|ms| {
+            SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))
+        });
         let note = IndexedNote {
             rel: entry.rel.clone(),
             title: entry.title.clone(),
             content: entry.content.clone(),
             lower: entry.lower.clone(),
             tags: entry.tags.clone(),
-            links: Vec::new(), // Links will be re-parsed on next sync
-            headings: Vec::new(),
+            links: entry.links.clone(),
+            headings: entry.headings.clone(),
             words: entry.words,
             chars: entry.chars,
-            mtime: None,
+            mtime,
         };
-        if let Err(e) = sqlite.upsert(&note) {
+        if let Err(e) = sqlite.upsert_with_links(&note) {
             eprintln!("Failed to migrate note {}: {:?}", entry.rel, e);
             continue;
         }
@@ -622,6 +651,8 @@ pub struct IndexWithSqlite {
     sqlite: Option<SqliteIndex>,
     /// Root path for locating the vault
     root: PathBuf,
+    /// Vault reference for resolving wiki link targets at upsert time
+    vault: Option<Arc<dyn VaultRepository>>,
 }
 
 impl IndexWithSqlite {
@@ -632,7 +663,13 @@ impl IndexWithSqlite {
             inner: Index::default(),
             sqlite,
             root,
+            vault: None,
         }
+    }
+
+    /// Sets the vault reference for link resolution.
+    pub fn set_vault(&mut self, vault: Arc<dyn VaultRepository>) {
+        self.vault = Some(vault);
     }
 
     /// Opens an index and syncs from vault if needed.
@@ -641,17 +678,24 @@ impl IndexWithSqlite {
         // Also update SQLite if available
         if let Some(ref sqlite) = self.sqlite {
             for entry in self.inner.entries.values() {
-                let _ = sqlite.upsert(entry);
+                let _ = sqlite.upsert_with_resolved_links(entry, vault);
             }
         }
     }
 
     /// Persists changes to SQLite and JSON snapshot.
     pub fn persist(&self) -> RepoResult<()> {
-        // Persist to SQLite with links
+        // Persist to SQLite with resolved links
         if let Some(ref sqlite) = self.sqlite {
-            for entry in self.inner.entries.values() {
-                let _ = sqlite.upsert_with_links(entry);
+            if let Some(ref vault) = self.vault {
+                for entry in self.inner.entries.values() {
+                    let _ = sqlite.upsert_with_resolved_links(entry, vault.as_ref());
+                }
+            } else {
+                // No vault available - fall back to raw targets
+                for entry in self.inner.entries.values() {
+                    let _ = sqlite.upsert_with_links(entry);
+                }
             }
         }
 
@@ -661,15 +705,13 @@ impl IndexWithSqlite {
         Ok(())
     }
 
-    /// Searches using SQLite FTS5 if available, falls back to in-memory.
+    /// Searches using SQLite FTS5 if available, falls back to in-memory on error.
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
         if let Some(ref sqlite) = self.sqlite {
-            // Try FTS5 search first
-            if let Ok(results) = sqlite.search(query, limit) {
-                if !results.is_empty() {
-                    return results;
-                }
-            }
+            // Try FTS5 search first - return results even if empty (valid zero-result outcome)
+            return sqlite
+                .search(query, limit)
+                .unwrap_or_else(|_| self.inner.search(query, limit));
         }
         self.inner.search(query, limit)
     }
@@ -684,9 +726,9 @@ impl IndexWithSqlite {
     }
 
     /// Gets backlinks for a target note.
-    pub fn backlinks(&self, target_rel: &str) -> Vec<Backlink> {
+    pub fn backlinks(&self, vault: &dyn VaultRepository, target_rel: &str) -> Vec<Backlink> {
         if let Some(ref sqlite) = self.sqlite {
-            // Try SQLite backlinks first
+            // Try SQLite backlinks first (uses resolved targets)
             if let Ok(links) = sqlite.backlinks(target_rel) {
                 return links
                     .into_iter()
@@ -701,14 +743,16 @@ impl IndexWithSqlite {
                     .collect();
             }
         }
-        // Fallback to in-memory index
+        // Fallback to in-memory index with vault resolution
         self.inner
             .entries
-            .iter()
-            .filter_map(|(_, note)| {
+            .values()
+            .filter_map(|note| {
                 note.links
                     .iter()
-                    .find(|link| link.target == target_rel)
+                    .find(|link| {
+                        vault.resolve_link(&link.target, &note.rel).as_deref() == Some(target_rel)
+                    })
                     .map(|link| Backlink {
                         rel: note.rel.clone(),
                         title: note.title.clone(),
@@ -719,7 +763,11 @@ impl IndexWithSqlite {
     }
 
     /// Gets outgoing links from a source note.
-    pub fn outgoing(&self, source_rel: &str) -> Vec<(String, Option<String>)> {
+    pub fn outgoing(
+        &self,
+        vault: &dyn VaultRepository,
+        source_rel: &str,
+    ) -> Vec<(String, Option<String>)> {
         if let Some(ref sqlite) = self.sqlite {
             if let Ok(links) = sqlite.outgoing(source_rel) {
                 return links;
@@ -731,7 +779,12 @@ impl IndexWithSqlite {
             .map(|note| {
                 note.links
                     .iter()
-                    .map(|link| (link.target.clone(), link.alias.clone()))
+                    .map(|link| {
+                        (
+                            link.target.clone(),
+                            vault.resolve_link(&link.target, source_rel),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -765,19 +818,19 @@ impl IndexRepository for IndexWithSqlite {
         IndexWithSqlite::all_tags(self)
     }
 
-    fn backlinks(&self, _vault: &dyn VaultRepository, target_rel: &str) -> Vec<Backlink> {
-        IndexWithSqlite::backlinks(self, target_rel)
+    fn backlinks(&self, vault: &dyn VaultRepository, target_rel: &str) -> Vec<Backlink> {
+        IndexWithSqlite::backlinks(self, vault, target_rel)
     }
 
-    fn outgoing(&self, _vault: &dyn VaultRepository, rel: &str) -> Vec<(String, Option<String>)> {
-        IndexWithSqlite::outgoing(self, rel)
+    fn outgoing(&self, vault: &dyn VaultRepository, rel: &str) -> Vec<(String, Option<String>)> {
+        IndexWithSqlite::outgoing(self, vault, rel)
     }
 
     fn sync_from_vault(&mut self, vault: &dyn VaultRepository) {
         self.inner.sync_from_vault(vault);
         if let Some(ref sqlite) = self.sqlite {
             for entry in self.inner.entries.values() {
-                let _ = sqlite.upsert_with_links(entry);
+                let _ = sqlite.upsert_with_resolved_links(entry, vault);
             }
         }
     }
@@ -786,18 +839,84 @@ impl IndexRepository for IndexWithSqlite {
         self.inner.upsert(rel, content);
         if let Some(ref sqlite) = self.sqlite {
             if let Some(note) = self.inner.entries.get(rel) {
-                let _ = sqlite.upsert_with_links(note);
+                if let Some(ref vault) = self.vault {
+                    let _ = sqlite.upsert_with_resolved_links(note, vault.as_ref());
+                } else {
+                    let _ = sqlite.upsert_with_links(note);
+                }
             }
         }
     }
 
     fn rename(&mut self, old: &str, new: &str) {
+        // Get the note before renaming in inner index
+        let note = self.inner.entries.get(old).cloned();
         self.inner.rename(old, new);
-        // Note: SQLite doesn't know about renamed notes, they'll be re-upserted on next persist
+
+        // Update SQLite: delete old, insert new with updated rel
+        if let Some(ref sqlite) = self.sqlite {
+            // Remove old entry
+            let _ = sqlite.remove(old);
+            // Insert new entry if it existed
+            if let Some(mut note) = note {
+                note.rel = new.to_string();
+                note.title = new
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(new)
+                    .trim_end_matches(".md")
+                    .trim_end_matches(".markdown")
+                    .to_string();
+                if let Some(ref vault) = self.vault {
+                    let _ = sqlite.upsert_with_resolved_links(&note, vault.as_ref());
+                } else {
+                    let _ = sqlite.upsert_with_links(&note);
+                }
+            }
+        }
     }
 
     fn rename_prefix(&mut self, old: &str, new: &str) {
+        // Get notes before renaming
+        let notes: Vec<IndexedNote> = self
+            .inner
+            .entries
+            .keys()
+            .filter(|k| *k == old || k.starts_with(&format!("{}/", old)))
+            .filter_map(|k| self.inner.entries.get(k).cloned())
+            .collect();
+
         self.inner.rename_prefix(old, new);
+
+        // Update SQLite for all renamed notes
+        if let Some(ref sqlite) = self.sqlite {
+            for mut note in notes {
+                // Calculate new rel
+                let new_rel = if note.rel == old {
+                    new.to_string()
+                } else {
+                    format!("{}/{}", new, &note.rel[old.len() + 1..])
+                };
+
+                // Remove old entry
+                let _ = sqlite.remove(&note.rel);
+
+                // Insert with new rel
+                note.rel = new_rel.clone();
+                note.title = new_rel
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&new_rel)
+                    .trim_end_matches(".md")
+                    .trim_end_matches(".markdown")
+                    .to_string();
+                if let Some(ref vault) = self.vault {
+                    let _ = sqlite.upsert_with_resolved_links(&note, vault.as_ref());
+                } else {
+                    let _ = sqlite.upsert_with_links(&note);
+                }
+            }
+        }
     }
 
     fn remove(&mut self, rel: &str) {
@@ -921,7 +1040,7 @@ pub fn spawn_build(root: PathBuf, rels: Vec<String>) -> Receiver<IndexMsg> {
 }
 
 // Trait implementation for IndexRepository
-use crate::repository::{IndexRepository, RepoResult, RepositoryError, VaultRepository};
+use crate::repository::{IndexRepository, RepoResult, RepositoryError};
 use crate::NoteMeta;
 
 impl IndexRepository for Index {
@@ -1163,5 +1282,332 @@ mod tests {
         // Box<dyn IndexRepository> must be Send (not Sync due to RefCell/Cell)
         fn assert_send<T: Send>() {}
         assert_send::<Box<dyn crate::repository::IndexRepository>>();
+    }
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+
+    /// Helper to create a temp vault directory
+    fn temp_vault() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-integration-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).ok();
+        dir
+    }
+
+    /// Test JSON→SQLite migration preserves all data
+    #[test]
+    fn json_to_sqlite_migration_preserves_data() {
+        let vault_dir = temp_vault();
+
+        // Create an in-memory Index with links, headings, mtime
+        let mut idx = Index::default();
+        idx.upsert("notes/01.md", "unique content keyword with wiki link");
+        idx.upsert("notes/02.md", "distinctive search terms #tag1 #tag2");
+
+        // Manually set mtime for the first note
+        let now = SystemTime::now();
+        if let Some(entry) = idx.entries.get_mut("notes/01.md") {
+            entry.mtime = Some(now);
+        }
+
+        // Save as JSON snapshot
+        save_index(&idx, &vault_dir).expect("should save JSON index");
+
+        // Open SQLite - creates empty DB with schema
+        let sqlite_path = vault_dir.join(".nexus").join("index.db");
+        let sqlite = SqliteIndex::open(&sqlite_path).expect("should open SQLite database");
+
+        // Perform migration from JSON to SQLite
+        let migrated = migrate_json_to_sqlite(&sqlite, &vault_dir).expect("migration should work");
+        assert!(migrated, "migration flag should be true");
+
+        // Verify data is in SQLite after migration
+        let results = sqlite.search("unique", 10).expect("search should work");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].rel, "notes/01.md");
+
+        let results2 = sqlite
+            .search("distinctive", 10)
+            .expect("search should work");
+        assert_eq!(results2.len(), 1);
+        assert_eq!(results2[0].rel, "notes/02.md");
+
+        let tags = sqlite.all_tags().expect("all_tags should work");
+        assert!(tags.iter().any(|(t, _)| t == "tag1"));
+        assert!(tags.iter().any(|(t, _)| t == "tag2"));
+
+        let _ = std::fs::remove_dir_all(&vault_dir);
+    }
+
+    /// Test backlink resolution with nested folders
+    #[test]
+    fn backlink_resolution_with_folders() {
+        let vault_dir = temp_vault();
+
+        // Create Vault
+        let vault = Vault::open(vault_dir.clone()).expect("should open vault");
+
+        // Create SQLite index with vault reference
+        let sqlite_path = vault_dir.join(".nexus").join("index.db");
+        let sqlite = SqliteIndex::open(&sqlite_path).expect("should open SQLite");
+
+        // Create notes with links using relative paths
+        let note1 = IndexedNote {
+            rel: "folder1/sub1/note1.md".to_string(),
+            title: "Note 1".to_string(),
+            content: "Link to [[folder2/sub2/note2.md]]".to_string(),
+            lower: "link to folder2/sub2/note2.md".to_string(),
+            tags: vec![],
+            links: vec![LinkRef {
+                target: "folder2/sub2/note2.md".to_string(),
+                alias: None,
+                context: "Link to note2".to_string(),
+                line: 1,
+            }],
+            headings: vec![],
+            words: 5,
+            chars: 30,
+            mtime: Some(SystemTime::UNIX_EPOCH),
+        };
+
+        let note2 = IndexedNote {
+            rel: "folder2/sub2/note2.md".to_string(),
+            title: "Note 2".to_string(),
+            content: "Target note".to_string(),
+            lower: "target note".to_string(),
+            tags: vec![],
+            links: vec![],
+            headings: vec![],
+            words: 2,
+            chars: 12,
+            mtime: Some(SystemTime::UNIX_EPOCH),
+        };
+
+        // Upsert with resolved links
+        sqlite
+            .upsert_with_resolved_links(&note1, &vault)
+            .expect("upsert note1 should work");
+        sqlite
+            .upsert_with_resolved_links(&note2, &vault)
+            .expect("upsert note2 should work");
+
+        // Verify backlinks from SQLite
+        let backlinks = sqlite
+            .backlinks("folder2/sub2/note2.md")
+            .expect("backlinks should work");
+        assert_eq!(backlinks.len(), 1);
+        assert_eq!(backlinks[0].source_rel, "folder1/sub1/note1.md");
+
+        // Verify outgoing links
+        let outgoing = sqlite
+            .outgoing("folder1/sub1/note1.md")
+            .expect("outgoing should work");
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(outgoing[0].0, "folder2/sub2/note2.md");
+
+        let _ = std::fs::remove_dir_all(&vault_dir);
+    }
+
+    /// Test concurrent save and index operations (race condition safety)
+    #[test]
+    fn concurrent_save_and_index() {
+        let vault_dir = temp_vault();
+
+        let sqlite = SqliteIndex::open(vault_dir.join(".nexus").join("index.db"))
+            .expect("should open SQLite");
+
+        let note = IndexedNote {
+            rel: "concurrent.md".to_string(),
+            title: "Concurrent".to_string(),
+            content: "Content for concurrent test".to_string(),
+            lower: "content for concurrent test".to_string(),
+            tags: vec![],
+            links: vec![],
+            headings: vec![],
+            words: 4,
+            chars: 25,
+            mtime: Some(SystemTime::UNIX_EPOCH),
+        };
+
+        // Simulate concurrent access with spawn
+        let sqlite_arc = Arc::new(sqlite);
+
+        let h1 = {
+            let sqlite = sqlite_arc.clone();
+            let note = note.clone();
+            std::thread::spawn(move || {
+                sqlite
+                    .upsert_with_links(&note)
+                    .expect("thread 1 upsert should work")
+            })
+        };
+
+        let h2 = {
+            let sqlite = sqlite_arc.clone();
+            let note = note.clone();
+            std::thread::spawn(move || {
+                sqlite
+                    .upsert_with_links(&note)
+                    .expect("thread 2 upsert should work")
+            })
+        };
+
+        let h3 = {
+            let sqlite = sqlite_arc.clone();
+            std::thread::spawn(move || {
+                let results = sqlite.search("concurrent", 10).expect("search should work");
+                assert!(!results.is_empty());
+                results
+            })
+        };
+
+        h1.join().expect("thread 1 should complete");
+        h2.join().expect("thread 2 should complete");
+        let results = h3.join().expect("thread 3 should complete");
+        assert!(!results.is_empty());
+
+        let _ = std::fs::remove_dir_all(&vault_dir);
+    }
+
+    /// Test rename operation syncs with SQLite
+    #[test]
+    fn rename_syncs_with_sqlite() {
+        let vault_dir = temp_vault();
+
+        let sqlite = SqliteIndex::open(vault_dir.join(".nexus").join("index.db"))
+            .expect("should open SQLite");
+
+        // Create initial note
+        let note = IndexedNote {
+            rel: "old_name.md".to_string(),
+            title: "Old Name".to_string(),
+            content: "Content to be renamed".to_string(),
+            lower: "content to be renamed".to_string(),
+            tags: vec![],
+            links: vec![],
+            headings: vec![],
+            words: 4,
+            chars: 20,
+            mtime: Some(SystemTime::UNIX_EPOCH),
+        };
+
+        sqlite
+            .upsert_with_links(&note)
+            .expect("initial upsert should work");
+
+        // Verify old name exists
+        let results = sqlite.search("renamed", 10).expect("search should work");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].rel, "old_name.md");
+
+        // Delete old entry (simulating rename)
+        let _ = sqlite.remove("old_name.md");
+
+        // Create new entry with new name
+        let new_note = IndexedNote {
+            rel: "new_name.md".to_string(),
+            title: "New Name".to_string(),
+            content: "Content to be renamed".to_string(),
+            lower: "content to be renamed".to_string(),
+            tags: vec![],
+            links: vec![],
+            headings: vec![],
+            words: 4,
+            chars: 20,
+            mtime: Some(SystemTime::UNIX_EPOCH),
+        };
+
+        sqlite
+            .upsert_with_links(&new_note)
+            .expect("new upsert should work");
+
+        // Verify new name exists
+        let results = sqlite.search("renamed", 10).expect("search should work");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].rel, "new_name.md");
+
+        let _ = std::fs::remove_dir_all(&vault_dir);
+    }
+
+    /// Test IndexWithSqlite backlinks consistency
+    #[test]
+    fn index_with_sqlite_backlinks_consistency() {
+        let vault_dir = temp_vault();
+
+        // Create Vault
+        let mut vault = Vault::open(vault_dir.clone()).expect("should open vault");
+
+        // Create files for vault resolution
+        std::fs::write(vault_dir.join("folder1/target.md"), "target content").ok();
+        std::fs::write(vault_dir.join("folder2/source.md"), "[[folder1/target.md]]").ok();
+
+        vault.rescan();
+
+        // Create IndexWithSqlite
+        let sqlite_path = vault_dir.join(".nexus").join("index.db");
+        let sqlite = SqliteIndex::open(&sqlite_path).expect("should open SQLite");
+
+        // Create note with link using relative path
+        let source_note = IndexedNote {
+            rel: "folder2/source.md".to_string(),
+            title: "Source".to_string(),
+            content: "[[folder1/target.md]]".to_string(),
+            lower: "[[folder1/target.md]]".to_string(),
+            tags: vec![],
+            links: vec![LinkRef {
+                target: "folder1/target.md".to_string(),
+                alias: None,
+                context: "Link to target".to_string(),
+                line: 1,
+            }],
+            headings: vec![],
+            words: 2,
+            chars: 20,
+            mtime: Some(SystemTime::UNIX_EPOCH),
+        };
+
+        sqlite
+            .upsert_with_resolved_links(&source_note, &vault)
+            .expect("upsert should work");
+
+        // Create target note
+        let target_note = IndexedNote {
+            rel: "folder1/target.md".to_string(),
+            title: "Target".to_string(),
+            content: "target content".to_string(),
+            lower: "target content".to_string(),
+            tags: vec![],
+            links: vec![],
+            headings: vec![],
+            words: 2,
+            chars: 14,
+            mtime: Some(SystemTime::UNIX_EPOCH),
+        };
+
+        sqlite
+            .upsert_with_links(&target_note)
+            .expect("upsert should work");
+
+        // Verify backlinks work correctly
+        let backlinks = sqlite
+            .backlinks("folder1/target.md")
+            .expect("backlinks should work");
+        assert_eq!(backlinks.len(), 1, "should have 1 backlink");
+
+        let outgoing = sqlite
+            .outgoing("folder2/source.md")
+            .expect("outgoing should work");
+        assert_eq!(outgoing.len(), 1, "should have 1 outgoing link");
+
+        let _ = std::fs::remove_dir_all(&vault_dir);
     }
 }

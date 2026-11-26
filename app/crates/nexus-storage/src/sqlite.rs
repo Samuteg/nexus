@@ -6,7 +6,7 @@
 //! Part of ETAPA 4 refactoring: replaces/in addition to JSON snapshot.
 
 use crate::index::{IndexedNote, SearchHit};
-use crate::repository::{RepoResult, RepositoryError};
+use crate::repository::{RepoResult, RepositoryError, VaultRepository};
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -217,13 +217,12 @@ impl SqliteIndex {
         };
 
         // Use FTS5 match mode - join with notes_meta via rowid
-        let sql = format!(
-            "SELECT n.rel, n.title, n.chars \
+        let sql = "SELECT n.rel, n.title, n.chars \
              FROM notes_meta n \
              JOIN notes_fts fts ON n.rowid = fts.rowid \
              WHERE notes_fts MATCH ?1 \
              LIMIT ?"
-        );
+            .to_string();
 
         let mut stmt = conn.prepare(&sql).map_err(RepositoryError::Sqlite)?;
 
@@ -239,7 +238,7 @@ impl SqliteIndex {
             .map_err(RepositoryError::Sqlite)?;
 
         let mut results: Vec<SearchHit> = rows.filter_map(|r| r.ok()).collect();
-        results.sort_by(|a, b| b.score.cmp(&a.score));
+        results.sort_by_key(|a| std::cmp::Reverse(a.score));
 
         Ok(results)
     }
@@ -274,6 +273,19 @@ impl SqliteIndex {
         &self.db_path
     }
 
+    /// Checks if the database has any notes (is empty).
+    pub fn is_empty(&self) -> RepoResult<bool> {
+        let conn = self.conn.lock().map_err(|_| RepositoryError::LockPoison)?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM notes_meta",
+                rusqlite::params![],
+                |row| row.get(0),
+            )
+            .map_err(RepositoryError::Sqlite)?;
+        Ok(count == 0)
+    }
+
     /// Gets backlinks for a target note (notes that link to this note).
     pub fn backlinks(&self, target_rel: &str) -> RepoResult<Vec<LinkInfo>> {
         let conn = self.conn.lock().map_err(|_| RepositoryError::LockPoison)?;
@@ -282,7 +294,7 @@ impl SqliteIndex {
              FROM note_links \
              WHERE target_rel = ?1";
 
-        let mut stmt = conn.prepare(&sql).map_err(RepositoryError::Sqlite)?;
+        let mut stmt = conn.prepare(sql).map_err(RepositoryError::Sqlite)?;
         let rows = stmt
             .query_map(params![target_rel], |row| {
                 Ok(LinkInfo {
@@ -300,11 +312,10 @@ impl SqliteIndex {
     pub fn outgoing(&self, source_rel: &str) -> RepoResult<Vec<(String, Option<String>)>> {
         let conn = self.conn.lock().map_err(|_| RepositoryError::LockPoison)?;
 
-        let sql = format!(
-            "SELECT target_rel, text \
+        let sql = "SELECT target_rel, text \
              FROM note_links \
              WHERE source_rel = ?1"
-        );
+            .to_string();
 
         let mut stmt = conn.prepare(&sql).map_err(RepositoryError::Sqlite)?;
         let rows = stmt
@@ -403,6 +414,87 @@ impl SqliteIndex {
                 "INSERT INTO note_links (source_rel, target_rel, link_type, text) \
                  VALUES (?1, ?2, 'wiki', NULL)",
                 params![&note.rel, &link.target],
+            )
+            .map_err(RepositoryError::Sqlite)?;
+        }
+
+        tx.commit().map_err(RepositoryError::Sqlite)?;
+        Ok(())
+    }
+
+    /// Performs an atomic upsert of note and its links with resolved targets (ACID transaction).
+    /// Uses the provided vault to resolve wiki link targets to their actual note paths.
+    pub fn upsert_with_resolved_links(
+        &self,
+        note: &IndexedNote,
+        vault: &dyn VaultRepository,
+    ) -> RepoResult<()> {
+        let mut conn = self.conn.lock().map_err(|_| RepositoryError::LockPoison)?;
+        let tx = conn.transaction().map_err(RepositoryError::Sqlite)?;
+
+        let tags_json = serde_json::to_string(&note.tags).map_err(RepositoryError::Serde)?;
+        let links_json = serde_json::to_string(&note.links).map_err(RepositoryError::Serde)?;
+
+        let mtime_ms = note
+            .mtime
+            .map(|t| {
+                t.duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+
+        // Upsert into main metadata table
+        tx.execute(
+            "INSERT OR REPLACE INTO notes_meta \
+            (rel, title, words, chars, mtime, tags, links, content)\
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &note.rel,
+                &note.title,
+                note.words,
+                note.chars,
+                mtime_ms,
+                &tags_json,
+                &links_json,
+                &note.content
+            ],
+        )
+        .map_err(RepositoryError::Sqlite)?;
+
+        // Get the rowid for the FTS5 index
+        let rowid: i64 = tx
+            .query_row(
+                "SELECT rowid FROM notes_meta WHERE rel = ?1",
+                params![&note.rel],
+                |row| row.get(0),
+            )
+            .map_err(RepositoryError::Sqlite)?;
+
+        // Insert into FTS5 index
+        tx.execute(
+            "INSERT OR REPLACE INTO notes_fts(rowid, title, content) VALUES (?1, ?2, ?3)",
+            params![rowid, &note.title, &note.content],
+        )
+        .map_err(RepositoryError::Sqlite)?;
+
+        // Update links table with RESOLVED targets
+        tx.execute(
+            "DELETE FROM note_links WHERE source_rel = ?1",
+            params![&note.rel],
+        )
+        .map_err(RepositoryError::Sqlite)?;
+
+        for link in &note.links {
+            // Resolve the target using the vault
+            let resolved_target = vault
+                .resolve_link(&link.target, &note.rel)
+                .unwrap_or_else(|| link.target.clone());
+
+            tx.execute(
+                "INSERT INTO note_links (source_rel, target_rel, link_type, text) \
+                 VALUES (?1, ?2, 'wiki', NULL)",
+                params![&note.rel, &resolved_target],
             )
             .map_err(RepositoryError::Sqlite)?;
         }

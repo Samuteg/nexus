@@ -30,14 +30,14 @@ pub struct InlineSpan {
 // Headings are parsed once and kept in the index for Phase 2 (document
 // outline); the reader currently renders blocks directly instead.
 #[allow(dead_code)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Heading {
     pub level: u8,
     pub text: String,
     pub line: usize,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LinkRef {
     pub target: String,
     // Kept for Phase 2 (link graph and rename-refactor); unused in Phase 1.
