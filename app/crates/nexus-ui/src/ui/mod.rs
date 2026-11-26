@@ -1,4 +1,5 @@
 pub mod browser;
+pub mod completion;
 pub mod dialogs;
 pub mod editor;
 pub mod palette;
@@ -329,6 +330,7 @@ fn toast(app: &mut NexusApp, ctx: &egui::Context) {
         ToastKind::Success => (p.positive, Icon::Check),
         ToastKind::Error => (p.danger, Icon::Warning),
         ToastKind::Info => (p.info, Icon::Info),
+        ToastKind::Warning => (p.warning, Icon::Warning),
     };
     let text = toast.text.clone();
     let detail = toast.detail.clone();

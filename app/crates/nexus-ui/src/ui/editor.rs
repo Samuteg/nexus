@@ -1,4 +1,6 @@
 use crate::app::{Command, Dialog, NexusApp, ViewMode};
+use crate::application::editor::{completion, session::ConflictContext};
+use crate::application::use_cases::{ConflictResolver, ResolutionChoice};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::ui::widgets;
@@ -36,17 +38,18 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     if idx >= app.tabs.len() {
         return;
     }
-    let (title, mode, rel, dirty, recovery, external, error, scroll_to) = {
+    let (title, mode, rel, dirty, recovery, external, error, scroll_to, conflict) = {
         let t = &app.tabs[idx];
         (
             t.title(),
             t.mode,
             t.rel.clone(),
             t.dirty(),
-            t.recovery.clone(),
-            t.external.clone(),
+            t.recovery().map(|s| s.to_string()),
+            t.session.external_version.clone(),
             t.error.clone(),
             t.scroll_to_line,
+            t.session.conflict.clone(),
         )
     };
 
@@ -67,6 +70,7 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
             recovery: &recovery,
             external: &external,
             error: &error,
+            conflict: &conflict,
         },
     );
     match mode {
@@ -263,6 +267,7 @@ struct BannerState<'a> {
     recovery: &'a Option<String>,
     external: &'a Option<String>,
     error: &'a Option<String>,
+    conflict: &'a Option<ConflictContext>,
 }
 
 fn banners(app: &mut NexusApp, ui: &mut Ui, p: &Palette, idx: usize, state: BannerState<'_>) {
@@ -284,7 +289,40 @@ fn banners(app: &mut NexusApp, ui: &mut Ui, p: &Palette, idx: usize, state: Bann
         });
         ui.add_space(6.0);
     }
-    if state.external.is_some() {
+    if let Some(conflict) = state.conflict {
+        banner_frame(p, p.warning).show(ui, |ui| {
+            ui.label(
+                RichText::new("Conflito de salvamento")
+                    .font(theme::font(12.0, theme::semibold()))
+                    .color(p.warning),
+            );
+            ui.label(
+                RichText::new("O arquivo foi alterado em outro programa ou a última tentativa de salvamento perdeu a corrida.")
+                    .font(theme::font(11.5, theme::proportional()))
+                    .color(p.text),
+            );
+            let resolver = ConflictResolver::new();
+            let prompt = resolver.prompt_user(conflict);
+            ui.horizontal(|ui| {
+                if widgets::ghost_button(ui, "Manter minha versão", p, false).clicked() {
+                    app.resolve_conflict(idx, ResolutionChoice::Local);
+                }
+                ui.add_space(6.0);
+                if widgets::ghost_button(ui, "Usar versão do disco", p, false).clicked() {
+                    app.resolve_conflict(idx, ResolutionChoice::External);
+                }
+            });
+            if prompt.has_conflict() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if widgets::ghost_button(ui, "Fazer merge", p, false).clicked() {
+                        app.resolve_conflict(idx, ResolutionChoice::Merged);
+                    }
+                });
+            }
+        });
+        ui.add_space(6.0);
+    } else if state.external.is_some() {
         banner_frame(p, p.warning).show(ui, |ui| {
             ui.label(
                 RichText::new("A nota mudou no disco")
@@ -362,7 +400,55 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
         return;
     };
     let scroll_to = app.tabs.get(idx).and_then(|t| t.scroll_to_line);
+
+    // 1. Keyboard navigation for an open completion popup. This runs *before*
+    //    the TextEdit so consumed keys never insert a newline or move the caret.
+    let mut completion_applied = false;
+    let mut pending_cursor: Option<usize>;
+    {
+        let tab = &mut app.tabs[idx];
+        let mut completion = tab.session.completion.clone();
+        pending_cursor = completion.pending_cursor.take();
+        if completion.active && !completion.items.is_empty() {
+            let mut up = false;
+            let mut down = false;
+            let mut enter = false;
+            let mut tab_key = false;
+            let mut esc = false;
+            ui.input_mut(|input| {
+                up = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+                down = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+                enter = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                tab_key = input.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                esc = input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            });
+            if esc {
+                completion.dismiss();
+            } else if up {
+                completion.move_up();
+            } else if down {
+                completion.move_down();
+            } else if enter || tab_key {
+                if let Some(item) = completion.selected_item().cloned() {
+                    let (new_text, new_cursor) = completion::apply_completion(
+                        &tab.session.working_text,
+                        completion.trigger_start,
+                        completion.cursor,
+                        &item.insert,
+                    );
+                    tab.session.working_text = new_text;
+                    pending_cursor = Some(new_cursor);
+                    completion_applied = true;
+                    completion.dismiss();
+                }
+            }
+        }
+        tab.session.completion = completion;
+    }
+
+    // 2. Render the editor and capture the caret position / popup anchor.
     let mut changed = false;
+    let mut caret: Option<(usize, egui::Pos2, egui::Id)> = None;
     ScrollArea::vertical()
         .id_salt(Id::new(("nexus_editor_scroll", rel.clone())))
         .auto_shrink([false, false])
@@ -371,18 +457,45 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
                 let Some(tab) = app.tabs.get_mut(idx) else {
                     return;
                 };
-                let mut resp = egui::TextEdit::multiline(&mut tab.text)
+                let editor_id = Id::new(("nexus_editor", tab.rel.clone()));
+                let mut resp = egui::TextEdit::multiline(&mut tab.session.working_text)
                     .code_editor()
                     .desired_rows(26)
                     .desired_width(ui.available_width())
-                    .id(Id::new(("nexus_editor", tab.rel.clone())))
+                    .id(editor_id)
                     .show(ui);
-                let target = scroll_to.and_then(|line| {
-                    let ccursor = egui::text::CCursor::new(char_index_of_line(&tab.text, line)?);
+
+                // Apply a caret set by a completion (or by scroll_to_line).
+                let override_cursor = pending_cursor.or_else(|| {
+                    scroll_to.and_then(|line| char_index_of_line(&tab.session.working_text, line))
+                });
+                let need_store = override_cursor.is_some();
+                if let Some(ccursor_index) = override_cursor {
+                    let ccursor = egui::text::CCursor::new(ccursor_index);
                     resp.state
                         .cursor
                         .set_char_range(Some(egui::text::CCursorRange::one(ccursor)));
+                }
+
+                // Capture the caret for completion detection.
+                if let Some(range) = resp.state.cursor.char_range() {
+                    let cursor = range.primary.index;
+                    let anchor = resp
+                        .galley
+                        .pos_from_ccursor(egui::text::CCursor::new(cursor))
+                        .translate(resp.galley_pos.to_vec2())
+                        .left_top();
+                    caret = Some((cursor, anchor, resp.response.id));
+                }
+                if need_store {
                     resp.state.store(ui.ctx(), resp.response.id);
+                }
+
+                let target = scroll_to.and_then(|line| {
+                    let ccursor = egui::text::CCursor::new(char_index_of_line(
+                        &tab.session.working_text,
+                        line,
+                    )?);
                     Some(
                         resp.galley
                             .pos_from_ccursor(ccursor)
@@ -396,6 +509,42 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
             }
             changed = resp_changed;
         });
+
+    // 3. Detect a trigger and refresh suggestions.
+    let mut popup_anchor = None;
+    if let Some((cursor, anchor, _editor_id)) = caret {
+        let text = app.tabs[idx].session.working_text.clone();
+        let mut completion = app.tabs[idx].session.completion.clone();
+        match completion::detect_trigger(&text, cursor) {
+            Some((kind, start, query)) => {
+                let suppressed = completion.dismissed
+                    && completion.query == query
+                    && completion.kind == Some(kind);
+                if !suppressed {
+                    let rebuild = completion.query != query
+                        || completion.kind != Some(kind)
+                        || !completion.active;
+                    if rebuild {
+                        let items = completion::build_items(app.index.as_ref(), kind, &query, 12);
+                        completion.active = !items.is_empty();
+                        completion.dismissed = false;
+                        completion.kind = Some(kind);
+                        completion.query = query;
+                        completion.selected = 0;
+                        completion.items = items;
+                    }
+                }
+                completion.trigger_start = start;
+                completion.cursor = cursor;
+                if completion.active {
+                    popup_anchor = Some(anchor);
+                }
+            }
+            None => completion.reset(),
+        }
+        app.tabs[idx].session.completion = completion;
+    }
+
     if changed {
         app.mark_changed(idx);
     }
@@ -403,6 +552,39 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
         if let Some(tab) = app.tabs.get_mut(idx) {
             tab.scroll_to_line = None;
         }
+    }
+
+    // 4. Render the popup. Mouse clicks pick a row; keyboard was handled above.
+    if let Some(anchor) = popup_anchor {
+        let p = app.palette.clone();
+        let tab = &mut app.tabs[idx];
+        let mut completion = tab.session.completion.clone();
+        let picked = crate::ui::completion::show(
+            ui.ctx(),
+            Id::new(("nexus_completion", rel.clone())),
+            &p,
+            &mut completion,
+            anchor,
+        );
+        if let Some(i) = picked {
+            if let Some(item) = completion.items.get(i).cloned() {
+                let (new_text, new_cursor) = completion::apply_completion(
+                    &tab.session.working_text,
+                    completion.trigger_start,
+                    completion.cursor,
+                    &item.insert,
+                );
+                tab.session.working_text = new_text;
+                completion.pending_cursor = Some(new_cursor);
+                completion.dismiss();
+                completion_applied = true;
+            }
+        }
+        tab.session.completion = completion;
+    }
+
+    if completion_applied && !changed {
+        app.mark_changed(idx);
     }
 }
 
@@ -419,7 +601,9 @@ fn reader_view(
     // Shared through an `Rc`: the reader renders every frame, and reparsing the
     // whole note on each one was the most expensive work the UI did while
     // scrolling. The cache reparses only when the text changes.
-    let blocks = app.reader_cache.blocks(rel, &app.tabs[idx].text);
+    let blocks = app
+        .reader_cache
+        .blocks(rel, &app.tabs[idx].session.working_text);
     let rel = rel.to_string();
     let mut scrolled = false;
 

@@ -24,12 +24,120 @@ pub struct SaveJob {
     pub sync: bool,
 }
 
-#[derive(Debug)]
-pub struct SaveOutcome {
-    pub rel: String,
-    pub text: String,
-    /// New modification time on success, the error message otherwise.
-    pub result: RepoResult<Option<SystemTime>>,
+/// Outcome of a save operation from the SaveWorker.
+#[derive(Debug, Clone)]
+pub enum SaveOutcome {
+    /// Save succeeded: contains the note path, saved text, and new mtime.
+    Success {
+        rel: String,
+        text: String,
+        mtime: Option<SystemTime>,
+    },
+    /// Save failed with an error.
+    Error {
+        rel: String,
+        text: String,
+        error: String,
+    },
+    /// Save detected a conflict: external file changed while we had a pending save.
+    Conflict {
+        rel: String,
+        /// The text that was pending (working_text in editor)
+        local_text: String,
+        /// Text found on disk (external modification)
+        disk_text: String,
+        /// Last known disk modification time
+        disk_mtime: SystemTime,
+        /// Optional recovery text for three-way merge
+        recovery_text: Option<String>,
+    },
+}
+
+impl SaveOutcome {
+    /// Returns the note path (relative to vault root).
+    pub fn rel(&self) -> &str {
+        match self {
+            SaveOutcome::Success { rel, .. } => rel,
+            SaveOutcome::Error { rel, .. } => rel,
+            SaveOutcome::Conflict { rel, .. } => rel,
+        }
+    }
+
+    /// Returns a reference to the related RepoResult for compatibility.
+    /// For Success: Ok(mtime), for Error: Err(...), for Conflict: Ok(None)
+    pub fn as_result(&self) -> RepoResult<Option<SystemTime>> {
+        match self {
+            SaveOutcome::Success {
+                rel: _,
+                text: _,
+                mtime,
+            } => Ok(*mtime),
+            SaveOutcome::Error {
+                rel: _,
+                text: _,
+                error,
+            } => Err(crate::repository::RepositoryError::Vault(error.clone())),
+            SaveOutcome::Conflict {
+                rel: _,
+                local_text: _,
+                disk_text: _,
+                disk_mtime: _,
+                recovery_text: _,
+            } => {
+                // Conflict returns Ok(None) but with conflict context
+                Ok(None)
+            }
+        }
+    }
+
+    /// Returns the modification time, if successful.
+    pub fn mtime(&self) -> Option<SystemTime> {
+        match self {
+            SaveOutcome::Success { mtime, .. } => *mtime,
+            _ => None,
+        }
+    }
+
+    /// Returns the result field for backward compatibility (deprecated).
+    #[deprecated(
+        since = "0.1.0",
+        note = "Use is_success(), mtime(), or as_result() instead"
+    )]
+    pub fn result(&self) -> RepoResult<Option<SystemTime>> {
+        self.as_result()
+    }
+
+    /// Returns true if this is a successful save.
+    pub fn is_success(&self) -> bool {
+        matches!(self, SaveOutcome::Success { .. })
+    }
+
+    /// Returns true if this is a conflict outcome.
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, SaveOutcome::Conflict { .. })
+    }
+
+    /// Returns true if this is an error outcome.
+    pub fn is_error(&self) -> bool {
+        matches!(self, SaveOutcome::Error { .. })
+    }
+
+    /// Returns the error message, if any.
+    pub fn error_message(&self) -> Option<&str> {
+        match self {
+            SaveOutcome::Error { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+
+    /// Returns the saved text.
+    pub fn text(&self) -> &str {
+        match self {
+            SaveOutcome::Success { text, .. } => text,
+            SaveOutcome::Error { text, .. } => text,
+            SaveOutcome::Conflict { local_text, .. } => local_text,
+        }
+    }
 }
 
 /// Keeps only the newest job per note, preserving the order in which each note
@@ -160,14 +268,20 @@ fn worker_loop(
             if consume_cancellation(&cancelled, &job.root, &job.rel) {
                 continue;
             }
-            let result = match vault::write_note_at(&job.root, &job.rel, &job.text, job.sync) {
-                Ok(()) => Ok(mtime_of(&job.root, &job.rel)),
-                Err(err) => Err(crate::repository::RepositoryError::Vault(err)),
-            };
-            let outcome = SaveOutcome {
-                rel: job.rel,
-                text: job.text,
-                result,
+            let outcome = match vault::write_note_at(&job.root, &job.rel, &job.text, job.sync) {
+                Ok(()) => {
+                    let mtime = mtime_of(&job.root, &job.rel);
+                    SaveOutcome::Success {
+                        rel: job.rel,
+                        text: job.text,
+                        mtime,
+                    }
+                }
+                Err(err) => SaveOutcome::Error {
+                    rel: job.rel,
+                    text: job.text,
+                    error: crate::repository::RepositoryError::Vault(err).to_string(),
+                },
             };
             if results.send(outcome).is_err() {
                 return;
@@ -246,8 +360,8 @@ mod tests {
 
         assert_eq!(outcomes.len(), 2);
         for outcome in &outcomes {
-            assert!(outcome.result.is_ok(), "falha: {:?}", outcome.result);
-            assert!(outcome.result.as_ref().unwrap().is_some(), "sem mtime");
+            assert!(outcome.is_success(), "falha: {:?}", outcome);
+            assert!(outcome.mtime().is_some(), "sem mtime");
         }
         assert_eq!(fs::read_to_string(dir.join("a.md")).unwrap(), "alfa");
         assert_eq!(fs::read_to_string(dir.join("pasta/b.md")).unwrap(), "beta");
@@ -262,7 +376,7 @@ mod tests {
         let outcomes = worker.shutdown();
 
         assert_eq!(outcomes.len(), 1);
-        assert!(outcomes[0].result.is_err(), "caminho fora do vault falhou");
+        assert!(outcomes[0].is_error(), "caminho fora do vault falhou");
         assert!(!dir.parent().unwrap().join("fora.md").exists());
         let _ = fs::remove_dir_all(dir);
     }
@@ -277,7 +391,7 @@ mod tests {
         let outcomes = worker.shutdown();
 
         assert_eq!(outcomes.len(), 1, "só a nota não cancelada reporta");
-        assert_eq!(outcomes[0].rel, "outra.md");
+        assert_eq!(outcomes[0].rel(), "outra.md");
         assert!(!dir.join("nota.md").exists(), "nota cancelada não voltou");
         assert_eq!(fs::read_to_string(dir.join("outra.md")).unwrap(), "mantida");
         let _ = fs::remove_dir_all(dir);

@@ -1,6 +1,11 @@
+use crate::application::editor::application::ReaderCache;
+use crate::application::editor::session::{ConflictContext, EditSession};
+use crate::application::use_cases::{
+    ConflictResolver, ResolutionChoice, SaveNote, SyncOutcome, SyncVault,
+};
 use crate::theme::{self, Palette};
 use egui::Context;
-use nexus_core::markdown::{self, MdBlock};
+use nexus_core::markdown;
 use nexus_storage::index::{self, Backlink, Index, IndexMsg, SearchHit};
 use nexus_storage::save_queue::{SaveJob, SaveOutcome, SaveWorker};
 use nexus_storage::settings::{self, Settings, ThemeMode, WorkspaceState};
@@ -8,7 +13,6 @@ use nexus_storage::vault::{self, recovery_key, today_key, Vault};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -69,6 +73,7 @@ pub enum SaveState {
 pub enum ToastKind {
     Info,
     Success,
+    Warning,
     Error,
 }
 
@@ -79,53 +84,14 @@ pub struct Toast {
     pub at: Instant,
 }
 
-/// Parsed reader blocks for the open note.
-///
-/// The reader is rebuilt every frame, and parsing a whole note allocates a fresh
-/// block tree each time. This keeps the last result keyed by note path and a
-/// digest of the text, so scrolling costs nothing and typing reparses once.
-#[derive(Default)]
-pub struct ReaderCache {
-    rel: String,
-    digest: u64,
-    blocks: Rc<Vec<(usize, MdBlock)>>,
-}
-
-impl ReaderCache {
-    pub fn blocks(&mut self, rel: &str, text: &str) -> Rc<Vec<(usize, MdBlock)>> {
-        let digest = digest_of(text);
-        if self.rel != rel || self.digest != digest {
-            let (_, end) = markdown::parse_frontmatter(text);
-            self.blocks = Rc::new(markdown::parse_blocks(text, end));
-            self.rel = rel.to_string();
-            self.digest = digest;
-        }
-        Rc::clone(&self.blocks)
-    }
-}
-
-fn digest_of(text: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut hasher);
-    hasher.finish()
-}
-
 pub struct Tab {
     pub rel: String,
-    pub text: String,
-    pub saved_text: String,
     pub mode: ViewMode,
-    pub change_at: Option<Instant>,
-    pub last_recovery: Option<Instant>,
+    /// Encapsulates all editing state for this note.
+    pub session: EditSession,
     pub disk_mtime: Option<SystemTime>,
     pub scroll_to_line: Option<usize>,
-    pub recovery: Option<String>,
-    pub external: Option<String>,
     pub error: Option<String>,
-    /// Text already handed to the save worker and not yet confirmed on disk.
-    /// `None` means no write is in flight for this note.
-    pub pending_save: Option<String>,
     /// Show a toast once the in-flight save completes (manual saves only).
     pub announce_save: bool,
     /// Cached counts for the status bar. Recomputed only when the text changes.
@@ -135,7 +101,7 @@ pub struct Tab {
 
 impl Tab {
     pub fn dirty(&self) -> bool {
-        self.text != self.saved_text
+        self.session.is_dirty()
     }
 
     pub fn title(&self) -> String {
@@ -148,12 +114,50 @@ impl Tab {
             .to_string()
     }
 
+    /// Returns the current working text (being edited).
+    pub fn text(&self) -> &str {
+        &self.session.working_text
+    }
+
+    /// Returns mutable reference to working text for editing.
+    pub fn text_mut(&mut self) -> &mut String {
+        &mut self.session.working_text
+    }
+
+    /// Returns the text as of last successful save (on disk).
+    pub fn saved_text(&self) -> &str {
+        &self.session.saved_text
+    }
+
+    /// Returns saved text as mutable for internal use.
+    pub fn saved_text_mut(&mut self) -> &mut String {
+        &mut self.session.saved_text
+    }
+
+    /// Returns the last change timestamp for autosave debouncing.
+    pub fn last_change(&self) -> Option<Instant> {
+        self.session.last_change
+    }
+
+    /// Returns the recovery draft text if available.
+    pub fn recovery(&self) -> Option<&str> {
+        self.session
+            .conflict
+            .as_ref()
+            .and_then(|c| c.recovery_text.as_deref())
+    }
+
+    /// Returns the last recovery write timestamp.
+    pub fn last_recovery(&self) -> Option<Instant> {
+        self.session.last_recovery
+    }
+
     /// Recomputes the cached counts when the text differs from what was
     /// counted. Returns `true` when the label changed.
     pub fn refresh_counts(&mut self) -> bool {
         let counts = (
-            nexus_core::markdown::word_count(&self.text),
-            nexus_core::markdown::char_count(&self.text),
+            nexus_core::markdown::word_count(&self.session.working_text),
+            nexus_core::markdown::char_count(&self.session.working_text),
         );
         if counts == self.counts {
             return false;
@@ -171,7 +175,7 @@ impl Tab {
     /// the label changed.
     #[allow(dead_code)]
     pub fn set_text(&mut self, text: String) -> bool {
-        self.text = text;
+        self.session.apply_edit(text);
         self.refresh_counts()
     }
 
@@ -183,17 +187,11 @@ impl Tab {
         );
         Self {
             rel: rel.to_string(),
-            text: content.clone(),
-            saved_text: content,
             mode: if demo { ViewMode::Read } else { ViewMode::Edit },
-            change_at: None,
-            last_recovery: None,
+            session: EditSession::new(content),
             disk_mtime: None,
             scroll_to_line: None,
-            recovery: None,
-            external: None,
             error: None,
-            pending_save: None,
             announce_save: false,
             counts,
             counts_text: format!("{} palavras · {} caracteres", counts.0, counts.1),
@@ -310,6 +308,11 @@ pub struct NexusApp {
     pub save_state: SaveState,
     /// Background writer. `None` only after [`NexusApp::flush_dirty`] shuts it down.
     pub saver: Option<SaveWorker>,
+    /// SaveNote use case for coordinated note saving.
+    /// Stores concrete types that implement the repository traits.
+    pub save_note: Option<SaveNote>,
+    /// SyncVault use case for vault synchronization.
+    pub sync_vault: Option<SyncVault>,
     pub connections: Option<Connections>,
     pub connections_due: Option<Instant>,
     pub search_query: String,
@@ -372,6 +375,8 @@ impl NexusApp {
             index_progress: (0, 0),
             save_state: SaveState::Saved,
             saver: Some(SaveWorker::spawn()),
+            save_note: Some(SaveNote::new()),
+            sync_vault: Some(SyncVault::new()),
             connections: None,
             connections_due: None,
             search_query: String::new(),
@@ -455,7 +460,7 @@ impl NexusApp {
     /// this the UI freezes on its last frame until the next input event.
     pub fn needs_animation(&self) -> bool {
         self.settings_dirty
-            || self.index_rx.is_some()
+            || self.sync_vault.as_ref().is_some_and(|sv| sv.is_syncing())
             || self.search_due.is_some()
             || self.tasks_stamp.is_some()
             || self.connections_due.is_some()
@@ -463,7 +468,7 @@ impl NexusApp {
             || self
                 .tabs
                 .iter()
-                .any(|t| t.dirty() || t.pending_save.is_some())
+                .any(|t| t.dirty() || t.session.pending_save.is_some())
     }
 
     /// A dialog or the command palette owns the keyboard.
@@ -481,11 +486,11 @@ impl NexusApp {
             return;
         };
         for tab in &self.tabs {
-            if tab.dirty() || tab.pending_save.is_some() {
+            if tab.dirty() || tab.session.pending_save.is_some() {
                 saver.submit(SaveJob {
                     root: root.clone(),
                     rel: tab.rel.clone(),
-                    text: tab.text.clone(),
+                    text: tab.session.working_text.clone(),
                     sync: true,
                 });
             }
@@ -716,7 +721,36 @@ impl NexusApp {
             {
                 if let Some(vault) = self.vault.as_ref() {
                     let _ = index::save_index(idx, &vault.root);
-                    self.index.as_mut().map(|i| i.index_dirty_at = None);
+                    if let Some(i) = self.index.as_mut() {
+                        i.index_dirty_at = None;
+                    }
+                }
+            }
+        }
+        // Also poll sync_vault if index_rx is not set
+        if self.index_rx.is_none() {
+            if let Some(sv) = self.sync_vault.as_mut() {
+                if let Some(vault) = self.vault.as_ref() {
+                    if let Some(index) = self.index.as_mut() {
+                        let outcomes = sv.poll(vault, index);
+                        for outcome in outcomes {
+                            match outcome {
+                                SyncOutcome::Progress { done: d, total } => {
+                                    self.index_progress = (d, total);
+                                }
+                                SyncOutcome::Done { changes: _ } => {
+                                    if let Some(vault) = self.vault.as_ref() {
+                                        if let Some(i) = self.index.as_ref() {
+                                            let _ = index::save_index(i, &vault.root);
+                                        }
+                                    }
+                                    self.tasks_stamp = None;
+                                    self.refresh_connections(true);
+                                    self.search_last.clear();
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -747,31 +781,8 @@ impl NexusApp {
             };
             return;
         }
-        let counts = (
-            nexus_core::markdown::word_count(&content),
-            nexus_core::markdown::char_count(&content),
-        );
-        let tab = Tab {
-            rel: rel.to_string(),
-            text: content.clone(),
-            saved_text: content.clone(),
-            mode: if self.demo_vault {
-                ViewMode::Read
-            } else {
-                ViewMode::Edit
-            },
-            change_at: None,
-            last_recovery: None,
-            disk_mtime: mtime,
-            scroll_to_line: None,
-            recovery: None,
-            external: None,
-            error: None,
-            pending_save: None,
-            announce_save: false,
-            counts,
-            counts_text: format!("{} palavras · {} caracteres", counts.0, counts.1),
-        };
+        let mut tab = Tab::new(rel, content, self.demo_vault);
+        tab.disk_mtime = mtime;
         self.tabs.push(tab);
         let pos = self.tabs.len() - 1;
         self.active = Some(pos);
@@ -847,7 +858,7 @@ impl NexusApp {
             let Some(vault) = self.vault.as_ref() else {
                 return;
             };
-            let text = self.tabs[idx].text.clone();
+            let text = self.tabs[idx].session.working_text.clone();
             if let Err(err) = vault.save(&rel, &text) {
                 // Don't close the tab on save failure; show error instead
                 let err = err.to_string();
@@ -863,13 +874,13 @@ impl NexusApp {
                 return;
             }
             // Save succeeded, update tab state
-            let mtime = settings::mtime_of(&vault.root.join(&rel));
+            let mtime =
+                settings::mtime_of(&vault.root.join(&rel)).unwrap_or(SystemTime::UNIX_EPOCH);
             let app_folder = vault.root.join(vault::APP_FOLDER);
             let tab = &mut self.tabs[idx];
-            tab.saved_text = text.clone();
-            tab.disk_mtime = mtime;
+            tab.session.mark_saved(text.clone(), mtime);
+            tab.disk_mtime = Some(mtime);
             tab.error = None;
-            tab.change_at = None;
             let _ = std::fs::remove_file(
                 app_folder
                     .join("recovery")
@@ -938,10 +949,10 @@ impl NexusApp {
         let Some(root) = self.vault.as_ref().map(|vault| vault.root.clone()) else {
             return;
         };
-        let text = self.tabs[idx].text.clone();
+        let text = self.tabs[idx].session.working_text.clone();
         // The same text is already queued: nothing to do. Without this the
         // autosave timer would enqueue a duplicate job on every frame.
-        if self.tabs[idx].pending_save.as_deref() == Some(text.as_str()) {
+        if self.tabs[idx].session.is_pending(&text) {
             return;
         }
         let Some(saver) = self.saver.as_ref() else {
@@ -954,7 +965,7 @@ impl NexusApp {
             sync: false,
         });
         let tab = &mut self.tabs[idx];
-        tab.pending_save = Some(text);
+        tab.session.mark_pending(text);
         tab.announce_save |= announce;
         if Some(idx) == self.active {
             self.save_state = SaveState::Saving;
@@ -973,29 +984,26 @@ impl NexusApp {
 
     fn apply_save_outcome(&mut self, outcome: SaveOutcome) {
         // The tab may have been closed or trashed while the write was in flight.
-        let Some(idx) = self.tabs.iter().position(|tab| tab.rel == outcome.rel) else {
+        let rel = outcome.rel().to_string();
+        let Some(idx) = self.tabs.iter().position(|tab| tab.rel == rel) else {
             return;
         };
-        let confirmed = self.tabs[idx].pending_save.as_deref() == Some(outcome.text.as_str());
-        match outcome.result {
-            Ok(mtime) => {
+        let confirmed = self.tabs[idx].session.is_pending(outcome.text());
+
+        match outcome {
+            SaveOutcome::Success { text, mtime, .. } => {
+                let mtime = mtime.unwrap_or(SystemTime::UNIX_EPOCH);
                 let tab = &mut self.tabs[idx];
                 // `saved_text` mirrors the disk, which may already be behind the
                 // editor: the person can keep typing during the write.
-                tab.saved_text = outcome.text.clone();
-                tab.disk_mtime = mtime;
+                tab.session.mark_saved(text.clone(), mtime);
+                tab.disk_mtime = Some(mtime);
                 tab.error = None;
-                if confirmed {
-                    tab.pending_save = None;
-                }
-                let fully_saved = tab.text == outcome.text;
-                let announce = fully_saved && tab.announce_save;
+                let fully_saved = tab.session.working_text == text;
                 if fully_saved {
                     tab.announce_save = false;
-                }
-                if fully_saved {
                     if let Some(index) = self.index.as_mut() {
-                        index.upsert(&outcome.rel, &outcome.text);
+                        index.upsert(&rel, &text);
                     }
                     if let Some(vault) = self.vault.as_ref() {
                         let _ = std::fs::remove_file(
@@ -1003,7 +1011,7 @@ impl NexusApp {
                                 .root
                                 .join(vault::APP_FOLDER)
                                 .join("recovery")
-                                .join(format!("{}.md", recovery_key(&outcome.rel))),
+                                .join(format!("{}.md", recovery_key(&rel))),
                         );
                     }
                     // Links depend on the text and are expensive to rebuild;
@@ -1014,23 +1022,54 @@ impl NexusApp {
                         self.save_state = SaveState::Saved;
                     }
                 }
-                if announce {
-                    self.show_toast(ToastKind::Success, "Nota salva", Some(outcome.rel));
+                if fully_saved && confirmed {
+                    self.show_toast(ToastKind::Success, "Nota salva", Some(rel));
                 }
             }
-            Err(err) => {
+            SaveOutcome::Error { error, .. } => {
                 let tab = &mut self.tabs[idx];
-                tab.error = Some(err.to_string());
-                // Retry only on the next edit or an explicit save: leaving
-                // `change_at` set would retry a read-only vault every frame.
-                tab.change_at = None;
+                tab.error = Some(error.clone());
+                // Retry only on the next edit or an explicit save
                 if confirmed {
-                    tab.pending_save = None;
+                    tab.session.pending_save = None;
                 }
                 if Some(idx) == self.active {
-                    self.save_state = SaveState::Error(err.to_string());
+                    self.save_state = SaveState::Error(error.clone());
                 }
-                self.show_toast(ToastKind::Error, "Falha ao salvar", Some(err.to_string()));
+                self.show_toast(ToastKind::Error, "Falha ao salvar", Some(error));
+            }
+            SaveOutcome::Conflict {
+                local_text,
+                disk_text,
+                disk_mtime,
+                recovery_text,
+                ..
+            } => {
+                // The write lost the race against an external edit. Keep the local
+                // text in the editor and stage the conflict for resolution.
+                let tab = &mut self.tabs[idx];
+                tab.session.external_version = Some(disk_text.clone());
+                let saved_text = tab.session.saved_text.clone();
+                tab.session.prepare_conflict(ConflictContext {
+                    rel: rel.clone(),
+                    local_text,
+                    saved_text,
+                    disk_text,
+                    disk_mtime,
+                    local_mtime: tab.disk_mtime,
+                    recovery_text,
+                });
+                if confirmed {
+                    tab.session.pending_save = None;
+                }
+                if Some(idx) == self.active {
+                    self.save_state = SaveState::Dirty;
+                }
+                self.show_toast(
+                    ToastKind::Warning,
+                    "O arquivo mudou fora do Nexus",
+                    Some(rel),
+                );
             }
         }
         self.remember_workspace();
@@ -1045,7 +1084,7 @@ impl NexusApp {
         };
         for tab in &mut self.tabs {
             if tab.rel == rel || tab.rel.starts_with(&prefix) {
-                tab.pending_save = None;
+                tab.session.pending_save = None;
                 if let Some(saver) = self.saver.as_ref() {
                     saver.cancel(&root, &tab.rel);
                 }
@@ -1061,7 +1100,7 @@ impl NexusApp {
 
     pub fn mark_changed(&mut self, idx: usize) {
         if let Some(tab) = self.tabs.get_mut(idx) {
-            tab.change_at = Some(Instant::now());
+            tab.session.last_change = Some(Instant::now());
             if Some(idx) == self.active {
                 self.save_state = SaveState::Dirty;
             }
@@ -1514,22 +1553,21 @@ impl NexusApp {
 
     /// Discard the local copy and adopt the version that is on disk.
     pub fn load_external(&mut self, idx: usize) {
-        let Some(tab) = self.tabs.get_mut(idx) else {
-            return;
-        };
-        if let Some(content) = tab.external.take() {
-            tab.text = content;
-            tab.saved_text = tab.text.clone();
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.session.external_version = None;
         }
-        let disk = self
+        let disk = if let Some(content) = self
             .vault
             .as_ref()
-            .and_then(|v| v.load(&tab.rel).ok())
-            .or_else(|| Some(tab.text.clone()));
-        if let Some(content) = disk {
-            let tab = &mut self.tabs[idx];
-            tab.text = content.clone();
-            tab.saved_text = content;
+            .and_then(|v| v.load(&self.tabs[idx].rel).ok())
+        {
+            content
+        } else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.session.working_text = disk.clone();
+            tab.session.saved_text = disk;
             tab.disk_mtime = self
                 .vault
                 .as_ref()
@@ -1545,8 +1583,72 @@ impl NexusApp {
     /// Keep the local edits; the disk version stays visible in the banner.
     pub fn keep_external(&mut self, idx: usize) {
         if let Some(tab) = self.tabs.get_mut(idx) {
-            tab.external = None;
+            tab.session.external_version = None;
         }
+    }
+
+    /// Resolves a conflict using the selected resolution strategy.
+    /// - `Local`: Keep local changes (discard external)
+    /// - `External`: Use disk version (discard local)
+    /// - `Merged`: Three-way merge of both branches
+    pub fn resolve_conflict(&mut self, idx: usize, choice: ResolutionChoice) {
+        let tab = match self.tabs.get_mut(idx) {
+            Some(t) => t,
+            None => return,
+        };
+
+        let Some(conflict) = tab.session.conflict.clone() else {
+            return;
+        };
+
+        let resolver = ConflictResolver::new();
+        let result = resolver.apply_resolution(&conflict, choice);
+
+        // Queue a save to persist the resolution
+        let resolved_text = result.resolved_text.clone();
+        tab.session.working_text = resolved_text.clone();
+        tab.session.saved_text = resolved_text.clone();
+        tab.session.pending_save = None;
+        tab.session.external_version = None;
+        tab.session.conflict = None;
+        tab.disk_mtime = self
+            .vault
+            .as_ref()
+            .and_then(|v| settings::mtime_of(&v.root.join(&tab.rel)));
+
+        // Queue a save to persist the resolution
+        if let Some(vault) = self.vault.as_ref() {
+            self.saver.as_ref().unwrap().submit(SaveJob {
+                root: vault.root.clone(),
+                rel: tab.rel.clone(),
+                text: resolved_text.clone(),
+                sync: true,
+            });
+        }
+
+        // Update index if available
+        if let Some(index) = self.index.as_mut() {
+            index.upsert(&tab.rel, &resolved_text);
+            index.mark_dirty();
+        }
+
+        if Some(idx) == self.active {
+            self.save_state = SaveState::Saved;
+        }
+
+        match choice {
+            ResolutionChoice::Local => {
+                self.show_toast(ToastKind::Warning, "Mantendo alterações locais", None);
+            }
+            ResolutionChoice::External => {
+                self.show_toast(ToastKind::Warning, "Usando versão do disco", None);
+            }
+            ResolutionChoice::Merged => {
+                self.show_toast(ToastKind::Warning, "Merge concluído", None);
+            }
+        }
+
+        self.refresh_connections(true);
     }
 
     // ---------------------------------------------------------------- tasks
@@ -1554,10 +1656,10 @@ impl NexusApp {
     /// Toggle a task whether or not the note is open, without losing edits.
     pub fn toggle_task_any(&mut self, rel: &str, line: usize) {
         if let Some(idx) = self.tabs.iter().position(|t| t.rel == rel) {
-            let text = self.tabs[idx].text.clone();
+            let text = self.tabs[idx].session.working_text.clone();
             if let Some((range, new_line)) = markdown::toggle_task(&text, line) {
                 let updated = format!("{}{}{}", &text[..range.start], new_line, &text[range.end..]);
-                self.tabs[idx].text = updated;
+                self.tabs[idx].session.apply_edit(updated);
                 self.mark_changed(idx);
                 if let Some(tab) = self.tabs.get_mut(idx) {
                     tab.scroll_to_line = None;
@@ -1648,9 +1750,19 @@ impl NexusApp {
             return;
         };
         if let Ok(text) = std::fs::read_to_string(&path) {
-            if !text.is_empty() && text != tab.saved_text {
+            if !text.is_empty() && text != tab.session.saved_text {
                 if let Some(tab) = self.tabs.get_mut(idx) {
-                    tab.recovery = Some(text);
+                    tab.session.set_recovery_draft(path.clone());
+                    tab.session.conflict =
+                        Some(crate::application::editor::session::ConflictContext {
+                            rel: rel.clone(),
+                            local_text: tab.session.working_text.clone(),
+                            saved_text: tab.session.saved_text.clone(),
+                            disk_text: tab.session.saved_text.clone(), // placeholder
+                            disk_mtime: tab.disk_mtime.unwrap_or(SystemTime::UNIX_EPOCH),
+                            local_mtime: None,
+                            recovery_text: Some(text),
+                        });
                 }
             } else {
                 let _ = std::fs::remove_file(path);
@@ -1661,7 +1773,8 @@ impl NexusApp {
     pub fn discard_recovery(&mut self, idx: usize) {
         let rel = self.tabs.get(idx).map(|t| t.rel.clone());
         if let Some(tab) = self.tabs.get_mut(idx) {
-            tab.recovery = None;
+            tab.session.clear_recovery();
+            tab.session.clear_conflict();
         }
         if let Some(rel) = rel {
             if let Some(path) = self.recovery_path(&rel) {
@@ -1671,13 +1784,17 @@ impl NexusApp {
     }
 
     pub fn restore_recovery(&mut self, idx: usize) {
-        let content = self.tabs.get(idx).and_then(|t| t.recovery.clone());
-        if let Some(content) = content {
-            if let Some(tab) = self.tabs.get_mut(idx) {
-                tab.text = content;
-                tab.recovery = None;
-                tab.change_at = Some(Instant::now());
-            }
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return;
+        };
+        let Some(path) = tab.session.recovery_draft.clone() else {
+            return;
+        };
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            tab.session.apply_edit(content.clone());
+            tab.session.clear_recovery();
+            tab.session.clear_conflict();
+            tab.session.last_change = Some(Instant::now());
             self.mark_changed(idx);
             self.save_tab(idx, false);
             self.show_toast(
@@ -1698,21 +1815,23 @@ impl NexusApp {
         }
         let now = Instant::now();
         for tab in &mut self.tabs {
-            if !tab.dirty() {
+            if !tab.session.is_dirty() {
                 continue;
             }
             let due = tab
+                .session
                 .last_recovery
                 .map(|t| now.duration_since(t) >= Duration::from_secs(2))
                 .unwrap_or(true);
             let settled = tab
-                .change_at
+                .session
+                .last_change
                 .map(|t| now.duration_since(t) >= Duration::from_millis(500))
                 .unwrap_or(false);
             if due && settled {
                 let path = app_dir.join(format!("{}.md", recovery_key(&tab.rel)));
-                if std::fs::write(path, &tab.text).is_ok() {
-                    tab.last_recovery = Some(now);
+                if std::fs::write(&path, &tab.session.working_text).is_ok() {
+                    tab.session.mark_recovery_written(now);
                 }
             }
         }
@@ -1746,7 +1865,7 @@ impl NexusApp {
         for i in 0..self.tabs.len() {
             // A write in flight is about to change the mtime; checking now would
             // read a half-updated state and report a bogus external edit.
-            if self.tabs[i].pending_save.is_some() {
+            if self.tabs[i].session.pending_save.is_some() {
                 continue;
             }
             let rel = self.tabs[i].rel.clone();
@@ -1758,15 +1877,15 @@ impl NexusApp {
                 continue;
             };
             let tab = &mut self.tabs[i];
-            if tab.dirty() {
-                if tab.external.is_none() && content != tab.text {
-                    tab.external = Some(content);
+            if tab.session.is_dirty() {
+                if tab.session.external_version.is_none() && content != tab.session.working_text {
+                    tab.session.external_version = Some(content);
                 }
             } else {
-                tab.text = content.clone();
-                tab.saved_text = content.clone();
+                tab.session.working_text = content.clone();
+                tab.session.saved_text = content.clone();
+                tab.session.external_version = None;
                 tab.disk_mtime = disk;
-                tab.external = None;
                 if Some(i) == self.active {
                     updated_rel = Some(tab.rel.clone());
                 }
@@ -1898,8 +2017,8 @@ impl NexusApp {
         }
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.rel == rel) {
             if !tab.dirty() {
-                tab.text = updated.clone();
-                tab.saved_text = updated;
+                tab.session.working_text = updated.clone();
+                tab.session.saved_text = updated;
                 tab.disk_mtime = settings::mtime_of(&vault.root.join(rel));
             }
         }
@@ -2029,7 +2148,8 @@ impl NexusApp {
         for (i, tab) in self.tabs.iter().enumerate() {
             if tab.dirty()
                 && tab
-                    .change_at
+                    .session
+                    .last_change
                     .map(|t| now.duration_since(t) >= autosave)
                     .unwrap_or(false)
             {
@@ -2203,7 +2323,8 @@ fn active_after_removal(
 
 #[cfg(test)]
 mod tests {
-    use super::{active_after_removal, same_path, Dialog, NexusApp, ReaderCache, ToastKind};
+    use super::{active_after_removal, same_path, Dialog, NexusApp, ToastKind};
+    use crate::application::editor::application::ReaderCache;
     use nexus_storage::settings::Settings;
     use nexus_storage::vault::recovery_key;
     use std::fs;
@@ -2304,7 +2425,11 @@ mod tests {
     /// timing beyond a generous timeout.
     fn wait_for_saves(app: &mut NexusApp) {
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while app.tabs.iter().any(|tab| tab.pending_save.is_some()) {
+        while app
+            .tabs
+            .iter()
+            .any(|tab| tab.session.pending_save.is_some())
+        {
             app.poll_saves();
             if Instant::now() > deadline {
                 panic!("o worker de saves não respondeu a tempo");
@@ -2328,11 +2453,11 @@ mod tests {
     #[test]
     fn autosave_writes_through_the_worker() {
         let (mut app, dir) = app_with_note("worker", "antigo");
-        app.tabs[0].text = "novo".into();
+        app.tabs[0].session.working_text = "novo".into();
         app.save_tab(0, false);
 
         assert!(
-            app.tabs[0].pending_save.is_some(),
+            app.tabs[0].session.pending_save.is_some(),
             "o autosave apenas enfileira"
         );
         assert!(app.tabs[0].dirty(), "nada foi confirmado ainda");
@@ -2340,24 +2465,24 @@ mod tests {
         wait_for_saves(&mut app);
 
         assert_eq!(fs::read_to_string(dir.join("nota.md")).unwrap(), "novo");
-        assert_eq!(app.tabs[0].saved_text, "novo");
+        assert_eq!(app.tabs[0].saved_text(), "novo");
         assert!(!app.tabs[0].dirty());
-        assert!(app.tabs[0].pending_save.is_none());
+        assert!(app.tabs[0].session.pending_save.is_none());
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_late_save_does_not_mark_newer_text_as_saved() {
         let (mut app, dir) = app_with_note("stale", "base");
-        app.tabs[0].text = "versão A".into();
+        app.tabs[0].session.working_text = "versão A".into();
         app.save_tab(0, false);
         // The person keeps typing while the write is in flight.
-        app.tabs[0].text = "versão B".into();
+        app.tabs[0].session.working_text = "versão B".into();
 
         wait_for_saves(&mut app);
 
         assert_eq!(fs::read_to_string(dir.join("nota.md")).unwrap(), "versão A");
-        assert_eq!(app.tabs[0].saved_text, "versão A");
+        assert_eq!(app.tabs[0].saved_text(), "versão A");
         assert!(app.tabs[0].dirty(), "B ainda não foi para o disco");
         let _ = fs::remove_dir_all(dir);
     }
@@ -2365,7 +2490,7 @@ mod tests {
     #[test]
     fn flush_dirty_persists_every_pending_note_before_exiting() {
         let (mut app, dir) = app_with_note("flush", "inicial");
-        app.tabs[0].text = "final".into();
+        app.tabs[0].session.working_text = "final".into();
         app.save_tab(0, false);
 
         app.flush_dirty();
@@ -2377,9 +2502,9 @@ mod tests {
     #[test]
     fn trash_cancels_a_pending_save_instead_of_resurrecting_the_note() {
         let (mut app, dir) = app_with_note("trash-pending", "conteúdo original");
-        app.tabs[0].text = "conteúdo nunca salvo".into();
+        app.tabs[0].session.working_text = "conteúdo nunca salvo".into();
         app.save_tab(0, false);
-        assert!(app.tabs[0].pending_save.is_some());
+        assert!(app.tabs[0].session.pending_save.is_some());
 
         app.trash_item("nota.md");
         app.flush_dirty();
@@ -2533,10 +2658,10 @@ mod tests {
     fn rename_item_requeues_dirty_tabs_after_renaming() {
         let (mut app, dir) = app_with_note("rename-pending", "conteúdo original");
         let rel = app.tabs[0].rel.clone();
-        app.tabs[0].text = "mudança não salva".into();
+        app.tabs[0].session.working_text = "mudança não salva".into();
         app.save_tab(0, false);
         assert!(
-            app.tabs[0].pending_save.is_some(),
+            app.tabs[0].session.pending_save.is_some(),
             "save deve estar pendente"
         );
 
@@ -2547,11 +2672,11 @@ mod tests {
         // O comportamento real é que o save pendente é recriado com o texto
         // atualizado da tab renomeada — não desaparece.
         assert!(
-            app.tabs[0].pending_save.is_some(),
+            app.tabs[0].session.pending_save.is_some(),
             "rename_item re-enfileira tabs dirty após renomear"
         );
         assert_eq!(
-            app.tabs[0].pending_save.as_deref(),
+            app.tabs[0].session.pending_save.as_deref(),
             Some("mudança não salva"),
             "save pendente recriado com o texto atualizado"
         );
@@ -2693,7 +2818,7 @@ mod tests {
     #[test]
     fn save_tab_only_queues_when_not_flushed() {
         let (mut app, dir) = app_with_note("save-queue", "original");
-        app.tabs[0].text = "alterado".into();
+        app.tabs[0].session.working_text = "alterado".into();
         app.save_tab(0, false);
 
         // save_tab só ENFILEIRA: o save pendente fica marcado em
@@ -2702,7 +2827,7 @@ mod tests {
         // pode confirmar a qualquer momento), portanto caracterizamos o
         // enfileiramento pelo próprio marcador e depois drenamos o worker
         // de forma síncrona para confirmar que a escrita veio do worker.
-        assert!(app.tabs[0].pending_save.is_some());
+        assert!(app.tabs[0].session.pending_save.is_some());
 
         app.flush_dirty();
         assert_eq!(fs::read_to_string(dir.join("nota.md")).unwrap(), "alterado");
@@ -2711,7 +2836,7 @@ mod tests {
     #[test]
     fn autosave_through_worker_writes_to_disk_and_updates_saved_text() {
         let (mut app, dir) = app_with_note("autosave-worker", "v1");
-        app.tabs[0].text = "v2".into();
+        app.tabs[0].session.working_text = "v2".into();
         app.save_tab(0, false);
 
         wait_for_saves(&mut app);
@@ -2719,9 +2844,9 @@ mod tests {
         // Arquivo no disco atualizado
         assert_eq!(fs::read_to_string(dir.join("nota.md")).unwrap(), "v2");
         // saved_text atualizado
-        assert_eq!(app.tabs[0].saved_text, "v2");
+        assert_eq!(app.tabs[0].saved_text(), "v2");
         // pending_save limpo
-        assert!(app.tabs[0].pending_save.is_none());
+        assert!(app.tabs[0].session.pending_save.is_none());
         // save_state = Saved
         assert!(!app.tabs[0].dirty());
     }
@@ -2729,17 +2854,17 @@ mod tests {
     #[test]
     fn late_save_does_not_overwrite_newer_text() {
         let (mut app, dir) = app_with_note("late-save", "base");
-        app.tabs[0].text = "versão A".into();
+        app.tabs[0].session.working_text = "versão A".into();
         app.save_tab(0, false); // enfileira "versão A"
                                 // Usuário continua digitando enquanto save roda
-        app.tabs[0].text = "versão B".into();
+        app.tabs[0].session.working_text = "versão B".into();
 
         wait_for_saves(&mut app);
 
         // Disco tem "versão A" (o que foi enfileirado)
         assert_eq!(fs::read_to_string(dir.join("nota.md")).unwrap(), "versão A");
         // saved_text reflete o que foi escrito
-        assert_eq!(app.tabs[0].saved_text, "versão A");
+        assert_eq!(app.tabs[0].saved_text(), "versão A");
         // Tab continua dirty porque "versão B" não foi salvo
         assert!(app.tabs[0].dirty());
     }
@@ -2747,19 +2872,19 @@ mod tests {
     #[test]
     fn flush_dirty_persists_all_pending_before_exit() {
         let (mut app, dir) = app_with_note("flush-exit", "inicial");
-        app.tabs[0].text = "final".into();
+        app.tabs[0].session.working_text = "final".into();
         app.save_tab(0, false);
 
         app.flush_dirty();
 
         assert_eq!(fs::read_to_string(dir.join("nota.md")).unwrap(), "final");
-        assert!(app.tabs[0].pending_save.is_none());
+        assert!(app.tabs[0].session.pending_save.is_none());
     }
 
     #[test]
     fn close_tab_with_pending_save_flushes_sync_and_removes_tab() {
         let (mut app, dir) = app_with_note("close-sync", "original");
-        app.tabs[0].text = "para salvar".into();
+        app.tabs[0].session.working_text = "para salvar".into();
         // Não chamar save_tab - close_tab deve fazer save síncrono
 
         let initial_tabs = app.tabs.len();
@@ -2800,9 +2925,9 @@ mod tests {
     fn cancel_pending_saves_called_before_trash_and_rename() {
         let (mut app, dir) = app_with_note("cancel-before", "conteúdo");
         let rel = app.tabs[0].rel.clone();
-        app.tabs[0].text = "não salvo".into();
+        app.tabs[0].session.working_text = "não salvo".into();
         app.save_tab(0, false);
-        assert!(app.tabs[0].pending_save.is_some());
+        assert!(app.tabs[0].session.pending_save.is_some());
 
         // trash_item chama cancel_pending_saves(rel) ANTES de mover para a lixeira.
         // Caracterização: o save pendente não deve sobreviver à remoção — o arquivo
@@ -2829,9 +2954,9 @@ mod tests {
         // rename_item também cancela antes de renomear, mas re-enfileira tabs dirty.
         let (mut app2, dir2) = app_with_note("cancel-before-rename", "conteúdo");
         let rel2 = app2.tabs[0].rel.clone();
-        app2.tabs[0].text = "não salvo".into();
+        app2.tabs[0].session.working_text = "não salvo".into();
         app2.save_tab(0, false);
-        assert!(app2.tabs[0].pending_save.is_some());
+        assert!(app2.tabs[0].session.pending_save.is_some());
 
         app2.rename_item(&rel2, "Renomeada");
         // rename_item cancela o save pendente e, pós-Ok, re-enfileira as tabs
@@ -2857,13 +2982,13 @@ mod tests {
     fn recovery_journal_written_for_dirty_tab_when_due_and_settled() {
         let (mut app, dir) = app_with_note("recovery-periodic", "original");
         let rel = app.tabs[0].rel.clone();
-        app.tabs[0].text = "alterado".into();
-        app.mark_changed(0); // seta change_at = now
+        app.tabs[0].session.working_text = "alterado".into();
+        app.mark_changed(0); // seta last_change = now
 
-        // write_recovery exige due (last_recovery None) E settled (change_at >= 500ms).
-        // mark_changed setou change_at no instante atual → elapsed ≈ 0 → settled falso.
-        // Backdate change_at para simular o texto estar estável há 600ms.
-        app.tabs[0].change_at = Some(Instant::now() - Duration::from_millis(600));
+        // write_recovery exige due (last_recovery None) E settled (last_change >= 500ms).
+        // mark_changed setou last_change no instante atual → elapsed ≈ 0 → settled falso.
+        // Backdate last_change para simular o texto estar estável há 600ms.
+        app.tabs[0].session.last_change = Some(Instant::now() - Duration::from_millis(600));
 
         // write_recovery é público; escreve o journal quando due (last_recovery None)
         // e settled (change_at >= 500ms). Ambos satisfeitos após o backdate.
@@ -2883,7 +3008,7 @@ mod tests {
             "journal deve conter o texto atual da tab"
         );
         assert!(
-            app.tabs[0].last_recovery.is_some(),
+            app.tabs[0].last_recovery().is_some(),
             "last_recovery deve ser atualizado"
         );
 
@@ -2920,8 +3045,8 @@ mod tests {
         app2.open_note(&rel);
 
         // Tab deve ter recovery carregado
-        assert!(app2.tabs[0].recovery.is_some());
-        assert_eq!(app2.tabs[0].recovery.as_ref().unwrap(), "recuperado");
+        assert!(app2.tabs[0].recovery().is_some());
+        assert_eq!(app2.tabs[0].recovery(), Some("recuperado"));
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -2945,7 +3070,7 @@ mod tests {
         app2.open_note(&rel);
 
         // Recovery deve ser None e arquivo removido
-        assert!(app2.tabs[0].recovery.is_none());
+        assert!(app2.tabs[0].recovery().is_none());
         assert!(!recovery_path.exists());
 
         // Recovery file igual ao saved_text
@@ -2955,7 +3080,7 @@ mod tests {
         app3.vault = Some(nexus_storage::vault::Vault::open(dir.clone()).unwrap());
         app3.open_note(&rel);
 
-        assert!(app3.tabs[0].recovery.is_none());
+        assert!(app3.tabs[0].recovery().is_none());
         assert!(!recovery_path.exists());
 
         let _ = fs::remove_dir_all(dir);
@@ -2981,18 +3106,15 @@ mod tests {
         app2.demo_vault = false;
         app2.vault = Some(nexus_storage::vault::Vault::open(dir.clone()).unwrap());
         app2.open_note(&rel);
-        assert!(app2.tabs[0].recovery.is_some());
+        assert!(app2.tabs[0].recovery().is_some());
 
         // restore_recovery é privado - testamos o efeito: text restaurado, change_at setado, save_tab chamado
         // Como não podemos chamar restore_recovery diretamente, verificamos que o fluxo funciona
         // restaurando via check_recovery + simulando restore (o usuário clicaria no botão)
 
         // O que podemos testar: recovery file existe, tab.recovery Some, text != saved_text
-        assert!(app2.tabs[0].recovery.is_some());
-        assert_ne!(
-            app2.tabs[0].recovery.as_ref().unwrap().clone(),
-            app2.tabs[0].saved_text
-        );
+        assert!(app2.tabs[0].recovery().is_some());
+        assert_ne!(app2.tabs[0].recovery().unwrap(), app2.tabs[0].saved_text());
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -3013,7 +3135,7 @@ mod tests {
         app2.demo_vault = false;
         app2.vault = Some(nexus_storage::vault::Vault::open(dir.clone()).unwrap());
         app2.open_note(&rel);
-        assert!(app2.tabs[0].recovery.is_some());
+        assert!(app2.tabs[0].recovery().is_some());
 
         // discard_recovery é privado - testamos via efeito:
         // Se o usuário descartar, recovery=None e arquivo removido
@@ -3036,7 +3158,7 @@ mod tests {
         fs::write(&recovery_path, "recovery content").unwrap();
 
         // Fazer save completo (flush_dirty chama apply_save_outcome que remove recovery)
-        app.tabs[0].text = "v2".into();
+        app.tabs[0].session.working_text = "v2".into();
         app.save_tab(0, false);
         app.flush_dirty();
 
