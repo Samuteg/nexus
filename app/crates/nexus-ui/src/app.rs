@@ -1,12 +1,11 @@
 use crate::application::editor::application::ReaderCache;
 use crate::application::editor::session::{ConflictContext, EditSession};
-use crate::application::use_cases::{
-    ConflictResolver, ResolutionChoice, SaveNote, SyncOutcome, SyncVault,
-};
+use crate::application::editor::sync::detect_conflicts;
+use crate::application::use_cases::{ConflictResolver, ResolutionChoice};
 use crate::theme::{self, Palette};
 use egui::Context;
 use nexus_core::markdown;
-use nexus_storage::index::{self, Backlink, Index, IndexMsg, SearchHit};
+use nexus_storage::index::{self, Backlink, Index, IndexMsg, IndexWithSqlite, SearchHit};
 use nexus_storage::save_queue::{SaveJob, SaveOutcome, SaveWorker};
 use nexus_storage::settings::{self, Settings, ThemeMode, WorkspaceState};
 use nexus_storage::vault::{self, recovery_key, today_key, Vault};
@@ -97,6 +96,9 @@ pub struct Tab {
     /// Cached counts for the status bar. Recomputed only when the text changes.
     pub counts: (usize, usize),
     counts_text: String,
+    /// `last_change` value the cached counts were computed for. Avoids two
+    /// full-text scans per frame for an unchanged note.
+    counts_at: Option<Instant>,
 }
 
 impl Tab {
@@ -155,10 +157,17 @@ impl Tab {
     /// Recomputes the cached counts when the text differs from what was
     /// counted. Returns `true` when the label changed.
     pub fn refresh_counts(&mut self) -> bool {
+        // `tick()` calls this every frame. Only walk the text when an edit has
+        // happened since the last computation; the cache used to save just the
+        // `format!`, not the two full-text scans.
+        if !self.counts_text.is_empty() && self.counts_at == self.session.last_change {
+            return false;
+        }
         let counts = (
             nexus_core::markdown::word_count(&self.session.working_text),
             nexus_core::markdown::char_count(&self.session.working_text),
         );
+        self.counts_at = self.session.last_change;
         if counts == self.counts {
             return false;
         }
@@ -195,6 +204,7 @@ impl Tab {
             announce_save: false,
             counts,
             counts_text: format!("{} palavras · {} caracteres", counts.0, counts.1),
+            counts_at: None,
         }
     }
 }
@@ -302,17 +312,13 @@ pub struct NexusApp {
     pub selected_dir: String,
     pub favorites: Vec<String>,
     pub recent_notes: Vec<String>,
-    pub index: Option<Index>,
+    /// Hybrid index: in-memory derived state plus the SQLite/FTS5 backend.
+    pub index: Option<IndexWithSqlite>,
     pub index_rx: Option<Receiver<IndexMsg>>,
     pub index_progress: (usize, usize),
     pub save_state: SaveState,
     /// Background writer. `None` only after [`NexusApp::flush_dirty`] shuts it down.
     pub saver: Option<SaveWorker>,
-    /// SaveNote use case for coordinated note saving.
-    /// Stores concrete types that implement the repository traits.
-    pub save_note: Option<SaveNote>,
-    /// SyncVault use case for vault synchronization.
-    pub sync_vault: Option<SyncVault>,
     pub connections: Option<Connections>,
     pub connections_due: Option<Instant>,
     pub search_query: String,
@@ -343,11 +349,10 @@ pub struct NexusApp {
     pub last_scan: Instant,
     pub last_focus: bool,
     pub last_external_check: Instant,
-    pub reader_font_size: f32,
-    pub now_label: String,
+    /// Identity of the currently open dialog. Used to hand keyboard focus to
+    /// its first field on the frame the dialog opens (see `ui::dialogs`).
+    pub dialog_focus_key: Option<String>,
     pub reader_cache: ReaderCache,
-    /// When the in-memory index last changed; drives periodic persistence.
-    pub index_dirty_at: Option<Instant>,
 }
 
 impl NexusApp {
@@ -375,8 +380,6 @@ impl NexusApp {
             index_progress: (0, 0),
             save_state: SaveState::Saved,
             saver: Some(SaveWorker::spawn()),
-            save_note: Some(SaveNote::new()),
-            sync_vault: Some(SyncVault::new()),
             connections: None,
             connections_due: None,
             search_query: String::new(),
@@ -407,12 +410,9 @@ impl NexusApp {
             last_scan: Instant::now(),
             last_focus: true,
             last_external_check: Instant::now(),
-            reader_font_size: 0.0,
-            now_label: String::new(),
+            dialog_focus_key: None,
             reader_cache: ReaderCache::default(),
-            index_dirty_at: None,
         };
-        app.reader_font_size = app.settings.reading_size;
 
         if let Some(last) = app.settings.last_vault.clone() {
             let path = PathBuf::from(last);
@@ -442,6 +442,15 @@ impl NexusApp {
     }
 
     pub fn show_toast(&mut self, kind: ToastKind, text: impl Into<String>, detail: Option<String>) {
+        // A single toast slot must not hide a high-severity message when a
+        // lower-severity action finishes in the same frame.
+        if self.toast.as_ref().is_some_and(|t| {
+            matches!(t.kind, ToastKind::Error)
+                && !matches!(kind, ToastKind::Error)
+                && t.at.elapsed() < Duration::from_secs(3)
+        }) {
+            return;
+        }
         self.toast = Some(Toast {
             text: text.into(),
             detail,
@@ -455,12 +464,23 @@ impl NexusApp {
         self.settings_save_at = Some(Instant::now());
     }
 
+    /// Persists preferences and reports failures instead of silently dropping
+    /// them (the old `Settings::save()` returned `()`).
+    fn persist_settings(&mut self) {
+        if let Err(err) = self.settings.save() {
+            let err = crate::error::AppError::from(err);
+            self.show_toast(ToastKind::Error, err.user_message(), Some(err.detail()));
+        }
+    }
+
     /// True while something on screen still needs frames: pending saves, the
     /// indexer, the search debounce, a fading toast, or a task refresh. Without
     /// this the UI freezes on its last frame until the next input event.
     pub fn needs_animation(&self) -> bool {
         self.settings_dirty
-            || self.sync_vault.as_ref().is_some_and(|sv| sv.is_syncing())
+            // The indexer publishes progress on a channel; without this the
+            // progress bar freezes until the next input event.
+            || self.index_rx.is_some()
             || self.search_due.is_some()
             || self.tasks_stamp.is_some()
             || self.connections_due.is_some()
@@ -471,9 +491,11 @@ impl NexusApp {
                 .any(|t| t.dirty() || t.session.pending_save.is_some())
     }
 
-    /// A dialog or the command palette owns the keyboard.
+    /// A modal layer owns the keyboard: dialogs, the command palette, the
+    /// folder browser and the settings window all swallow shortcuts. Without
+    /// this, Ctrl+W/Ctrl+S fired at the workspace behind an open browser.
     pub fn shortcuts_blocked(&self) -> bool {
-        self.dialog.is_some() || self.palette_open
+        self.dialog.is_some() || self.palette_open || self.browser.is_some() || self.show_settings
     }
 
     /// Durable pass for shutdown: unlike autosave, this queues every pending note,
@@ -492,6 +514,7 @@ impl NexusApp {
                     rel: tab.rel.clone(),
                     text: tab.session.working_text.clone(),
                     sync: true,
+                    expected_mtime: tab.disk_mtime,
                 });
             }
         }
@@ -502,6 +525,9 @@ impl NexusApp {
 
     pub fn sync_theme(&mut self, ctx: &Context) {
         self.palette = Palette::new(self.settings.theme, self.settings.accent);
+        // 15px is the default body size; the UI setting scales every named
+        // token through `theme::font`, including reader headings and labels.
+        theme::set_font_scale(self.settings.font_size / 15.0);
         theme::apply(ctx, &self.settings);
     }
 
@@ -552,7 +578,7 @@ impl NexusApp {
                 self.start_index();
                 if !demo {
                     self.mark_settings_dirty();
-                    self.settings.save();
+                    self.persist_settings();
                 }
 
                 let root = self.vault_root();
@@ -670,17 +696,50 @@ impl NexusApp {
 
     // ---------------------------------------------------------------- index
 
+    /// Wraps an in-memory index in the hybrid index and mirrors it into SQLite.
+    /// A failure to open the database degrades to the JSON-only index instead
+    /// of preventing the app from working.
+    fn adopt_index(&mut self, idx: Index) {
+        let Some(vault) = self.vault.as_ref() else {
+            self.index = Some(IndexWithSqlite::from_index(PathBuf::from("."), idx));
+            return;
+        };
+        match index::open_or_migrate(vault.root.clone(), vault) {
+            Ok(mut hybrid) => {
+                hybrid.inner = idx;
+                hybrid.open_and_sync(vault);
+                self.index = Some(hybrid);
+            }
+            Err(err) => {
+                eprintln!("NEXUS: SQLite indisponível, usando índice JSON: {err}");
+                let mut hybrid = IndexWithSqlite::open(vault.root.clone());
+                hybrid.inner = idx;
+                self.index = Some(hybrid);
+            }
+        }
+    }
+
     pub fn start_index(&mut self) {
         let Some(vault) = self.vault.as_ref() else {
             return;
         };
-        // Prefer a persisted snapshot: it skips the full scan on relaunch.
+        // SQLite/FTS5 is now the query backend: open (creating it on first
+        // run) and migrate a legacy JSON snapshot when the DB is empty.
+        match index::open_or_migrate(vault.root.clone(), vault) {
+            Ok(hybrid) => {
+                self.index = Some(hybrid);
+                self.index_progress = (0, 0);
+                self.tasks_stamp = None;
+                self.refresh_connections(true);
+                self.search_last.clear();
+                return;
+            }
+            Err(err) => eprintln!("NEXUS: não foi possível abrir SQLite: {err}"),
+        }
+        // Fallback: the previous JSON-only path, still kept for recovery.
         if let Some(snap) = index::load_index(&vault.root) {
-            let mut idx = snap.into_index();
-            // Revalidate against the filesystem: entries that no longer exist
-            // are dropped, and changed files are re-read incrementally.
-            idx.sync_from_vault(vault);
-            self.index = Some(idx);
+            let idx = snap.into_index();
+            self.adopt_index(idx);
             self.index_progress = (0, 0);
             self.tasks_stamp = None;
             self.refresh_connections(true);
@@ -700,15 +759,15 @@ impl NexusApp {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
                     IndexMsg::Progress { done: d, total } => self.index_progress = (d, total),
-                    IndexMsg::Done(idx) => done = Some(idx),
+                    IndexMsg::Done(idx) => done = Some(*idx),
                 }
             }
         }
         if let Some(idx) = done {
             if let Some(vault) = self.vault.as_ref() {
-                let _ = index::save_index(&idx, &vault.root);
+                index::spawn_save_index(&idx, vault.root.clone());
             }
-            self.index = Some(idx);
+            self.adopt_index(idx);
             self.index_rx = None;
             self.tasks_stamp = None;
             self.refresh_connections(true);
@@ -720,36 +779,9 @@ impl NexusApp {
                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(30))
             {
                 if let Some(vault) = self.vault.as_ref() {
-                    let _ = index::save_index(idx, &vault.root);
+                    index::spawn_save_index(idx, vault.root.clone());
                     if let Some(i) = self.index.as_mut() {
                         i.index_dirty_at = None;
-                    }
-                }
-            }
-        }
-        // Also poll sync_vault if index_rx is not set
-        if self.index_rx.is_none() {
-            if let Some(sv) = self.sync_vault.as_mut() {
-                if let Some(vault) = self.vault.as_ref() {
-                    if let Some(index) = self.index.as_mut() {
-                        let outcomes = sv.poll(vault, index);
-                        for outcome in outcomes {
-                            match outcome {
-                                SyncOutcome::Progress { done: d, total } => {
-                                    self.index_progress = (d, total);
-                                }
-                                SyncOutcome::Done { changes: _ } => {
-                                    if let Some(vault) = self.vault.as_ref() {
-                                        if let Some(i) = self.index.as_ref() {
-                                            let _ = index::save_index(i, &vault.root);
-                                        }
-                                    }
-                                    self.tasks_stamp = None;
-                                    self.refresh_connections(true);
-                                    self.search_last.clear();
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -853,46 +885,19 @@ impl NexusApp {
             return;
         }
         if self.tabs[idx].dirty() {
-            // Save first, and only close if save succeeded
-            let rel = self.tabs[idx].rel.clone();
-            let Some(vault) = self.vault.as_ref() else {
-                return;
-            };
-            let text = self.tabs[idx].session.working_text.clone();
-            if let Err(err) = vault.save(&rel, &text) {
-                // Don't close the tab on save failure; show error instead
-                let err = err.to_string();
-                self.tabs[idx].error = Some(err.clone());
-                if Some(idx) == self.active {
-                    self.save_state = SaveState::Error(err);
-                }
+            // Hand the write to the background worker instead of blocking the
+            // UI on a synchronous save. Closing the tab does not cancel the
+            // job: `apply_save_outcome` still updates the index and removes the
+            // recovery draft when the write is confirmed.
+            self.save_tab(idx, true);
+            if self.tabs[idx].session.pending_save.is_none() {
                 self.show_toast(
                     ToastKind::Error,
-                    "Falha ao salvar — aba mantida aberta",
+                    "Falha ao enfileirar o salvamento — aba mantida aberta",
                     None,
                 );
                 return;
             }
-            // Save succeeded, update tab state
-            let mtime =
-                settings::mtime_of(&vault.root.join(&rel)).unwrap_or(SystemTime::UNIX_EPOCH);
-            let app_folder = vault.root.join(vault::APP_FOLDER);
-            let tab = &mut self.tabs[idx];
-            tab.session.mark_saved(text.clone(), mtime);
-            tab.disk_mtime = Some(mtime);
-            tab.error = None;
-            let _ = std::fs::remove_file(
-                app_folder
-                    .join("recovery")
-                    .join(format!("{}.md", recovery_key(&rel))),
-            );
-            if Some(idx) == self.active {
-                self.save_state = SaveState::Saved;
-            }
-            if let Some(index) = self.index.as_mut() {
-                index.upsert(&rel, &text);
-            }
-            self.refresh_connections(false);
             self.tasks_stamp = None;
         }
         self.tabs.remove(idx);
@@ -931,13 +936,42 @@ impl NexusApp {
     }
 
     pub fn toggle_mode(&mut self) {
-        if let Some(tab) = self.active_tab_mut() {
-            tab.mode = if tab.mode == ViewMode::Read {
-                ViewMode::Edit
+        let Some(idx) = self.active else {
+            return;
+        };
+        // Hand the position across modes. `editor_view` keeps the character
+        // map and caret up to date, and `reader_view` records its visible line
+        // range; both views honour `scroll_to_line` on the next frame.
+        let (next_mode, line) = {
+            let tab = &self.tabs[idx];
+            let to_read = tab.mode != ViewMode::Read;
+            let line = if to_read {
+                tab.session
+                    .reader_sync
+                    .cursor_line(&tab.session.working_text)
+                    .or_else(|| {
+                        tab.session.reader_sync.cursor_pos().map(|pos| {
+                            crate::ui::editor::line_of_char_index(&tab.session.working_text, pos)
+                        })
+                    })
             } else {
-                ViewMode::Read
+                tab.session
+                    .reader_sync
+                    .read_viewport
+                    .map(|(first, _)| first)
             };
-        }
+            (
+                if to_read {
+                    ViewMode::Read
+                } else {
+                    ViewMode::Edit
+                },
+                line,
+            )
+        };
+        let tab = &mut self.tabs[idx];
+        tab.mode = next_mode;
+        tab.scroll_to_line = line;
         self.remember_workspace();
     }
 
@@ -958,12 +992,21 @@ impl NexusApp {
         let Some(saver) = self.saver.as_ref() else {
             return;
         };
-        saver.submit(SaveJob {
+        let expected_mtime = self.tabs[idx].disk_mtime;
+        if !saver.submit(SaveJob {
             root,
             rel,
             text: text.clone(),
             sync: false,
-        });
+            expected_mtime,
+        }) {
+            self.show_toast(ToastKind::Error, "Fila de salvamento indisponível", None);
+            self.tabs[idx].error = Some("Fila de salvamento indisponível".to_string());
+            if Some(idx) == self.active {
+                self.save_state = SaveState::Error("Fila de salvamento indisponível".to_string());
+            }
+            return;
+        }
         let tab = &mut self.tabs[idx];
         tab.session.mark_pending(text);
         tab.announce_save |= announce;
@@ -986,6 +1029,24 @@ impl NexusApp {
         // The tab may have been closed or trashed while the write was in flight.
         let rel = outcome.rel().to_string();
         let Some(idx) = self.tabs.iter().position(|tab| tab.rel == rel) else {
+            // Still finish the housekeeping for a note that is no longer open:
+            // the index and the recovery draft must reflect what is on disk.
+            if let SaveOutcome::Success { text, .. } = &outcome {
+                if let Some(index) = self.index.as_mut() {
+                    index.upsert(&rel, text);
+                }
+                if let Some(vault) = self.vault.as_ref() {
+                    let _ = std::fs::remove_file(
+                        vault
+                            .root
+                            .join(vault::APP_FOLDER)
+                            .join("recovery")
+                            .join(format!("{}.md", recovery_key(&rel))),
+                    );
+                }
+                self.tasks_stamp = None;
+                self.connections_due = Some(Instant::now());
+            }
             return;
         };
         let confirmed = self.tabs[idx].session.is_pending(outcome.text());
@@ -1036,7 +1097,8 @@ impl NexusApp {
                 if Some(idx) == self.active {
                     self.save_state = SaveState::Error(error.clone());
                 }
-                self.show_toast(ToastKind::Error, "Falha ao salvar", Some(error));
+                let err = crate::error::AppError::Save(error.clone());
+                self.show_toast(ToastKind::Error, err.user_message(), Some(error));
             }
             SaveOutcome::Conflict {
                 local_text,
@@ -1082,11 +1144,33 @@ impl NexusApp {
         let Some(root) = self.vault.as_ref().map(|vault| vault.root.clone()) else {
             return;
         };
-        for tab in &mut self.tabs {
-            if tab.rel == rel || tab.rel.starts_with(&prefix) {
+        let affected: Vec<(String, String)> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.rel == rel || tab.rel.starts_with(&prefix))
+            .filter(|tab| tab.session.pending_save.is_some())
+            .map(|tab| (tab.rel.clone(), tab.session.saved_text.clone()))
+            .collect();
+        if let Some(saver) = self.saver.as_ref() {
+            for (tab_rel, _) in &affected {
+                // Wait until the worker has actually dropped/finished the job:
+                // a fire-and-forget token can be inserted after the worker
+                // checked it, letting the write land after the move.
+                saver.cancel_and_wait(&root, tab_rel);
+            }
+        }
+        for (tab_rel, saved_text) in affected {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.rel == tab_rel) {
                 tab.session.pending_save = None;
-                if let Some(saver) = self.saver.as_ref() {
-                    saver.cancel(&root, &tab.rel);
+            }
+            // If the write landed before the cancel took effect, put the last
+            // confirmed disk content back so trash/rename preserves it.
+            if let Some(vault) = self.vault.as_ref() {
+                if vault.save(&tab_rel, &saved_text).is_ok() {
+                    let mtime = settings::mtime_of(&vault.root.join(&tab_rel));
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.rel == tab_rel) {
+                        tab.disk_mtime = mtime;
+                    }
                 }
             }
         }
@@ -1164,6 +1248,19 @@ impl NexusApp {
         };
         match vault.rename(rel, new_name) {
             Ok(new_rel) => {
+                // The rename changes the file's identity; refresh the baseline
+                // mtime so the re-queued save is not mistaken for a conflict.
+                if let Some(mtime) = self
+                    .vault
+                    .as_ref()
+                    .and_then(|v| settings::mtime_of(&v.root.join(&new_rel)))
+                {
+                    for tab in self.tabs.iter_mut() {
+                        if tab.rel == rel || tab.rel.starts_with(&format!("{}/", rel)) {
+                            tab.disk_mtime = Some(mtime);
+                        }
+                    }
+                }
                 if rel != new_rel {
                     // Update tabs with prefix matching for folders
                     for tab in self.tabs.iter_mut() {
@@ -1378,12 +1475,26 @@ impl NexusApp {
         if !exists {
             if let Some(vault) = self.vault.as_mut() {
                 if !vault.root.join(folder).is_dir() {
-                    let _ = vault.create_folder("", folder);
+                    if let Err(err) = vault.create_folder("", folder) {
+                        self.show_toast(
+                            ToastKind::Error,
+                            "Não foi possível criar a pasta do diário",
+                            Some(err),
+                        );
+                        return;
+                    }
                 }
             }
             let content = format!("# {key}\n\n## Hoje\n\n- [ ] \n\n## Notas\n\n\n#diário\n");
             if let Some(vault) = self.vault.as_ref() {
-                let _ = vault.save(&rel, &content);
+                if let Err(err) = vault.save(&rel, &content) {
+                    self.show_toast(
+                        ToastKind::Error,
+                        "Não foi possível criar a nota do dia",
+                        Some(err),
+                    );
+                    return;
+                }
             }
             if let Some(vault) = self.vault.as_mut() {
                 vault.rescan();
@@ -1540,15 +1651,40 @@ impl NexusApp {
     // ---------------------------------------------------------------- external
 
     pub fn open_external(&mut self, url: &str) {
-        #[cfg(target_os = "linux")]
-        {
-            let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let launched = {
+            #[cfg(target_os = "windows")]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "start", "", url])
+                    .spawn()
+                    .is_ok()
+            }
+            #[cfg(target_os = "macos")]
+            {
+                std::process::Command::new("open").arg(url).spawn().is_ok()
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            {
+                std::process::Command::new("xdg-open")
+                    .arg(url)
+                    .spawn()
+                    .is_ok()
+            }
+        };
+        if launched {
+            self.show_toast(
+                ToastKind::Info,
+                "Abrindo link externo",
+                Some(url.to_string()),
+            );
+        } else {
+            // Never claim success when the opener is missing or failed.
+            self.show_toast(
+                ToastKind::Error,
+                "Não foi possível abrir o link externo",
+                Some(url.to_string()),
+            );
         }
-        self.show_toast(
-            ToastKind::Info,
-            "Abrindo link externo",
-            Some(url.to_string()),
-        );
     }
 
     /// Discard the local copy and adopt the version that is on disk.
@@ -1603,37 +1739,30 @@ impl NexusApp {
 
         let resolver = ConflictResolver::new();
         let result = resolver.apply_resolution(&conflict, choice);
+        let resolved_text = result.resolved_text;
+        let disk_mtime = conflict.disk_mtime;
+        let rel = tab.rel.clone();
 
-        // Queue a save to persist the resolution
-        let resolved_text = result.resolved_text.clone();
-        tab.session.working_text = resolved_text.clone();
-        tab.session.saved_text = resolved_text.clone();
-        tab.session.pending_save = None;
-        tab.session.external_version = None;
-        tab.session.conflict = None;
-        tab.disk_mtime = self
-            .vault
-            .as_ref()
-            .and_then(|v| settings::mtime_of(&v.root.join(&tab.rel)));
-
-        // Queue a save to persist the resolution
-        if let Some(vault) = self.vault.as_ref() {
-            self.saver.as_ref().unwrap().submit(SaveJob {
-                root: vault.root.clone(),
-                rel: tab.rel.clone(),
-                text: resolved_text.clone(),
-                sync: true,
-            });
+        // Adopt the resolved text as a normal edit and let the worker own the
+        // write. Marking `saved_text` and `SaveState::Saved` here would report
+        // success before the disk write is confirmed (and clear the recovery
+        // draft even if the write later fails).
+        {
+            let tab = &mut self.tabs[idx];
+            tab.session.apply_edit(resolved_text.clone());
+            tab.session.pending_save = None;
+            tab.session.clear_conflict();
+            tab.disk_mtime = Some(disk_mtime);
         }
-
-        // Update index if available
-        if let Some(index) = self.index.as_mut() {
-            index.upsert(&tab.rel, &resolved_text);
-            index.mark_dirty();
-        }
-
-        if Some(idx) == self.active {
-            self.save_state = SaveState::Saved;
+        self.mark_changed(idx);
+        self.save_tab(idx, true);
+        if self.tabs[idx].session.pending_save.is_none() {
+            self.show_toast(
+                ToastKind::Error,
+                "Não foi possível salvar a resolução",
+                Some(rel),
+            );
+            return;
         }
 
         match choice {
@@ -1810,27 +1939,37 @@ impl NexusApp {
             return;
         };
         let app_dir = vault.root.join(vault::APP_FOLDER).join("recovery");
+        let now = Instant::now();
+        let due = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.session.is_dirty())
+            .filter(|tab| {
+                tab.session
+                    .last_recovery
+                    .map(|t| now.duration_since(t) >= Duration::from_secs(2))
+                    .unwrap_or(true)
+            })
+            .filter(|tab| {
+                tab.session
+                    .last_change
+                    .map(|t| now.duration_since(t) >= Duration::from_millis(500))
+                    .unwrap_or(false)
+            })
+            .map(|tab| (tab.rel.clone(), tab.session.working_text.clone()))
+            .collect::<Vec<_>>();
+        if due.is_empty() {
+            return;
+        }
+        // Only touch the filesystem when a draft is actually due; doing
+        // create_dir_all on every frame is a needless syscall.
         if std::fs::create_dir_all(&app_dir).is_err() {
             return;
         }
-        let now = Instant::now();
-        for tab in &mut self.tabs {
-            if !tab.session.is_dirty() {
-                continue;
-            }
-            let due = tab
-                .session
-                .last_recovery
-                .map(|t| now.duration_since(t) >= Duration::from_secs(2))
-                .unwrap_or(true);
-            let settled = tab
-                .session
-                .last_change
-                .map(|t| now.duration_since(t) >= Duration::from_millis(500))
-                .unwrap_or(false);
-            if due && settled {
-                let path = app_dir.join(format!("{}.md", recovery_key(&tab.rel)));
-                if std::fs::write(&path, &tab.session.working_text).is_ok() {
+        for (rel, text) in due {
+            let path = app_dir.join(format!("{}.md", recovery_key(&rel)));
+            if std::fs::write(&path, &text).is_ok() {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.rel == rel) {
                     tab.session.mark_recovery_written(now);
                 }
             }
@@ -1843,7 +1982,9 @@ impl NexusApp {
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let focus_gained = focused && !self.last_focus;
         self.last_focus = focused;
-        if focus_gained {
+        if focus_gained && self.last_scan.elapsed() >= Duration::from_secs(60) {
+            // A full directory walk on every focus change is too expensive;
+            // open tabs are revalidated by mtime below regardless.
             if let Some(vault) = self.vault.as_mut() {
                 vault.rescan();
                 if let Some(index) = self.index.as_mut() {
@@ -1879,13 +2020,28 @@ impl NexusApp {
             let tab = &mut self.tabs[i];
             if tab.session.is_dirty() {
                 if tab.session.external_version.is_none() && content != tab.session.working_text {
-                    tab.session.external_version = Some(content);
+                    tab.session.external_version = Some(content.clone());
+                    // A dirty tab plus an external edit is a real three-way
+                    // conflict. Stage it so the Merge/Load/Keep banner shows
+                    // up even when no save was in flight.
+                    if let Some(ctx) = detect_conflicts(
+                        &rel,
+                        &tab.session.working_text,
+                        &tab.session.saved_text,
+                        &content,
+                        disk.unwrap_or(SystemTime::UNIX_EPOCH),
+                        tab.disk_mtime,
+                        tab.recovery().map(str::to_string),
+                    ) {
+                        tab.session.prepare_conflict(ctx);
+                    }
                 }
             } else {
                 tab.session.working_text = content.clone();
                 tab.session.saved_text = content.clone();
                 tab.session.external_version = None;
                 tab.disk_mtime = disk;
+                tab.counts_at = None;
                 if Some(i) == self.active {
                     updated_rel = Some(tab.rel.clone());
                 }
@@ -1905,7 +2061,7 @@ impl NexusApp {
     }
 
     pub fn rescan_if_stale(&mut self) {
-        if self.last_scan.elapsed() < Duration::from_secs(20) {
+        if self.last_scan.elapsed() < Duration::from_secs(60) {
             return;
         }
         self.last_scan = Instant::now();
@@ -1931,14 +2087,18 @@ impl NexusApp {
         let Some(index) = self.index.as_ref() else {
             return;
         };
-        let stale = self
+        // Single source of truth: `Index::index_dirty_at`. The old app-level
+        // field was never set, so the debounce never actually skipped a write.
+        if index
             .index_dirty_at
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
-        if !stale {
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+        {
             return;
         }
-        let _ = index::save_index(index, &vault.root);
-        self.index_dirty_at = None;
+        index::spawn_save_index(index, vault.root.clone());
+        if let Some(index) = self.index.as_mut() {
+            index.index_dirty_at = None;
+        }
     }
 
     // ---------------------------------------------------------------- tasks
@@ -1948,79 +2108,79 @@ impl NexusApp {
             self.tasks.clear();
             return;
         };
-        let mut tasks = Vec::new();
-        for entry in index.entries.values() {
-            let mut in_code = false;
-            for (line_no, line) in entry.content.lines().enumerate() {
-                let trimmed = line.trim_start();
-                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                    in_code = !in_code;
-                    continue;
-                }
-                if in_code {
-                    continue;
-                }
-                let (done, text) = if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
-                    (false, rest)
-                } else if let Some(rest) = trimmed.strip_prefix("* [ ] ") {
-                    (false, rest)
-                } else if let Some(rest) = trimmed
-                    .strip_prefix("- [x] ")
-                    .or_else(|| trimmed.strip_prefix("- [X] "))
-                    .or_else(|| trimmed.strip_prefix("* [x] "))
-                    .or_else(|| trimmed.strip_prefix("* [X] "))
-                {
-                    (true, rest)
-                } else {
-                    continue;
-                };
-                tasks.push(TaskItem {
-                    rel: entry.rel.clone(),
-                    note_title: entry.title.clone(),
-                    line: line_no,
-                    done,
-                    text: text.trim().to_string(),
-                });
-            }
-        }
+        // Tasks are extracted once during indexing instead of rescanning the
+        // whole vault (every line of every note) every two seconds.
+        let mut tasks: Vec<TaskItem> = index
+            .entries
+            .values()
+            .flat_map(|entry| {
+                entry.tasks.iter().map(|task| TaskItem {
+                    rel: task.rel.clone(),
+                    note_title: task.note_title.clone(),
+                    line: task.line,
+                    done: task.done,
+                    text: task.text.clone(),
+                })
+            })
+            .collect();
         tasks.sort_by(|a, b| a.done.cmp(&b.done).then_with(|| a.rel.cmp(&b.rel)));
         self.tasks = tasks;
         self.tasks_stamp = Some(Instant::now());
     }
 
+    /// Submits a write for a note that has no open tab (e.g. a task toggled
+    /// from the Tasks sidebar). Always goes through the worker so disk IO stays
+    /// off the UI thread and the same conflict checks apply.
+    fn submit_external_save(
+        &mut self,
+        rel: &str,
+        text: String,
+        expected_mtime: Option<SystemTime>,
+    ) {
+        let (Some(root), Some(saver)) = (
+            self.vault.as_ref().map(|v| v.root.clone()),
+            self.saver.as_ref(),
+        ) else {
+            self.show_toast(ToastKind::Error, "Nenhum vault aberto", None);
+            return;
+        };
+        saver.submit(SaveJob {
+            root,
+            rel: rel.to_string(),
+            text,
+            sync: false,
+            expected_mtime,
+        });
+    }
+
     pub fn toggle_task(&mut self, rel: &str, line: usize) {
-        let Some(vault) = self.vault.as_ref() else {
+        let open = self.tabs.iter().position(|t| t.rel == rel);
+        let base = if let Some(idx) = open {
+            self.tabs[idx].session.working_text.clone()
+        } else {
+            let Some(vault) = self.vault.as_ref() else {
+                return;
+            };
+            let Ok(content) = vault.load(rel) else {
+                return;
+            };
+            content
+        };
+        let Some((range, new_line)) = markdown::toggle_task(&base, line) else {
             return;
         };
-        let Ok(content) = vault.load(rel) else {
-            return;
-        };
-        let Some((range, new_line)) = markdown::toggle_task(&content, line) else {
-            return;
-        };
-        let updated = format!(
-            "{}{}{}",
-            &content[..range.start],
-            new_line,
-            &content[range.end..]
-        );
-        if let Err(err) = vault.save(rel, &updated) {
-            self.show_toast(
-                ToastKind::Error,
-                "Não foi possível atualizar a tarefa",
-                Some(err),
-            );
-            return;
-        }
-        if let Some(index) = self.index.as_mut() {
-            index.upsert(rel, &updated);
-        }
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.rel == rel) {
-            if !tab.dirty() {
-                tab.session.working_text = updated.clone();
-                tab.session.saved_text = updated;
-                tab.disk_mtime = settings::mtime_of(&vault.root.join(rel));
-            }
+        let updated = format!("{}{}{}", &base[..range.start], new_line, &base[range.end..]);
+        if let Some(idx) = open {
+            // Keep dirty edits intact: this is just another edit to the note.
+            self.tabs[idx].session.apply_edit(updated);
+            self.mark_changed(idx);
+            self.save_tab(idx, false);
+        } else {
+            let expected_mtime = self
+                .vault
+                .as_ref()
+                .and_then(|v| settings::mtime_of(&v.root.join(rel)));
+            self.submit_external_save(rel, updated, expected_mtime);
         }
         self.tasks_stamp = None;
         self.tasks.clear();
@@ -2073,16 +2233,30 @@ impl NexusApp {
             }
             Command::Home => {
                 self.remember_workspace();
-                self.settings.save();
+                self.persist_settings();
                 self.screen = Screen::Welcome;
             }
             Command::Reindex => {
-                self.start_index();
-                self.show_toast(
-                    ToastKind::Info,
-                    "Reindexando o vault",
-                    Some("A busca e as conexões serão atualizadas em segundo plano.".into()),
-                );
+                // rebuild_all clears stale SQLite rows before rebuilding, so a
+                // reindex cannot leave FTS postings for notes that no longer exist.
+                let rebuilt = self
+                    .vault
+                    .as_ref()
+                    .map(|v| index::rebuild_all(v.root.clone(), v));
+                match rebuilt {
+                    Some(Ok(hybrid)) => {
+                        self.index = Some(hybrid);
+                        self.tasks_stamp = None;
+                        self.refresh_connections(true);
+                        self.search_last.clear();
+                        self.show_toast(ToastKind::Success, "Índice reconstruído", None);
+                    }
+                    Some(Err(err)) => {
+                        eprintln!("NEXUS: falha ao reconstruir índice: {err}");
+                        self.start_index();
+                    }
+                    None => {}
+                }
             }
             Command::ToggleSidebar => {
                 self.left_open = !self.left_open;
@@ -2162,7 +2336,7 @@ impl NexusApp {
 
         if let Some(settings_at) = self.settings_save_at {
             if settings_at.elapsed() >= Duration::from_millis(700) {
-                self.settings.save();
+                self.persist_settings();
                 self.settings_dirty = false;
                 self.settings_save_at = None;
             }
@@ -2185,7 +2359,27 @@ impl NexusApp {
         {
             self.toast = None;
         }
-        self.now_label = settings::format_timestamp(settings::now_secs());
+    }
+
+    /// Escape dismisses only the topmost modal layer. Closing all layers at
+    /// once made it easy to discard a dialog while leaving the settings window
+    /// open (and vice versa).
+    fn close_topmost_modal(&mut self) {
+        if self.context_menu.take().is_some() {
+            return;
+        }
+        if self.show_settings {
+            self.show_settings = false;
+            return;
+        }
+        if self.dialog.take().is_some() {
+            self.dialog_focus_key = None;
+            return;
+        }
+        if self.browser.take().is_some() {
+            return;
+        }
+        self.palette_open = false;
     }
 
     pub fn handle_shortcuts(&mut self, ctx: &Context) {
@@ -2198,12 +2392,15 @@ impl NexusApp {
                 ctx.input_mut(|i| {
                     i.consume_key(Modifiers::NONE, Key::Escape);
                 });
-                self.palette_open = false;
-                self.dialog = None;
-                self.context_menu = None;
+                self.close_topmost_modal();
             }
             return;
         }
+        // Ctrl+F belongs to the in-note find bar when the editor has focus;
+        // otherwise it opens the vault-wide search.
+        let editor_focused = self
+            .active_tab()
+            .is_some_and(|tab| crate::ui::editor::has_editor_focus(ctx, &tab.rel));
         let mut commands: Vec<Command> = Vec::new();
         ctx.input_mut(|i| {
             if i.consume_key(Modifiers::CTRL, Key::S) {
@@ -2215,7 +2412,7 @@ impl NexusApp {
             if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::D) {
                 commands.push(Command::DailyNote);
             }
-            if i.consume_key(Modifiers::CTRL, Key::F) {
+            if !editor_focused && i.consume_key(Modifiers::CTRL, Key::F) {
                 commands.push(Command::Search);
             }
             if i.consume_key(Modifiers::CTRL, Key::K) || i.consume_key(Modifiers::CTRL, Key::P) {
@@ -2269,11 +2466,7 @@ impl NexusApp {
                 }
             }
             if i.key_pressed(Key::Escape) {
-                self.palette_open = false;
-                self.dialog = None;
-                self.browser = None;
-                self.show_settings = false;
-                self.context_menu = None;
+                self.close_topmost_modal();
             }
         });
         for command in commands {
@@ -2419,6 +2612,67 @@ mod tests {
         app.vault = Some(nexus_storage::vault::Vault::open(dir.clone()).unwrap());
         app.open_note("nota.md");
         (app, dir)
+    }
+
+    #[test]
+    fn start_index_opens_sqlite_backend_and_migrates_legacy_json() {
+        let (mut app, dir) = app_with_note("sqlite-wire", "conteúdo de teste");
+        app.start_index();
+        let index = app.index.as_ref().expect("índice deve existir");
+        assert!(
+            index.sqlite_path().is_some(),
+            "o backend SQLite deve ser aberto pelo app"
+        );
+        assert!(dir.join(".nexus").join("index.sqlite").exists());
+        assert!(
+            index
+                .search("conteúdo", 10)
+                .iter()
+                .any(|h| h.rel == "nota.md"),
+            "a busca deve usar o backend SQLite/FTS5"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pending_index_requests_repaint() {
+        let (mut app, dir) = app_with_note("repaint-index", "nota");
+        // opening a note schedules a debounced connection refresh; clear the
+        // transient state so we assert only about the index receiver.
+        app.connections_due = None;
+        app.search_due = None;
+        app.tasks_stamp = None;
+        app.settings_dirty = false;
+        app.toast = None;
+        assert!(!app.needs_animation(), "estado inicial em repouso");
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.index_rx = Some(rx);
+        assert!(
+            app.needs_animation(),
+            "o indexador em segundo plano precisa de frames para atualizar o progresso"
+        );
+        drop(tx);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn modal_layers_block_workspace_shortcuts() {
+        let (mut app, dir) = app_with_note("modal-shortcuts", "nota");
+        assert!(!app.shortcuts_blocked());
+        app.browser = Some(crate::app::BrowserState {
+            path: dir.clone(),
+            entries: Vec::new(),
+            error: None,
+            mode: crate::app::BrowserMode::Open,
+            name: String::new(),
+            typed_path: String::new(),
+            selected: None,
+        });
+        assert!(app.shortcuts_blocked(), "o navegador de pastas é modal");
+        app.browser = None;
+        app.show_settings = true;
+        assert!(app.shortcuts_blocked(), "configurações são modais");
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// Gives the worker thread a chance to answer, without depending on wall-clock
@@ -2882,15 +3136,20 @@ mod tests {
     }
 
     #[test]
-    fn close_tab_with_pending_save_flushes_sync_and_removes_tab() {
+    fn close_tab_with_pending_save_flushes_via_worker_and_removes_tab() {
         let (mut app, dir) = app_with_note("close-sync", "original");
         app.tabs[0].session.working_text = "para salvar".into();
-        // Não chamar save_tab - close_tab deve fazer save síncrono
+        // close_tab enfiles the write in the background worker instead of
+        // blocking the UI thread on a synchronous save.
 
         let initial_tabs = app.tabs.len();
         app.close_tab(0);
+        let saver = app.saver.take().unwrap();
+        for outcome in saver.shutdown() {
+            app.apply_save_outcome(outcome);
+        }
 
-        // Arquivo salvo
+        // Arquivo salvo pelo worker, mesmo com a aba já fechada.
         assert_eq!(
             fs::read_to_string(dir.join("nota.md")).unwrap(),
             "para salvar"
@@ -3297,7 +3556,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        settings.save();
+        let _ = settings.save();
         // open_vault lê settings via settings::load() (arquivo persistido).
         app.settings = Settings::load();
 

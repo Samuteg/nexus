@@ -4,6 +4,49 @@ Registro factual das etapas de refatoração (SPEC-REFAC-001).
 Datas = commits Git reais. Nenhuma funcionalidade de produto é listada aqui;
 apenas estado da base de código.
 
+## [2026-11-26] Etapa dedicada — itens pendentes da auditoria
+
+- SQLite/FTS5 conectado ao aplicativo: `start_index` abre/cria e migra o banco,
+  busca/tags/backlinks/links usam o backend com fallback para o índice em
+  memória; "Reindexar" reconstrói também o banco. Snapshot JSON permanece como
+  recuperação.
+- Editor: syntax highlighting via `TextEdit::layouter`, gutter de números de
+  linha, Ctrl+B/I/K para formatação (helpers com testes para texto acentuado).
+- Navegação por teclado em árvore de arquivos, favoritos, tags, tarefas,
+  resultados de busca e painel de conexões (`ListNav` com foco visível).
+- Reduced-motion multiplataforma (GNOME, KDE, macOS, Windows) com override por
+  `NEXUS_REDUCED_MOTION` e sondagens limitadas a 150 ms.
+- Erros unificados em `AppError`; `Settings::save` retorna `io::Result` e falhas
+  viram toast. Cancelamento de saves agora espera o worker e restaura o texto
+  confirmado antes de mover/renomear notas.
+
+## [2026-11-26] Auditoria de UI/performance/arquitetura — correções aplicadas
+
+- Correções de segurança de dados: conflito de salvamento agora é detectado
+  dentro do worker (checagem de mtime antes da escrita) e produz
+  `SaveOutcome::Conflict`; merge three-way preserva linhas alteradas apenas
+  localmente; `close_tab` e ações de tarefas passam pelo worker em vez de
+  gravar na thread da UI; desligamento com timeout e fila de erros reportados.
+- Performance: mapa reverso de links no índice, sincronização sensível a mtime,
+  persistência do índice em thread de fundo, cache de linhas da sidebar e de
+  spans inline do leitor, contadores e tarefas cacheados, menos clones por frame.
+- UI: foco correto em diálogos abertos por teclado, Escape fecha apenas a
+  camada superior, atalhos bloqueados por janelas modais, contraste WCAG nos
+  botões e acentos, tokens de tamanho de fonte e mais alvos de toque.
+- Arquitetura: removido scaffolding morto da camada `application/` (services e
+  use cases nunca chamados); documentação reconciliada com a stack real.
+
+## [2026-11-23] ETAPA 9 — Edição e sincronização leitor/editor (commits 78568e0, e2ea692)
+
+- `EditSession`, `EditorReaderSync` inicial, `SaveOutcome::Conflict` e
+  `ConflictResolver`; índice SQLite/FTS5 mantido como backend experimental.
+
+## [2026-11-22] ETAPA 4 — Persistência SQLite/FTS5 (commits ea525de, 2345ab1, 992690e, 1012818)
+
+- Backend SQLite/FTS5, migração JSON→SQLite, transações ACID, backlinks
+  resolvidos e testes de performance para 10k+ notas. Backend não conectado ao
+  aplicativo: a persistência ativa continua sendo `<vault>/.nexus/index.json`.
+
 ## [2026-11-18] ETAPA 3 — Modularização (commits 8f12acf, c66b26c, 3bd00e0)
 
 - Criado workspace Cargo em `app/` com 3 crates:

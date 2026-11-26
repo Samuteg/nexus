@@ -1,17 +1,36 @@
 use crate::repository::VaultRepository;
-use crate::sqlite::SqliteIndex;
+use crate::sqlite::{LinkTarget, SqliteIndex};
 use crate::vault::{safe_join, Vault};
 use nexus_core::markdown::{self, Heading, LinkRef};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{
     mpsc::{self, Receiver},
     Arc,
 };
 use std::time::{Instant, SystemTime};
+
+/// A markdown task item extracted while a note is indexed.
+///
+/// Populated once in [`IndexedNote::tasks`] so callers (e.g. the Tasks
+/// sidebar) don't have to rescan every note's content.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IndexedTask {
+    /// Relative path of the note containing the task.
+    pub rel: String,
+    /// Zero-based line number inside the note.
+    pub line: usize,
+    /// Task text, with the checkbox marker removed and trimmed.
+    pub text: String,
+    /// `true` for `- [x]` / `- [X]` items.
+    pub done: bool,
+    /// Title of the containing note.
+    pub note_title: String,
+}
 
 #[derive(Clone, Debug)]
 pub struct IndexedNote {
@@ -29,6 +48,31 @@ pub struct IndexedNote {
     /// Modification time the indexed content was read at. `None` means the
     /// content came from memory and must be revalidated on the next sync.
     pub mtime: Option<SystemTime>,
+    /// Checkbox items extracted from the markdown body.
+    pub tasks: Vec<IndexedTask>,
+}
+
+/// Derived, cheaply-queryable link state. Never serialized: it is rebuilt
+/// from `Index::entries` on load and kept in sync by every mutating method.
+#[derive(Clone, Debug, Default)]
+struct LinkMaps {
+    /// Number of entries the maps were built for. Used to detect callers that
+    /// mutate the public `entries` map directly and trigger a lazy rebuild.
+    entry_count: usize,
+    /// Lowercased path forms (with and without extension) -> canonical rel.
+    paths: HashMap<String, String>,
+    /// Lowercased note title -> rels, in `BTreeMap` key order (matching
+    /// `Vault::notes` iteration order for deterministic "loose" resolution).
+    titles: HashMap<String, Vec<String>>,
+    /// Resolved target rel -> backlinks into it (at most one per source).
+    reverse: HashMap<String, Vec<Backlink>>,
+    /// Source rel -> resolved target rels, for incremental backlink removal.
+    source_targets: HashMap<String, Vec<String>>,
+    /// Source rel -> normalized link names, for incremental name lookup.
+    source_names: HashMap<String, Vec<String>>,
+    /// Normalized link name -> source rels, so a new/renamed note can
+    /// invalidate only the sources whose links may resolve differently.
+    name_sources: HashMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -39,9 +83,11 @@ pub struct Index {
     pub indexed_at: Option<Instant>,
     /// Lazily-built inverted index: term -> [(rel, count)]. Rebuilt on demand
     /// via interior mutability so read-only methods can populate it.
-    #[allow(dead_code, clippy::type_complexity)]
+    #[allow(clippy::type_complexity)]
     inverted: RefCell<Option<HashMap<String, Vec<(String, usize)>>>>,
     inverted_stale: Cell<bool>,
+    /// Reverse-link and lowercase lookup maps; see [`LinkMaps`].
+    link_maps: RefCell<LinkMaps>,
     /// When the index last changed; drives periodic persistence.
     pub index_dirty_at: Option<Instant>,
 }
@@ -55,6 +101,7 @@ impl Default for Index {
             indexed_at: None,
             inverted: RefCell::new(None),
             inverted_stale: Cell::new(true),
+            link_maps: RefCell::new(LinkMaps::default()),
             index_dirty_at: None,
         }
     }
@@ -63,7 +110,7 @@ impl Default for Index {
 /// Path to the SQLite database for index persistence.
 /// Part of ETAPA 4: SQLite/FTS5 backend for index storage.
 pub fn sqlite_db_path(root: &Path) -> PathBuf {
-    root.join(".nexus").join("index.db")
+    root.join(".nexus").join("index.sqlite")
 }
 
 /// Checks if SQLite is available (rusqlite feature enabled).
@@ -80,6 +127,26 @@ pub fn sqlite_db_exists(root: &Path) -> bool {
 pub fn open_sqlite_if_exists(root: &Path) -> Option<SqliteIndex> {
     let path = sqlite_db_path(root);
     SqliteIndex::open(&path).ok()
+}
+
+/// Returns `true` when the SQLite index file exists and can actually be
+/// opened (schema included). A missing or unreadable database means callers
+/// should use the in-memory `Index` instead.
+///
+/// Note: `SqliteIndex::open` *creates* a database, so the existence check must
+/// come first — otherwise this predicate would always be true.
+pub fn is_sqlite_available(root: &Path) -> bool {
+    let path = sqlite_db_path(root);
+    if !path.is_file() {
+        return false;
+    }
+    match SqliteIndex::open(&path) {
+        Ok(_) => true,
+        Err(err) => {
+            eprintln!("SQLite index at {} is unavailable: {err}", path.display());
+            false
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -99,7 +166,7 @@ pub struct Backlink {
 
 pub enum IndexMsg {
     Progress { done: usize, total: usize },
-    Done(Index),
+    Done(Box<Index>),
 }
 
 fn tokenize_lower(text: &str) -> Vec<String> {
@@ -121,15 +188,60 @@ fn tokenize_lower(text: &str) -> Vec<String> {
     terms
 }
 
-fn entry_from(rel: &str, content: String) -> IndexedNote {
-    let meta = markdown::parse_meta(&content);
-    let title = rel
-        .rsplit('/')
+fn title_from_rel(rel: &str) -> String {
+    rel.rsplit('/')
         .next()
         .unwrap_or(rel)
         .trim_end_matches(".md")
         .trim_end_matches(".markdown")
-        .to_string();
+        .to_string()
+}
+
+/// Extracts markdown checkbox items using the same rules as the UI's task
+/// sidebar, including ignoring checkboxes inside fenced code blocks.
+fn extract_tasks(content: &str, rel: &str, title: &str) -> Vec<IndexedTask> {
+    let mut tasks = Vec::new();
+    let mut in_code = false;
+    for (line_no, line) in content.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            continue;
+        }
+        let (done, text) = if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
+            (false, rest)
+        } else if let Some(rest) = trimmed.strip_prefix("* [ ] ") {
+            (false, rest)
+        } else if let Some(rest) = trimmed
+            .strip_prefix("- [x] ")
+            .or_else(|| trimmed.strip_prefix("- [X] "))
+            .or_else(|| trimmed.strip_prefix("* [x] "))
+            .or_else(|| trimmed.strip_prefix("* [X] "))
+        {
+            (true, rest)
+        } else {
+            continue;
+        };
+        tasks.push(IndexedTask {
+            rel: rel.to_string(),
+            line: line_no,
+            text: text.trim().to_string(),
+            done,
+            note_title: title.to_string(),
+        });
+    }
+    tasks
+}
+
+fn entry_from_with_title(rel: &str, content: String, title_override: Option<&str>) -> IndexedNote {
+    let meta = markdown::parse_meta(&content);
+    let title = title_override
+        .map(str::to_string)
+        .unwrap_or_else(|| title_from_rel(rel));
+    let tasks = extract_tasks(&content, rel, &title);
     IndexedNote {
         rel: rel.to_string(),
         title,
@@ -141,12 +253,254 @@ fn entry_from(rel: &str, content: String) -> IndexedNote {
         links: meta.links,
         headings: meta.headings,
         mtime: None,
+        tasks,
+    }
+}
+
+/// Normalizes a link target the same way `Vault::resolve_link` does, so the
+/// in-memory lookup keys can be used without a vault reference.
+fn link_name(target: &str) -> String {
+    let mut target = target.trim();
+    if let Some((before, _)) = target.split_once('#') {
+        target = before.trim();
+    }
+    target
+        .trim_end_matches(".md")
+        .replace('\\', "/")
+        .to_lowercase()
+}
+
+/// All lowercase forms under which a rel can be found by a path-like link.
+fn path_forms(rel: &str) -> Vec<String> {
+    let lower = rel.replace('\\', "/").to_lowercase();
+    let mut forms = vec![lower.clone()];
+    if let Some(stem) = lower.strip_suffix(".md") {
+        forms.push(stem.to_string());
+    }
+    if let Some(stem) = lower.strip_suffix(".markdown") {
+        forms.push(stem.to_string());
+    }
+    forms
+}
+
+/// Lookup keys whose contents may change when a note with `rel`/`title` is
+/// added, removed or renamed.
+fn affected_names(rel: &str, title: &str) -> Vec<String> {
+    let mut names = path_forms(rel);
+    names.push(title.to_lowercase());
+    names
+}
+
+impl LinkMaps {
+    fn add_lookup(&mut self, rel: &str, title: &str) {
+        for form in path_forms(rel) {
+            self.paths.entry(form).or_insert_with(|| rel.to_string());
+        }
+        let name = title.to_lowercase();
+        let rels = self.titles.entry(name).or_default();
+        if !rels.iter().any(|r| r == rel) {
+            rels.push(rel.to_string());
+            rels.sort();
+        }
+    }
+
+    fn remove_lookup(&mut self, rel: &str, title: &str) {
+        for form in path_forms(rel) {
+            if self.paths.get(&form).is_some_and(|found| found == rel) {
+                self.paths.remove(&form);
+            }
+        }
+        let name = title.to_lowercase();
+        if let Some(rels) = self.titles.get_mut(&name) {
+            rels.retain(|r| r != rel);
+            if rels.is_empty() {
+                self.titles.remove(&name);
+            }
+        }
+    }
+
+    /// Mirrors `Vault::resolve_link` using the prebuilt lowercase maps.
+    fn resolve(&self, target: &str, from_rel: &str) -> Option<String> {
+        let name = link_name(target);
+        if name.is_empty() {
+            return Some(from_rel.to_string());
+        }
+        if name.contains('/') {
+            return self.paths.get(&name).cloned();
+        }
+        let from_folder = from_rel
+            .rsplit_once('/')
+            .map(|(folder, _)| folder)
+            .unwrap_or("");
+        let mut loose = None;
+        if let Some(rels) = self.titles.get(&name) {
+            for rel in rels {
+                let folder = rel.rsplit_once('/').map(|(folder, _)| folder).unwrap_or("");
+                if folder == from_folder {
+                    return Some(rel.clone());
+                }
+                if loose.is_none() {
+                    loose = Some(rel.clone());
+                }
+            }
+        }
+        loose
+    }
+
+    /// Drops all reverse-link and name contributions made by `rel`.
+    fn unindex_source(&mut self, rel: &str) {
+        if let Some(names) = self.source_names.remove(rel) {
+            for name in names {
+                let empty = if let Some(sources) = self.name_sources.get_mut(&name) {
+                    sources.remove(rel);
+                    sources.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.name_sources.remove(&name);
+                }
+            }
+        }
+        if let Some(targets) = self.source_targets.remove(rel) {
+            for target in targets {
+                if let Some(backlinks) = self.reverse.get_mut(&target) {
+                    backlinks.retain(|backlink| backlink.rel != rel);
+                    if backlinks.is_empty() {
+                        self.reverse.remove(&target);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resolves every link of one entry exactly once and records its
+    /// contribution to each target's backlinks.
+    fn index_source(&mut self, entries: &BTreeMap<String, IndexedNote>, rel: &str) {
+        let Some(entry) = entries.get(rel) else {
+            return;
+        };
+
+        let mut names = Vec::new();
+        for link in &entry.links {
+            let name = link_name(&link.target);
+            if !names.contains(&name) {
+                names.push(name.clone());
+            }
+            self.name_sources
+                .entry(name)
+                .or_default()
+                .insert(rel.to_string());
+        }
+
+        // A source contributes at most one backlink per target (the first
+        // matching link's context), matching the previous linear scan.
+        let mut contributions: Vec<(String, String)> = Vec::new();
+        for link in &entry.links {
+            let Some(target) = self.resolve(&link.target, rel) else {
+                continue;
+            };
+            if target == rel || contributions.iter().any(|(rel, _)| *rel == target) {
+                continue;
+            }
+            contributions.push((target, link.context.clone()));
+        }
+
+        self.source_names.insert(rel.to_string(), names);
+        self.source_targets.insert(
+            rel.to_string(),
+            contributions
+                .iter()
+                .map(|(target, _)| target.clone())
+                .collect(),
+        );
+        for (target, context) in contributions {
+            self.reverse.entry(target).or_default().push(Backlink {
+                rel: rel.to_string(),
+                title: entry.title.clone(),
+                context,
+            });
+        }
+    }
+
+    /// Re-resolves only the notes whose links reference one of `names`.
+    fn reindex_name_sources(
+        &mut self,
+        entries: &BTreeMap<String, IndexedNote>,
+        names: &[String],
+        skip: Option<&str>,
+    ) {
+        let mut sources = BTreeSet::new();
+        for name in names {
+            if let Some(rels) = self.name_sources.get(name) {
+                for rel in rels {
+                    if skip != Some(rel.as_str()) {
+                        sources.insert(rel.clone());
+                    }
+                }
+            }
+        }
+        for rel in sources {
+            self.unindex_source(&rel);
+            self.index_source(entries, &rel);
+        }
     }
 }
 
 impl Index {
-    pub fn upsert(&mut self, rel: &str, content: &str) {
-        let entry = entry_from(rel, content.to_string());
+    /// Rebuilds all derived link lookups from `entries`.
+    ///
+    /// Mutations maintain these maps incrementally; this is used after bulk
+    /// moves and as a safety net when a caller edits the public `entries` map
+    /// directly. It only needs `&self` because the derived state lives behind
+    /// interior mutability.
+    pub fn rebuild_link_maps(&self) {
+        let mut maps = LinkMaps {
+            entry_count: self.entries.len(),
+            ..Default::default()
+        };
+        for (rel, entry) in &self.entries {
+            maps.add_lookup(rel, &entry.title);
+        }
+        for rel in self.entries.keys() {
+            maps.index_source(&self.entries, rel);
+        }
+        *self.link_maps.borrow_mut() = maps;
+    }
+
+    /// Pre-populates the lowercase path/title lookups from a known list of
+    /// note paths. Used by background builds so links to notes that have not
+    /// been parsed yet already resolve. A final rebuild after the loop drops
+    /// entries whose files could not be read.
+    pub(crate) fn seed_lookups(&self, rels: &[String]) {
+        let mut maps = self.link_maps.borrow_mut();
+        for rel in rels {
+            maps.add_lookup(rel, &title_from_rel(rel));
+        }
+    }
+
+    /// Rebuilds derived state if the entry count changed behind our back.
+    fn ensure_derived_fresh(&self) {
+        let stale = self.link_maps.borrow().entry_count != self.entries.len();
+        if stale {
+            self.rebuild_link_maps();
+            self.inverted_stale.set(true);
+        }
+    }
+
+    fn upsert_inner(&mut self, rel: &str, content: &str, title_override: Option<&str>) {
+        self.ensure_derived_fresh();
+        let old_title = self.entries.get(rel).map(|entry| entry.title.clone());
+        let entry = entry_from_with_title(rel, content.to_string(), title_override);
+        let new_title = entry.title.clone();
+
+        let mut affected = affected_names(rel, &new_title);
+        if let Some(title) = &old_title {
+            affected.extend(affected_names(rel, title));
+        }
+        affected.sort();
+        affected.dedup();
+
         self.total_bytes = self.total_bytes.saturating_sub(
             self.entries
                 .get(rel)
@@ -155,64 +509,126 @@ impl Index {
         );
         self.total_bytes += entry.content.len() + entry.lower.len();
         self.entries.insert(rel.to_string(), entry);
+
+        {
+            let maps = &mut *self.link_maps.borrow_mut();
+            if let Some(title) = &old_title {
+                maps.remove_lookup(rel, title);
+            }
+            maps.add_lookup(rel, &new_title);
+            maps.unindex_source(rel);
+            maps.index_source(&self.entries, rel);
+            maps.reindex_name_sources(&self.entries, &affected, Some(rel));
+            maps.entry_count = self.entries.len();
+        }
         self.mark_dirty();
+    }
+
+    pub fn upsert(&mut self, rel: &str, content: &str) {
+        self.upsert_inner(rel, content, None);
     }
 
     /// Upsert using NoteMeta from Vault and content loaded via VaultRepository.
     fn upsert_with_meta_and_content(&mut self, rel: &str, meta: &NoteMeta, content: &str) {
-        self.upsert(rel, content);
-        if let Some(entry) = self.entries.get_mut(rel) {
-            entry.title = meta.title.clone();
-        }
+        self.upsert_inner(rel, content, Some(&meta.title));
     }
 
+    /// Refreshes the index from the vault, reparsing only notes whose
+    /// modification time changed (or that are new). Notes deleted from the
+    /// vault are removed.
     pub fn sync_from_vault(&mut self, vault: &dyn VaultRepository) {
         let rels = vault.all_note_rels();
-        for rel in rels {
-            if let Some(meta) = vault.get_note_meta(&rel) {
-                // Load content via trait
-                if let Ok(content) = vault.load(&rel) {
-                    self.upsert_with_meta_and_content(&rel, meta, &content);
+        let vault_rels: HashSet<String> = rels.iter().cloned().collect();
+
+        for rel in &rels {
+            let path = match vault.absolute(rel) {
+                Ok(path) => path,
+                Err(_) => continue,
+            };
+            let fs_mtime = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+
+            // Unchanged note: keep the parsed entry instead of re-reading and
+            // reparsing its content on every startup/sync.
+            if let Some(entry) = self.entries.get(rel) {
+                if let Some(mtime) = fs_mtime {
+                    if entry.mtime == Some(mtime) {
+                        continue;
+                    }
                 }
+            }
+
+            let Some(meta) = vault.get_note_meta(rel) else {
+                continue;
+            };
+            let Ok(content) = vault.load(rel) else {
+                continue;
+            };
+            self.upsert_with_meta_and_content(rel, meta, &content);
+            if let Some(entry) = self.entries.get_mut(rel) {
+                entry.mtime = fs_mtime;
             }
         }
 
-        // Remove stale entries
-        let existing_rels: std::collections::HashSet<_> = self.entries.keys().cloned().collect();
-        let vault_rels: std::collections::HashSet<_> = vault.all_note_rels().into_iter().collect();
-        for rel in existing_rels
-            .difference(&vault_rels)
+        // Remove entries for notes that no longer exist in the vault.
+        let stale: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|rel| !vault_rels.contains(*rel))
             .cloned()
-            .collect::<Vec<_>>()
-        {
+            .collect();
+        for rel in stale {
             self.remove(&rel);
         }
+
+        // The vault may have changed titles/paths in ways that affect link
+        // resolution for other notes; normalize everything in one pass.
+        self.rebuild_link_maps();
+        self.inverted_stale.set(true);
     }
 
     pub fn remove(&mut self, rel: &str) {
-        if let Some(e) = self.entries.remove(rel) {
+        self.ensure_derived_fresh();
+        let removed = self.entries.remove(rel);
+        let affected = removed
+            .as_ref()
+            .map(|entry| affected_names(rel, &entry.title))
+            .unwrap_or_default();
+        if let Some(entry) = &removed {
             self.total_bytes = self
                 .total_bytes
-                .saturating_sub(e.content.len() + e.lower.len());
+                .saturating_sub(entry.content.len() + entry.lower.len());
+        }
+        {
+            let maps = &mut *self.link_maps.borrow_mut();
+            if let Some(entry) = &removed {
+                maps.remove_lookup(rel, &entry.title);
+            }
+            maps.unindex_source(rel);
+            maps.reindex_name_sources(&self.entries, &affected, Some(rel));
+            maps.entry_count = self.entries.len();
         }
         self.mark_dirty();
     }
 
     pub fn remove_prefix(&mut self, prefix: &str) {
+        self.ensure_derived_fresh();
         // Remove exact match and all children (prefix + "/")
         let keys_to_remove: Vec<String> = self
             .entries
             .keys()
-            .filter(|k| *k == prefix || k.starts_with(&format!("{}/", prefix)))
+            .filter(|k| k.as_str() == prefix || k.starts_with(&format!("{}/", prefix)))
             .cloned()
             .collect();
-        for k in keys_to_remove {
-            if let Some(e) = self.entries.remove(&k) {
+        for k in &keys_to_remove {
+            if let Some(entry) = self.entries.remove(k) {
                 self.total_bytes = self
                     .total_bytes
-                    .saturating_sub(e.content.len() + e.lower.len());
+                    .saturating_sub(entry.content.len() + entry.lower.len());
             }
         }
+        // Bulk removal can change title/path resolution for surviving notes.
+        self.rebuild_link_maps();
+        self.inverted_stale.set(true);
         self.mark_dirty();
     }
 
@@ -220,26 +636,28 @@ impl Index {
     /// which also covers folders.
     #[cfg(test)]
     pub fn rename(&mut self, old: &str, new: &str) {
-        if let Some(mut entry) = self.entries.remove(old) {
+        let mut entry = self.entries.remove(old);
+        if let Some(entry) = &mut entry {
             entry.rel = new.to_string();
-            entry.title = new
-                .rsplit('/')
-                .next()
-                .unwrap_or(new)
-                .trim_end_matches(".md")
-                .trim_end_matches(".markdown")
-                .to_string();
-            self.entries.insert(new.to_string(), entry);
+            entry.title = title_from_rel(new);
+            for task in &mut entry.tasks {
+                task.rel = new.to_string();
+                task.note_title = entry.title.clone();
+            }
+            self.entries.insert(new.to_string(), entry.clone());
         }
+        self.rebuild_link_maps();
+        self.inverted_stale.set(true);
         self.mark_dirty();
     }
 
+    /// Renames a note or folder, keeping the derived reverse-link map in sync.
     pub fn rename_prefix(&mut self, old: &str, new: &str) {
         // Rename exact match and all children
         let keys_to_rename: Vec<String> = self
             .entries
             .keys()
-            .filter(|k| *k == old || k.starts_with(&format!("{}/", old)))
+            .filter(|k| k.as_str() == old || k.starts_with(&format!("{}/", old)))
             .cloned()
             .collect();
         for k in keys_to_rename {
@@ -251,21 +669,47 @@ impl Index {
                     format!("{}/{}", new, suffix)
                 };
                 entry.rel = new_rel.clone();
-                entry.title = new_rel
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&new_rel)
-                    .trim_end_matches(".md")
-                    .trim_end_matches(".markdown")
-                    .to_string();
+                entry.title = title_from_rel(&new_rel);
+                for task in &mut entry.tasks {
+                    task.rel = new_rel.clone();
+                    task.note_title = entry.title.clone();
+                }
                 self.entries.insert(new_rel, entry);
             }
         }
+        // Renames can invalidate both source and target paths, so a single
+        // rebuild is cheaper and less error-prone than patching each bucket.
+        self.rebuild_link_maps();
+        self.inverted_stale.set(true);
         self.mark_dirty();
     }
 
     pub fn get(&self, rel: &str) -> Option<&IndexedNote> {
         self.entries.get(rel)
+    }
+
+    /// Resolves a wiki target using the same lowercase path/title maps that
+    /// drive in-memory backlinks. This lets the SQLite writer store resolved
+    /// targets even when no `Vault` reference is attached to the index, so
+    /// both backends agree about link destinations.
+    pub(crate) fn resolve_link_target(&self, target: &str, from_rel: &str) -> Option<String> {
+        self.ensure_derived_fresh();
+        self.link_maps.borrow().resolve(target, from_rel)
+    }
+
+    /// Sources whose outgoing links mention any of `names`. Used to refresh
+    /// only the affected SQLite link rows after an upsert introduces a new
+    /// resolvable note (or removes a previously resolved one).
+    pub(crate) fn link_sources_for_names(&self, names: &[String]) -> Vec<String> {
+        self.ensure_derived_fresh();
+        let maps = self.link_maps.borrow();
+        let mut sources = BTreeSet::new();
+        for name in names {
+            if let Some(rels) = maps.name_sources.get(name) {
+                sources.extend(rels.iter().cloned());
+            }
+        }
+        sources.into_iter().collect()
     }
 
     /// Marks the inverted index as needing a rebuild on next access and stamps
@@ -277,8 +721,8 @@ impl Index {
 
     /// Rebuild the inverted index from scratch. Idempotent: a clean index is
     /// not rebuilt.
-    #[allow(dead_code)]
     pub fn rebuild_inverted(&self) {
+        self.ensure_derived_fresh();
         if !self.inverted_stale.get() {
             return;
         }
@@ -325,6 +769,7 @@ impl Index {
         if raw.is_empty() {
             return Vec::new();
         }
+        let raw_lower = raw.to_lowercase();
         let tag_only = raw.starts_with('#') && !raw.contains(' ');
         let terms: Vec<String> = if tag_only {
             vec![raw.trim_start_matches('#').to_lowercase()]
@@ -337,39 +782,74 @@ impl Index {
         if terms.is_empty() {
             return Vec::new();
         }
+
+        // Candidate selection from the inverted index: only notes containing
+        // a token that includes a query term can match in their body. Tokens
+        // are searched by substring so `gato` still finds `gatos`. The exact
+        // occurrence count (and therefore ranking) is computed below from the
+        // already-lowercased `entry.lower`, as before.
+        self.rebuild_inverted();
+        let inverted = self.inverted.borrow();
+        // Punctuation-containing terms cannot be found through token postings;
+        // those fall back to a direct substring check below.
+        let tokenized_terms: Vec<bool> = terms
+            .iter()
+            .map(|term| term.chars().all(char::is_alphanumeric))
+            .collect();
+        let mut content_candidates: Vec<HashSet<String>> =
+            terms.iter().map(|_| HashSet::new()).collect();
+        if let Some(map) = inverted.as_ref() {
+            for (term, candidates) in terms.iter().zip(&mut content_candidates) {
+                for (token, postings) in map {
+                    if token.contains(term.as_str()) {
+                        for (rel, _) in postings {
+                            candidates.insert(rel.clone());
+                        }
+                    }
+                }
+            }
+        }
+        drop(inverted);
+
+        let tag_marker = format!("#{}", terms[0]);
         let mut hits: Vec<SearchHit> = Vec::new();
         'notes: for entry in self.entries.values() {
             let title_lower = entry.title.to_lowercase();
+            let tags_lower: Vec<String> = entry.tags.iter().map(|t| t.to_lowercase()).collect();
             let mut score = 0i32;
             if tag_only {
-                if !entry.tags.iter().any(|t| t.to_lowercase() == terms[0]) {
+                if !tags_lower.iter().any(|t| t == &terms[0]) {
                     continue;
                 }
                 score += 500;
             }
             if !tag_only {
-                if title_lower == raw.to_lowercase() {
+                if title_lower == raw_lower {
                     score += 1000;
-                } else if title_lower.starts_with(&raw.to_lowercase()) {
+                } else if title_lower.starts_with(&raw_lower) {
                     score += 600;
-                } else if title_lower.contains(&raw.to_lowercase()) {
+                } else if title_lower.contains(&raw_lower) {
                     score += 380;
                 }
             }
-            for term in &terms {
+            for (term_index, term) in terms.iter().enumerate() {
                 let mut found = false;
                 if title_lower.contains(term) {
                     score += 120;
                     found = true;
                 }
-                if entry.tags.iter().any(|t| t.to_lowercase() == *term) {
+                if tags_lower.iter().any(|t| t == term) {
                     score += 90;
                     found = true;
                 }
-                let count = entry.lower.matches(term).count();
-                if count > 0 {
-                    score += (count.min(25) as i32) * 3;
-                    found = true;
+                if !tokenized_terms[term_index]
+                    || content_candidates[term_index].contains(&entry.rel)
+                {
+                    let count = entry.lower.matches(term).count();
+                    if count > 0 {
+                        score += (count.min(25) as i32) * 3;
+                        found = true;
+                    }
                 }
                 if !found {
                     continue 'notes;
@@ -379,7 +859,7 @@ impl Index {
                 entry
                     .content
                     .lines()
-                    .find(|l| l.to_lowercase().contains(&format!("#{}", terms[0])))
+                    .find(|l| l.to_lowercase().contains(&tag_marker))
                     .map(|l| l.trim().chars().take(150).collect::<String>())
                     .unwrap_or_else(|| markdown::excerpt_around(&entry.content, &terms[0], 70))
             } else {
@@ -426,28 +906,22 @@ impl Index {
         out
     }
 
-    pub fn backlinks(&self, vault: &dyn VaultRepository, target_rel: &str) -> Vec<Backlink> {
-        let mut out = Vec::new();
-        for entry in self.entries.values() {
-            if entry.rel == target_rel {
-                continue;
-            }
-            let mut context = None;
-            for link in &entry.links {
-                if vault.resolve_link(&link.target, &entry.rel).as_deref() == Some(target_rel) {
-                    context = Some(link.context.clone());
-                    break;
-                }
-            }
-            if let Some(context) = context {
-                out.push(Backlink {
-                    rel: entry.rel.clone(),
-                    title: entry.title.clone(),
-                    context,
-                });
-            }
-        }
-        out.sort_by(|a, b| a.title.cmp(&b.title));
+    /// Returns notes linking to `target_rel`, sorted by source title.
+    ///
+    /// Links are resolved once when each note is indexed and stored in a
+    /// reverse map, so this is an O(1) lookup plus sorting the (usually small)
+    /// result. `vault` is kept for API compatibility; resolution uses the
+    /// lowercase path/title lookups built at index time.
+    pub fn backlinks(&self, _vault: &dyn VaultRepository, target_rel: &str) -> Vec<Backlink> {
+        self.ensure_derived_fresh();
+        let mut out = self
+            .link_maps
+            .borrow()
+            .reverse
+            .get(target_rel)
+            .cloned()
+            .unwrap_or_default();
+        out.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.rel.cmp(&b.rel)));
         out
     }
 
@@ -507,6 +981,10 @@ pub struct PersistedEntry {
     /// Modification time in milliseconds since epoch (v2)
     #[serde(default)]
     pub mtime_ms: Option<u64>,
+    /// Checkbox items extracted from the note. Older snapshots (without the
+    /// field) load with an empty list and are backfilled in `into_index`.
+    #[serde(default)]
+    pub tasks: Vec<IndexedTask>,
 }
 
 impl IndexSnapshot {
@@ -531,6 +1009,7 @@ impl IndexSnapshot {
                             .map(|d| d.as_millis() as u64)
                             .unwrap_or(0)
                     }),
+                    tasks: e.tasks.clone(),
                 })
                 .collect(),
             total_bytes: index.total_bytes,
@@ -548,6 +1027,13 @@ impl IndexSnapshot {
             let mtime = e.mtime_ms.and_then(|ms| {
                 SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))
             });
+            // Snapshots written before tasks were indexed have an empty vec;
+            // derive them from the stored content so old snapshots still work.
+            let tasks = if e.tasks.is_empty() {
+                extract_tasks(&e.content, &e.rel, &e.title)
+            } else {
+                e.tasks
+            };
             idx.entries.insert(
                 e.rel.clone(),
                 IndexedNote {
@@ -561,9 +1047,12 @@ impl IndexSnapshot {
                     words: e.words,
                     chars: e.chars,
                     mtime,
+                    tasks,
                 },
             );
         }
+        // Derived link maps are never serialized: rebuild them once here.
+        idx.rebuild_link_maps();
         idx
     }
 }
@@ -581,6 +1070,57 @@ pub fn save_index(index: &Index, root: &Path) -> io::Result<()> {
     }
     let bytes = serde_json::to_vec_pretty(&IndexSnapshot::from_index(index))?;
     fs::write(&path, bytes)
+}
+
+static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Writes a compact snapshot through a temp file in the same directory and
+/// renames it into place, so a crash cannot leave a partially written index.
+fn write_snapshot_atomic(snapshot: &IndexSnapshot, path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec(snapshot).map_err(io::Error::other)?;
+    let tmp = path.with_file_name(format!(
+        ".index.json.tmp-{}-{}",
+        std::process::id(),
+        SAVE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        fs::write(&tmp, bytes)?;
+        match fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(first) => {
+                // Windows cannot replace an existing file with rename.
+                if path.exists() {
+                    fs::remove_file(path)?;
+                    fs::rename(&tmp, path)?;
+                    Ok(())
+                } else {
+                    Err(first)
+                }
+            }
+        }
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Builds an index snapshot on the calling thread, then serializes and writes
+/// it on a background thread so the UI never blocks on JSON encoding or IO.
+/// Failures are logged and otherwise non-fatal: the next launch can rebuild.
+pub fn spawn_save_index(index: &Index, root: PathBuf) {
+    let snapshot = IndexSnapshot::from_index(index);
+    std::thread::spawn(move || {
+        if let Err(err) = write_snapshot_atomic(&snapshot, &index_path(&root)) {
+            eprintln!(
+                "failed to save index at {}: {err}",
+                index_path(&root).display()
+            );
+        }
+    });
 }
 
 /// Attempt to load a persisted index. Returns `None` when the file is missing,
@@ -632,6 +1172,7 @@ pub fn migrate_json_to_sqlite(sqlite: &SqliteIndex, root: &Path) -> std::io::Res
             words: entry.words,
             chars: entry.chars,
             mtime,
+            tasks: entry.tasks.clone(),
         };
         if let Err(e) = sqlite.upsert_with_links(&note) {
             eprintln!("Failed to migrate note {}: {:?}", entry.rel, e);
@@ -644,6 +1185,23 @@ pub fn migrate_json_to_sqlite(sqlite: &SqliteIndex, root: &Path) -> std::io::Res
 
 /// Hybrid index that syncs in-memory Index with SQLite backend.
 /// Part of ETAPA 4 integration.
+/// Transparent access to the in-memory half of the hybrid index. Existing UI
+/// code mutates/reads `Index` fields directly; with `Deref` those calls keep
+/// working while query methods defined on the wrapper (search, backlinks,
+/// outgoing, all_tags) take precedence and use SQLite when available.
+impl std::ops::Deref for IndexWithSqlite {
+    type Target = Index;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for IndexWithSqlite {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
 pub struct IndexWithSqlite {
     /// Primary in-memory index (fast lookups)
     pub inner: Index,
@@ -657,6 +1215,9 @@ pub struct IndexWithSqlite {
 
 impl IndexWithSqlite {
     /// Creates a new hybrid index, loading from SQLite if available.
+    ///
+    /// This does *not* create a database. Use [`open_or_migrate`] when the
+    /// caller wants a database to be created and reconciled with the vault.
     pub fn open(root: PathBuf) -> Self {
         let sqlite = open_sqlite_if_exists(&root);
         Self {
@@ -667,40 +1228,108 @@ impl IndexWithSqlite {
         }
     }
 
+    /// Wraps an already-built in-memory index. Used when a background build
+    /// finishes and the SQLite backend has to be attached afterwards.
+    pub fn from_index(root: PathBuf, inner: Index) -> Self {
+        Self {
+            inner,
+            sqlite: open_sqlite_if_exists(&root),
+            root,
+            vault: None,
+        }
+    }
+
     /// Sets the vault reference for link resolution.
     pub fn set_vault(&mut self, vault: Arc<dyn VaultRepository>) {
         self.vault = Some(vault);
     }
 
-    /// Opens an index and syncs from vault if needed.
-    pub fn open_and_sync(&mut self, vault: &dyn crate::VaultRepository) {
-        self.inner.sync_from_vault(vault);
-        // Also update SQLite if available
-        if let Some(ref sqlite) = self.sqlite {
-            for entry in self.inner.entries.values() {
-                let _ = sqlite.upsert_with_resolved_links(entry, vault);
+    /// Writes one note to SQLite with *resolved* link targets.
+    ///
+    /// Resolution prefers the attached `Vault` (when the caller supplied one)
+    /// and otherwise uses the in-memory index's own lowercase lookup maps, so
+    /// backlinks stay identical to `Index::backlinks` in both backends.
+    fn write_note_to_sqlite(&self, note: &IndexedNote, vault: Option<&dyn VaultRepository>) {
+        let Some(sqlite) = self.sqlite.as_ref() else {
+            return;
+        };
+        let result = match vault.or(self.vault.as_deref()) {
+            Some(vault) => sqlite.upsert_with_resolved_links(note, vault),
+            None => {
+                let targets: Vec<LinkTarget> = note
+                    .links
+                    .iter()
+                    .map(|link| LinkTarget {
+                        raw: link.target.clone(),
+                        resolved: self.inner.resolve_link_target(&link.target, &note.rel),
+                    })
+                    .collect();
+                sqlite.upsert_with_targets(note, &targets)
             }
+        };
+        if let Err(err) = result {
+            eprintln!("failed to write note {} to SQLite: {err}", note.rel);
         }
     }
 
+    /// Rewrites every note so stale resolved targets are refreshed after a
+    /// structural change (rename/remove) that may change what other notes'
+    /// links point to.
+    fn refresh_sqlite_links(&self, vault: Option<&dyn VaultRepository>) {
+        if self.sqlite.is_none() {
+            return;
+        }
+        for note in self.inner.entries.values() {
+            self.write_note_to_sqlite(note, vault);
+        }
+    }
+
+    /// Reconciles both backends after a vault sync: drops SQLite rows for
+    /// notes that disappeared and refreshes everything else.
+    fn sync_sqlite_from_inner(&self, vault: &dyn VaultRepository, removed: &[String]) {
+        let Some(sqlite) = self.sqlite.as_ref() else {
+            return;
+        };
+        for rel in removed {
+            if let Err(err) = sqlite.remove(rel) {
+                eprintln!("failed to remove note {rel} from SQLite: {err}");
+            }
+        }
+        for note in self.inner.entries.values() {
+            self.write_note_to_sqlite(note, Some(vault));
+        }
+    }
+
+    /// Opens an index and syncs from vault if needed.
+    pub fn open_and_sync(&mut self, vault: &dyn crate::VaultRepository) {
+        let previous: HashSet<String> = self.inner.entries.keys().cloned().collect();
+        self.inner.sync_from_vault(vault);
+        let removed: Vec<String> = previous
+            .into_iter()
+            .filter(|rel| !self.inner.entries.contains_key(rel))
+            .collect();
+        self.sync_sqlite_from_inner(vault, &removed);
+    }
+
     /// Persists changes to SQLite and JSON snapshot.
+    ///
+    /// Persistence failures are non-fatal (the index can be rebuilt), but are
+    /// logged instead of being silently discarded.
     pub fn persist(&self) -> RepoResult<()> {
         // Persist to SQLite with resolved links
-        if let Some(ref sqlite) = self.sqlite {
-            if let Some(ref vault) = self.vault {
-                for entry in self.inner.entries.values() {
-                    let _ = sqlite.upsert_with_resolved_links(entry, vault.as_ref());
-                }
-            } else {
-                // No vault available - fall back to raw targets
-                for entry in self.inner.entries.values() {
-                    let _ = sqlite.upsert_with_links(entry);
-                }
+        if self.sqlite.is_some() {
+            for entry in self.inner.entries.values() {
+                self.write_note_to_sqlite(entry, None);
             }
         }
 
         // Also save JSON snapshot as backup
-        let _ = save_index(&self.inner, &self.root);
+        if let Err(err) = save_index(&self.inner, &self.root) {
+            eprintln!(
+                "failed to save JSON index at {}: {err}",
+                self.root.display()
+            );
+        }
 
         Ok(())
     }
@@ -708,10 +1337,22 @@ impl IndexWithSqlite {
     /// Searches using SQLite FTS5 if available, falls back to in-memory on error.
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
         if let Some(ref sqlite) = self.sqlite {
-            // Try FTS5 search first - return results even if empty (valid zero-result outcome)
-            return sqlite
-                .search(query, limit)
-                .unwrap_or_else(|_| self.inner.search(query, limit));
+            match sqlite.search(query, limit) {
+                Ok(hits) => {
+                    if !hits.is_empty() {
+                        return hits;
+                    }
+                    // An empty SQLite result can be stale (e.g. a write failed
+                    // or the FTS table is out of sync). The in-memory index is
+                    // authoritative, so trust it when it finds something.
+                    let fallback = self.inner.search(query, limit);
+                    return if fallback.is_empty() { hits } else { fallback };
+                }
+                Err(err) => {
+                    eprintln!("SQLite search failed, using in-memory index: {err}");
+                    return self.inner.search(query, limit);
+                }
+            }
         }
         self.inner.search(query, limit)
     }
@@ -719,47 +1360,63 @@ impl IndexWithSqlite {
     /// Gets all tags, using SQLite if available.
     pub fn all_tags(&self) -> Vec<(String, usize)> {
         if let Some(ref sqlite) = self.sqlite {
-            sqlite.all_tags().unwrap_or_else(|_| self.inner.all_tags())
-        } else {
-            self.inner.all_tags()
+            match sqlite.all_tags() {
+                Ok(tags) => {
+                    if !tags.is_empty() {
+                        return tags;
+                    }
+                    let fallback = self.inner.all_tags();
+                    return if fallback.is_empty() { tags } else { fallback };
+                }
+                Err(err) => {
+                    eprintln!("SQLite tag query failed, using in-memory index: {err}");
+                    return self.inner.all_tags();
+                }
+            }
         }
+        self.inner.all_tags()
     }
 
     /// Gets backlinks for a target note.
     pub fn backlinks(&self, vault: &dyn VaultRepository, target_rel: &str) -> Vec<Backlink> {
         if let Some(ref sqlite) = self.sqlite {
-            // Try SQLite backlinks first (uses resolved targets)
-            if let Ok(links) = sqlite.backlinks(target_rel) {
-                return links
-                    .into_iter()
-                    .map(|info| {
-                        let source = info.source_rel.clone();
-                        Backlink {
-                            rel: source.clone(),
-                            title: source,
+            match sqlite.backlinks(target_rel) {
+                Ok(links) => {
+                    let mut seen = HashSet::new();
+                    let mut out: Vec<Backlink> = links
+                        .into_iter()
+                        .filter(|info| {
+                            info.source_rel != target_rel && seen.insert(info.source_rel.clone())
+                        })
+                        .map(|info| Backlink {
+                            rel: info.source_rel.clone(),
+                            title: self
+                                .inner
+                                .get(&info.source_rel)
+                                .map(|note| note.title.clone())
+                                .unwrap_or_else(|| title_from_rel(&info.source_rel)),
                             context: info.text.unwrap_or_default(),
+                        })
+                        .collect();
+                    out.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.rel.cmp(&b.rel)));
+                    // Empty is a valid answer, but prefer the in-memory map if
+                    // it knows about backlinks the DB has not recorded yet.
+                    if out.is_empty() {
+                        let fallback = self.inner.backlinks(vault, target_rel);
+                        if !fallback.is_empty() {
+                            return fallback;
                         }
-                    })
-                    .collect();
+                    }
+                    return out;
+                }
+                Err(err) => {
+                    eprintln!("SQLite backlinks query failed, using in-memory index: {err}");
+                    return self.inner.backlinks(vault, target_rel);
+                }
             }
         }
-        // Fallback to in-memory index with vault resolution
-        self.inner
-            .entries
-            .values()
-            .filter_map(|note| {
-                note.links
-                    .iter()
-                    .find(|link| {
-                        vault.resolve_link(&link.target, &note.rel).as_deref() == Some(target_rel)
-                    })
-                    .map(|link| Backlink {
-                        rel: note.rel.clone(),
-                        title: note.title.clone(),
-                        context: link.context.clone(),
-                    })
-            })
-            .collect()
+        // No SQLite backend: use the in-memory reverse-link map.
+        self.inner.backlinks(vault, target_rel)
     }
 
     /// Gets outgoing links from a source note.
@@ -769,31 +1426,129 @@ impl IndexWithSqlite {
         source_rel: &str,
     ) -> Vec<(String, Option<String>)> {
         if let Some(ref sqlite) = self.sqlite {
-            if let Ok(links) = sqlite.outgoing(source_rel) {
-                return links;
+            match sqlite.outgoing(source_rel) {
+                Ok(links) => {
+                    if !links.is_empty() {
+                        return links;
+                    }
+                    let fallback = self.inner.outgoing(vault, source_rel);
+                    return if fallback.is_empty() { links } else { fallback };
+                }
+                Err(err) => {
+                    eprintln!("SQLite outgoing query failed, using in-memory index: {err}");
+                    return self.inner.outgoing(vault, source_rel);
+                }
             }
         }
-        self.inner
-            .entries
-            .get(source_rel)
-            .map(|note| {
-                note.links
-                    .iter()
-                    .map(|link| {
-                        (
-                            link.target.clone(),
-                            vault.resolve_link(&link.target, source_rel),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.inner.outgoing(vault, source_rel)
     }
 
     /// Returns the SQLite database path if it exists.
     pub fn sqlite_path(&self) -> Option<&Path> {
         self.sqlite.as_ref().map(|s| s.path())
     }
+}
+
+/// Opens (or creates) the SQLite index and reconciles it with the vault.
+///
+/// If the database is empty and a legacy `index.json` snapshot exists, its
+/// entries are migrated first. `open_and_sync` then rebuilds/validates the
+/// in-memory index from the filesystem (mtime-aware) and mirrors it into
+/// SQLite. All failures are logged; only an inability to open the database is
+/// returned as an error so the caller can fall back to the JSON-only index.
+pub fn open_or_migrate(root: PathBuf, vault: &dyn VaultRepository) -> RepoResult<IndexWithSqlite> {
+    let db_path = sqlite_db_path(&root);
+    let sqlite = match SqliteIndex::open(&db_path) {
+        Ok(sqlite) => sqlite,
+        Err(err) => {
+            eprintln!(
+                "failed to open SQLite index at {}: {err}",
+                db_path.display()
+            );
+            return Err(err);
+        }
+    };
+
+    let mut index = IndexWithSqlite {
+        inner: Index::default(),
+        sqlite: Some(sqlite.clone()),
+        root,
+        vault: None,
+    };
+
+    match sqlite.is_empty() {
+        Ok(true) if index_path(&index.root).exists() => {
+            match migrate_json_to_sqlite(&sqlite, &index.root) {
+                Ok(true) => eprintln!("migrated legacy JSON index to {}", db_path.display()),
+                Ok(false) => {}
+                Err(err) => eprintln!("JSON to SQLite migration failed: {err}"),
+            }
+        }
+        Ok(_) => {}
+        Err(err) => eprintln!("failed to check SQLite index contents: {err}"),
+    }
+
+    index.open_and_sync(vault);
+    Ok(index)
+}
+
+/// Builds a fresh index from the vault (like `spawn_build`, but synchronous)
+/// and writes both SQLite and the JSON snapshot.
+///
+/// Useful for the "Reindexar" command: stale rows from a previous database
+/// are cleared first so the result reflects the filesystem exactly.
+pub fn rebuild_all(root: PathBuf, vault: &dyn VaultRepository) -> RepoResult<IndexWithSqlite> {
+    let started = Instant::now();
+    let rels = vault.all_note_rels();
+    let mut inner = Index::default();
+    // Pre-seed lookups so links resolve regardless of the order notes are read.
+    inner.seed_lookups(&rels);
+    for rel in &rels {
+        let path = match vault.absolute(rel) {
+            Ok(path) => path,
+            Err(err) => {
+                eprintln!("skipping note {rel}: {err}");
+                continue;
+            }
+        };
+        let content = match vault.load(rel) {
+            Ok(content) => content,
+            Err(err) => {
+                eprintln!("skipping note {rel}: {err}");
+                continue;
+            }
+        };
+        if let Some(meta) = vault.get_note_meta(rel) {
+            inner.upsert_with_meta_and_content(rel, meta, &content);
+        } else {
+            inner.upsert(rel, &content);
+        }
+        if let Some(entry) = inner.entries.get_mut(rel) {
+            entry.mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        }
+    }
+    inner.rebuild_link_maps();
+    inner.build_ms = started.elapsed().as_millis();
+    inner.indexed_at = Some(Instant::now());
+
+    let db_path = sqlite_db_path(&root);
+    let sqlite = SqliteIndex::open(&db_path)?;
+    if let Err(err) = sqlite.clear() {
+        eprintln!(
+            "failed to clear SQLite index at {}: {err}",
+            db_path.display()
+        );
+        return Err(err);
+    }
+
+    let index = IndexWithSqlite {
+        inner,
+        sqlite: Some(sqlite),
+        root,
+        vault: None,
+    };
+    index.persist()?;
+    Ok(index)
 }
 
 impl std::fmt::Debug for IndexWithSqlite {
@@ -827,107 +1582,96 @@ impl IndexRepository for IndexWithSqlite {
     }
 
     fn sync_from_vault(&mut self, vault: &dyn VaultRepository) {
+        let previous: HashSet<String> = self.inner.entries.keys().cloned().collect();
         self.inner.sync_from_vault(vault);
-        if let Some(ref sqlite) = self.sqlite {
-            for entry in self.inner.entries.values() {
-                let _ = sqlite.upsert_with_resolved_links(entry, vault);
-            }
-        }
+        let removed: Vec<String> = previous
+            .into_iter()
+            .filter(|rel| !self.inner.entries.contains_key(rel))
+            .collect();
+        self.sync_sqlite_from_inner(vault, &removed);
     }
 
     fn upsert(&mut self, rel: &str, content: &str) {
+        let old_title = self.inner.get(rel).map(|note| note.title.clone());
+        let new_title = title_from_rel(rel);
+        let mut affected = affected_names(rel, &new_title);
+        if let Some(title) = &old_title {
+            affected.extend(affected_names(rel, title));
+        }
+        affected.sort();
+        affected.dedup();
+
         self.inner.upsert(rel, content);
-        if let Some(ref sqlite) = self.sqlite {
-            if let Some(note) = self.inner.entries.get(rel) {
-                if let Some(ref vault) = self.vault {
-                    let _ = sqlite.upsert_with_resolved_links(note, vault.as_ref());
-                } else {
-                    let _ = sqlite.upsert_with_links(note);
-                }
+        if let Some(note) = self.inner.entries.get(rel).cloned() {
+            self.write_note_to_sqlite(&note, None);
+        }
+        // A newly added/renamed note can change where *other* notes' links
+        // resolve, so refresh those sources too.
+        for source in self.inner.link_sources_for_names(&affected) {
+            if let Some(note) = self.inner.entries.get(&source).cloned() {
+                self.write_note_to_sqlite(&note, None);
             }
         }
     }
 
     fn rename(&mut self, old: &str, new: &str) {
-        // Get the note before renaming in inner index
-        let note = self.inner.entries.get(old).cloned();
-        self.inner.rename(old, new);
-
-        // Update SQLite: delete old, insert new with updated rel
-        if let Some(ref sqlite) = self.sqlite {
-            // Remove old entry
-            let _ = sqlite.remove(old);
-            // Insert new entry if it existed
-            if let Some(mut note) = note {
-                note.rel = new.to_string();
-                note.title = new
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(new)
-                    .trim_end_matches(".md")
-                    .trim_end_matches(".markdown")
-                    .to_string();
-                if let Some(ref vault) = self.vault {
-                    let _ = sqlite.upsert_with_resolved_links(&note, vault.as_ref());
-                } else {
-                    let _ = sqlite.upsert_with_links(&note);
-                }
-            }
-        }
+        self.rename_prefix(old, new);
     }
 
     fn rename_prefix(&mut self, old: &str, new: &str) {
-        // Get notes before renaming
-        let notes: Vec<IndexedNote> = self
+        let old_rels: Vec<String> = self
             .inner
             .entries
             .keys()
-            .filter(|k| *k == old || k.starts_with(&format!("{}/", old)))
-            .filter_map(|k| self.inner.entries.get(k).cloned())
+            .filter(|rel| rel.as_str() == old || rel.starts_with(&format!("{old}/")))
+            .cloned()
             .collect();
+        if old_rels.is_empty() {
+            return;
+        }
 
-        self.inner.rename_prefix(old, new);
-
-        // Update SQLite for all renamed notes
+        // Keep `Index::rename_prefix` authoritative for both metadata and
+        // derived link maps (the test-only `Index::rename` is not folder-aware).
+        Index::rename_prefix(&mut self.inner, old, new);
         if let Some(ref sqlite) = self.sqlite {
-            for mut note in notes {
-                // Calculate new rel
-                let new_rel = if note.rel == old {
-                    new.to_string()
-                } else {
-                    format!("{}/{}", new, &note.rel[old.len() + 1..])
-                };
-
-                // Remove old entry
-                let _ = sqlite.remove(&note.rel);
-
-                // Insert with new rel
-                note.rel = new_rel.clone();
-                note.title = new_rel
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&new_rel)
-                    .trim_end_matches(".md")
-                    .trim_end_matches(".markdown")
-                    .to_string();
-                if let Some(ref vault) = self.vault {
-                    let _ = sqlite.upsert_with_resolved_links(&note, vault.as_ref());
-                } else {
-                    let _ = sqlite.upsert_with_links(&note);
+            for rel in &old_rels {
+                if let Err(err) = sqlite.remove(rel) {
+                    eprintln!("failed to remove renamed note {rel} from SQLite: {err}");
                 }
             }
         }
+        // Re-upsert everything so backlinks into the renamed notes point at
+        // their new paths.
+        self.refresh_sqlite_links(None);
     }
 
     fn remove(&mut self, rel: &str) {
         if let Some(ref sqlite) = self.sqlite {
-            let _ = sqlite.remove(rel);
+            if let Err(err) = sqlite.remove(rel) {
+                eprintln!("failed to remove note {rel} from SQLite: {err}");
+            }
         }
         self.inner.remove(rel);
+        self.refresh_sqlite_links(None);
     }
 
     fn remove_prefix(&mut self, prefix: &str) {
+        let rels: Vec<String> = self
+            .inner
+            .entries
+            .keys()
+            .filter(|rel| rel.as_str() == prefix || rel.starts_with(&format!("{prefix}/")))
+            .cloned()
+            .collect();
+        if let Some(ref sqlite) = self.sqlite {
+            for rel in &rels {
+                if let Err(err) = sqlite.remove(rel) {
+                    eprintln!("failed to remove note {rel} from SQLite: {err}");
+                }
+            }
+        }
         self.inner.remove_prefix(prefix);
+        self.refresh_sqlite_links(None);
     }
 
     fn snapshot(&self) -> RepoResult<IndexSnapshot> {
@@ -1006,6 +1750,59 @@ mod persistence_tests {
         assert!(load_index(&dir).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn legacy_snapshot_without_tasks_is_backfilled() {
+        let dir = roundtrip_dir("legacy-tasks");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(index_path(&dir).parent().unwrap());
+        // Older snapshots have no `tasks` field at all.
+        let json = r#"{"version":2,"entries":[{"rel":"A.md","title":"A","content":"- [ ] tarefa","lower":"- [ ] tarefa","tags":[],"words":2,"chars":12,"links":[],"headings":[],"mtime_ms":null}],"total_bytes":0,"build_ms":0}"#;
+        fs::write(index_path(&dir), json).unwrap();
+        let idx = load_index(&dir)
+            .expect("legacy snapshot should load")
+            .into_index();
+        let tasks = &idx.get("A.md").unwrap().tasks;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].text, "tarefa");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_save_index_writes_compact_snapshot_atomically() {
+        use std::time::Duration;
+
+        let dir = roundtrip_dir("spawn-save");
+        let _ = fs::remove_dir_all(&dir);
+        let mut idx = index_with(&[("A.md", "conteúdo")]);
+        idx.upsert("A.md", "- [ ] tarefa\nconteúdo");
+        spawn_save_index(&idx, dir.clone());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let bytes = loop {
+            if let Ok(bytes) = fs::read(index_path(&dir)) {
+                break bytes;
+            }
+            assert!(Instant::now() < deadline, "background save did not write");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("\n  \""), "snapshot should be compact JSON");
+        let snap: IndexSnapshot = serde_json::from_str(&text).unwrap();
+        assert_eq!(snap.entries.len(), 1);
+        assert_eq!(snap.entries[0].tasks.len(), 1);
+        let leftovers: Vec<_> = fs::read_dir(dir.join(".nexus"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 pub fn spawn_build(root: PathBuf, rels: Vec<String>) -> Receiver<IndexMsg> {
@@ -1014,6 +1811,9 @@ pub fn spawn_build(root: PathBuf, rels: Vec<String>) -> Receiver<IndexMsg> {
         let started = Instant::now();
         let total = rels.len();
         let mut index = Index::default();
+        // Build the lowercase lookup maps once so links resolve regardless of
+        // the order in which notes are read.
+        index.seed_lookups(&rels);
         for (i, rel) in rels.iter().enumerate() {
             let path = match safe_join(&root, rel) {
                 Ok(p) => p,
@@ -1032,9 +1832,11 @@ pub fn spawn_build(root: PathBuf, rels: Vec<String>) -> Receiver<IndexMsg> {
                 let _ = tx.send(IndexMsg::Progress { done: i + 1, total });
             }
         }
+        // Normalize derived link state after seeding and incremental upserts.
+        index.rebuild_link_maps();
         index.build_ms = started.elapsed().as_millis();
         index.indexed_at = Some(Instant::now());
-        let _ = tx.send(IndexMsg::Done(index));
+        let _ = tx.send(IndexMsg::Done(Box::new(index)));
     });
     rx
 }
@@ -1105,6 +1907,187 @@ mod tests {
             idx.upsert(rel, content);
         }
         idx
+    }
+
+    fn temp_link_vault() -> (PathBuf, Vault) {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-index-links-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::open(dir.clone()).unwrap();
+        (dir, vault)
+    }
+
+    #[test]
+    fn reverse_links_follow_upsert_remove_and_rename() {
+        let (dir, vault) = temp_link_vault();
+        let mut idx = Index::default();
+        idx.upsert("B.md", "alvo");
+        idx.upsert("A.md", "veja [[B]] aqui");
+
+        let backlinks = idx.backlinks(&vault, "B.md");
+        assert_eq!(backlinks.len(), 1, "one backlink after indexing");
+        assert_eq!(backlinks[0].rel, "A.md");
+        assert!(backlinks[0].context.contains("veja"));
+
+        // Upsert without the link removes the contribution; upsert with the
+        // link restores it. Two links to the same target stay a single entry.
+        idx.upsert("A.md", "sem ligação");
+        assert!(idx.backlinks(&vault, "B.md").is_empty());
+        idx.upsert("A.md", "[[B]] e [[B.md]]");
+        assert_eq!(idx.backlinks(&vault, "B.md").len(), 1);
+
+        // Title-based links follow the target through a rename.
+        idx.rename_prefix("B.md", "Dir/B.md");
+        assert!(idx.backlinks(&vault, "B.md").is_empty());
+        let backlinks = idx.backlinks(&vault, "Dir/B.md");
+        assert_eq!(backlinks.len(), 1);
+        assert_eq!(backlinks[0].rel, "A.md");
+
+        idx.remove("A.md");
+        assert!(idx.backlinks(&vault, "Dir/B.md").is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reverse_links_follow_path_links_and_remove_prefix() {
+        let (dir, vault) = temp_link_vault();
+        let mut idx = Index::default();
+        idx.upsert("Folder/Target.md", "alvo");
+        idx.upsert("Sources/Um.md", "[[Folder/Target]]");
+        idx.upsert("Sources/Dois.md", "[[folder/target.md]]");
+
+        let mut backlinks = idx.backlinks(&vault, "Folder/Target.md");
+        assert_eq!(backlinks.len(), 2);
+        backlinks.sort_by(|a, b| a.title.cmp(&b.title));
+        assert_eq!(backlinks[0].rel, "Sources/Dois.md");
+        assert_eq!(backlinks[1].rel, "Sources/Um.md");
+
+        // Removing a folder must drop all of its sources from the map.
+        idx.remove_prefix("Sources");
+        assert!(idx.backlinks(&vault, "Folder/Target.md").is_empty());
+
+        // ... and removing the target folder must clear its bucket.
+        idx.upsert("Sources/Um.md", "[[Folder/Target]]");
+        assert_eq!(idx.backlinks(&vault, "Folder/Target.md").len(), 1);
+        idx.remove_prefix("Folder");
+        assert!(idx.backlinks(&vault, "Folder/Target.md").is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn backlinks_are_sorted_by_title() {
+        let (dir, vault) = temp_link_vault();
+        let idx = index_with(&[
+            ("Z.md", "[[Alvo]]"),
+            ("A.md", "[[Alvo]]"),
+            ("M.md", "[[Alvo]]"),
+            ("Alvo.md", "alvo"),
+        ]);
+        let titles: Vec<String> = idx
+            .backlinks(&vault, "Alvo.md")
+            .into_iter()
+            .map(|b| b.title)
+            .collect();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        assert_eq!(titles, ["A", "M", "Z"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_skips_unchanged_notes_by_mtime() {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-index-mtime-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("A.md");
+        fs::write(&path, "antigo").unwrap();
+
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        let mut idx = Index::default();
+        idx.sync_from_vault(&vault);
+        let original_mtime = idx.get("A.md").unwrap().mtime.unwrap();
+        assert_eq!(idx.get("A.md").unwrap().content, "antigo");
+
+        // Rewrite the bytes but keep the old mtime: a correct mtime-aware sync
+        // must reuse the already-parsed entry.
+        fs::write(&path, "novo conteúdo").unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(original_mtime).unwrap();
+        drop(file);
+        vault.rescan();
+        idx.sync_from_vault(&vault);
+        assert_eq!(
+            idx.get("A.md").unwrap().content,
+            "antigo",
+            "unchanged mtime must not trigger a reparse"
+        );
+
+        // Advancing the mtime forces a reparse, and new notes are picked up.
+        let later = original_mtime + Duration::from_secs(10);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(later).unwrap();
+        drop(file);
+        fs::write(dir.join("B.md"), "nova nota").unwrap();
+        vault.rescan();
+        idx.sync_from_vault(&vault);
+        assert_eq!(idx.get("A.md").unwrap().content, "novo conteúdo");
+        assert_eq!(idx.get("A.md").unwrap().mtime, Some(later));
+        assert_eq!(idx.get("B.md").unwrap().content, "nova nota");
+
+        fs::remove_file(dir.join("B.md")).unwrap();
+        vault.rescan();
+        idx.sync_from_vault(&vault);
+        assert!(idx.get("B.md").is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tasks_are_extracted_and_maintained() {
+        let mut idx = Index::default();
+        idx.upsert(
+            "Notas/T.md",
+            "# Título\n\n- [ ] primeira\n  - [x] segunda\n\n```\n- [ ] código\n```\n* [X] terceira\n",
+        );
+        let tasks = &idx.get("Notas/T.md").unwrap().tasks;
+        assert_eq!(tasks.len(), 3, "checkboxes inside code fences are ignored");
+        assert_eq!(tasks[0].rel, "Notas/T.md");
+        assert_eq!(tasks[0].note_title, "T");
+        assert_eq!(tasks[0].line, 2);
+        assert_eq!(tasks[0].text, "primeira");
+        assert!(!tasks[0].done);
+        assert_eq!(tasks[1].text, "segunda");
+        assert!(tasks[1].done);
+        assert_eq!(tasks[2].text, "terceira");
+        assert!(tasks[2].done);
+
+        idx.upsert("Notas/T.md", "- [ ] nova\n");
+        let tasks = &idx.get("Notas/T.md").unwrap().tasks;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].text, "nova");
+
+        idx.rename_prefix("Notas/T.md", "Outro/T2.md");
+        let tasks = &idx.get("Outro/T2.md").unwrap().tasks;
+        assert_eq!(tasks[0].rel, "Outro/T2.md");
+        assert_eq!(tasks[0].note_title, "T2");
+    }
+
+    #[test]
+    fn search_still_matches_substrings_through_inverted_index() {
+        let idx = index_with(&[("A.md", "gatos e ratos"), ("B.md", "outro assunto")]);
+        let hits = idx.search("gato", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rel, "A.md");
     }
 
     #[test]
@@ -1377,6 +2360,7 @@ mod integration_tests {
             words: 5,
             chars: 30,
             mtime: Some(SystemTime::UNIX_EPOCH),
+            tasks: Vec::new(),
         };
 
         let note2 = IndexedNote {
@@ -1390,6 +2374,7 @@ mod integration_tests {
             words: 2,
             chars: 12,
             mtime: Some(SystemTime::UNIX_EPOCH),
+            tasks: Vec::new(),
         };
 
         // Upsert with resolved links
@@ -1436,6 +2421,7 @@ mod integration_tests {
             words: 4,
             chars: 25,
             mtime: Some(SystemTime::UNIX_EPOCH),
+            tasks: Vec::new(),
         };
 
         // Simulate concurrent access with spawn
@@ -1498,6 +2484,7 @@ mod integration_tests {
             words: 4,
             chars: 20,
             mtime: Some(SystemTime::UNIX_EPOCH),
+            tasks: Vec::new(),
         };
 
         sqlite
@@ -1524,6 +2511,7 @@ mod integration_tests {
             words: 4,
             chars: 20,
             mtime: Some(SystemTime::UNIX_EPOCH),
+            tasks: Vec::new(),
         };
 
         sqlite
@@ -1573,6 +2561,7 @@ mod integration_tests {
             words: 2,
             chars: 20,
             mtime: Some(SystemTime::UNIX_EPOCH),
+            tasks: Vec::new(),
         };
 
         sqlite
@@ -1591,6 +2580,7 @@ mod integration_tests {
             words: 2,
             chars: 14,
             mtime: Some(SystemTime::UNIX_EPOCH),
+            tasks: Vec::new(),
         };
 
         sqlite
@@ -1609,5 +2599,209 @@ mod integration_tests {
         assert_eq!(outgoing.len(), 1, "should have 1 outgoing link");
 
         let _ = std::fs::remove_dir_all(&vault_dir);
+    }
+}
+
+#[cfg(test)]
+mod hybrid_index_tests {
+    use super::*;
+    use crate::repository::IndexRepository;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-hybrid-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn open_or_migrate_reads_legacy_json_and_creates_sqlite() {
+        let dir = temp_dir("migrate");
+        fs::write(dir.join("A.md"), "conteudo exclusivo_abc").unwrap();
+        fs::write(dir.join("B.md"), "#titulo #outro").unwrap();
+        let vault = Vault::open(dir.clone()).unwrap();
+
+        // Legacy on-disk state: JSON snapshot, no SQLite database.
+        let mut legacy = Index::default();
+        legacy.upsert("A.md", "conteudo exclusivo_abc");
+        legacy.upsert("B.md", "#titulo #outro");
+        save_index(&legacy, &dir).unwrap();
+        assert!(!is_sqlite_available(&dir));
+
+        let index = open_or_migrate(dir.clone(), &vault).expect("open should succeed");
+        assert!(sqlite_db_path(&dir).exists());
+        assert!(is_sqlite_available(&dir));
+        assert_eq!(index.inner.entries.len(), 2);
+        assert_eq!(index.search("exclusivo", 10)[0].rel, "A.md");
+
+        let sqlite = SqliteIndex::open(sqlite_db_path(&dir)).unwrap();
+        assert!(!sqlite.is_empty().unwrap());
+        assert_eq!(sqlite.search("exclusivo", 10).unwrap()[0].rel, "A.md");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_backlinks_and_outgoing_go_through_sqlite() {
+        let dir = temp_dir("queries");
+        fs::write(dir.join("A.md"), "veja [[B]] aqui #unicotag").unwrap();
+        fs::write(dir.join("B.md"), "alvo-pesquisavel").unwrap();
+        let vault = Vault::open(dir.clone()).unwrap();
+
+        let index = open_or_migrate(dir.clone(), &vault).unwrap();
+
+        let hits = index.search("alvo", 10);
+        assert_eq!(hits.len(), 1, "FTS search should find B.md");
+        assert_eq!(hits[0].rel, "B.md");
+
+        let tag_hits = index.search("#unicotag", 10);
+        assert_eq!(tag_hits.len(), 1, "tag search should find A.md");
+        assert_eq!(tag_hits[0].rel, "A.md");
+        assert!(index.all_tags().iter().any(|(tag, _)| tag == "unicotag"));
+
+        let backlinks = index.backlinks(&vault, "B.md");
+        assert_eq!(backlinks.len(), 1);
+        assert_eq!(backlinks[0].rel, "A.md");
+        assert_eq!(backlinks[0].title, "A", "title must come from the index");
+        assert!(backlinks[0].context.contains("veja"));
+
+        let outgoing = index.outgoing(&vault, "A.md");
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(outgoing[0].0, "B", "raw target");
+        assert_eq!(outgoing[0].1.as_deref(), Some("B.md"), "resolved target");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queries_fall_back_to_memory_without_sqlite() {
+        let dir = temp_dir("fallback-missing");
+        fs::write(dir.join("A.md"), "termo_unico #etiqueta").unwrap();
+        fs::write(dir.join("B.md"), "[[A]] fonte").unwrap();
+        let vault = Vault::open(dir.clone()).unwrap();
+
+        let built = open_or_migrate(dir.clone(), &vault).unwrap();
+        drop(built);
+        fs::remove_file(sqlite_db_path(&dir)).unwrap();
+        assert!(!is_sqlite_available(&dir));
+
+        // Opening after the DB is gone yields a pure in-memory index.
+        let mut index = IndexWithSqlite::open(dir.clone());
+        for (rel, content) in [("A.md", "termo_unico #etiqueta"), ("B.md", "[[A]] fonte")] {
+            index.inner.upsert(rel, content);
+        }
+        index.inner.rebuild_link_maps();
+
+        assert_eq!(index.search("termo", 10)[0].rel, "A.md");
+        assert!(index.all_tags().iter().any(|(tag, _)| tag == "etiqueta"));
+        let backlinks = index.backlinks(&vault, "A.md");
+        assert_eq!(backlinks.len(), 1);
+        assert_eq!(backlinks[0].rel, "B.md");
+        assert_eq!(index.outgoing(&vault, "B.md")[0].1.as_deref(), Some("A.md"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queries_fall_back_to_memory_when_sqlite_tables_are_broken() {
+        let dir = temp_dir("fallback-broken");
+        fs::write(dir.join("A.md"), "conteudo_especial #marcador").unwrap();
+        fs::write(dir.join("B.md"), "[[A]] referencia").unwrap();
+        let vault = Vault::open(dir.clone()).unwrap();
+
+        // Build a working SQLite DB, then break its tables behind the index's
+        // back: every query must now fall back instead of returning empties.
+        let built = open_or_migrate(dir.clone(), &vault).unwrap();
+        drop(built);
+        {
+            let conn = rusqlite::Connection::open(sqlite_db_path(&dir)).unwrap();
+            conn.execute_batch(
+                "DROP TABLE notes_fts; DROP TABLE note_links; DROP TABLE notes_meta;",
+            )
+            .unwrap();
+        }
+
+        let mut index = IndexWithSqlite::open(dir.clone());
+        for (rel, content) in [
+            ("A.md", "conteudo_especial #marcador"),
+            ("B.md", "[[A]] referencia"),
+        ] {
+            index.inner.upsert(rel, content);
+        }
+        index.inner.rebuild_link_maps();
+
+        assert_eq!(index.search("especial", 10)[0].rel, "A.md");
+        assert!(index.all_tags().iter().any(|(tag, _)| tag == "marcador"));
+        assert_eq!(index.backlinks(&vault, "A.md").len(), 1);
+        assert_eq!(index.outgoing(&vault, "B.md").len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mutations_update_both_backends() {
+        let dir = temp_dir("mutations");
+        fs::write(dir.join("A.md"), "[[B]] ligacao").unwrap();
+        fs::write(dir.join("B.md"), "alvo").unwrap();
+        let vault = Vault::open(dir.clone()).unwrap();
+        let mut index = open_or_migrate(dir.clone(), &vault).unwrap();
+
+        index.upsert("C.md", "conteudo_novo");
+        assert!(index.inner.get("C.md").is_some());
+        assert_eq!(index.search("conteudo_novo", 10).len(), 1);
+
+        index.rename_prefix("C.md", "Pasta/C.md");
+        assert!(index.inner.get("C.md").is_none());
+        assert!(index.inner.get("Pasta/C.md").is_some());
+        assert!(index
+            .search("conteudo_novo", 10)
+            .iter()
+            .all(|h| h.rel == "Pasta/C.md"));
+
+        index.remove_prefix("Pasta");
+        assert!(index.search("conteudo_novo", 10).is_empty());
+
+        // Removing the target must also clear backlinks on the SQLite side.
+        assert_eq!(index.backlinks(&vault, "B.md").len(), 1);
+        index.remove("B.md");
+        assert!(index.inner.get("B.md").is_none());
+        assert!(index.backlinks(&vault, "B.md").is_empty());
+
+        let sqlite = SqliteIndex::open(sqlite_db_path(&dir)).unwrap();
+        assert!(sqlite.search("conteudo_novo", 10).unwrap().is_empty());
+        assert!(sqlite.backlinks("B.md").unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebuild_all_drops_stale_rows_and_reindexes() {
+        let dir = temp_dir("rebuild");
+        fs::write(dir.join("A.md"), "termo_antigo").unwrap();
+        fs::write(dir.join("B.md"), "termo_novo").unwrap();
+        let mut vault = Vault::open(dir.clone()).unwrap();
+
+        let first = open_or_migrate(dir.clone(), &vault).unwrap();
+        assert_eq!(first.search("termo_antigo", 10).len(), 1);
+
+        fs::remove_file(dir.join("A.md")).unwrap();
+        vault.rescan();
+
+        let rebuilt = rebuild_all(dir.clone(), &vault).unwrap();
+        assert!(rebuilt.inner.get("A.md").is_none());
+        assert!(rebuilt.inner.get("B.md").is_some());
+        assert!(rebuilt.search("termo_antigo", 10).is_empty());
+        assert_eq!(rebuilt.search("termo_novo", 10).len(), 1);
+
+        let sqlite = SqliteIndex::open(sqlite_db_path(&dir)).unwrap();
+        assert!(sqlite.search("termo_antigo", 10).unwrap().is_empty());
+        assert_eq!(sqlite.search("termo_novo", 10).unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -4,7 +4,7 @@
 
 ## Platform
 
-web
+desktop (Linux; Windows/macOS preparados no código de inicialização da janela)
 
 ## Stack
 Rust + egui (eframe) — aplicação desktop nativa pura (sem Tauri, sem WebView)
@@ -48,7 +48,7 @@ Success means:
 NEXUS differentiates from other PKM systems by:
 - Being built as a native desktop application using modern Rust + egui architecture
 - Having a modular architecture with clear separation of concerns (Core Engine, Vault Manager, Search Engine, Graph Engine, etc.)
-- Persistência em arquivos Markdown nativos (vault local), com índice em memória (<vault>/.nexus/index.json) — sem banco de dados relacional
+- Persistência em arquivos Markdown nativos (vault local), com índice derivado em memória espelhado em SQLite/FTS5 local (<vault>/.nexus/index.sqlite) e snapshot JSON de recuperação
 - Offering a sophisticated three-panel interface design
 - Being designed for performance on modest hardware
 - Having strict data ownership principles (user data belongs to the user)
@@ -89,7 +89,7 @@ Confirmed functionality:
 Technical constraints:
 - Performance: Application should work efficiently on modest hardware
 - Architecture: Modular design with independent engines
-- Storage: Files are the source of truth (Markdown); derived data (links, headings, tags) lives in an in-memory index persisted to <vault>/.nexus/index.json — no SQLite
+- Storage: Files are the source of truth (Markdown); derived data (links, headings, tags, full-text) lives in an in-memory index mirrored to a local SQLite/FTS5 database at <vault>/.nexus/index.sqlite, with a JSON snapshot for recovery
 - Synchronization: Local-first with optional WebDAV synchronization
 - Privacy: No telemetry by default, user data belongs to user
 - Compatibility: Supports common Markdown formats, wiki links, tags, YAML frontmatter

@@ -3,7 +3,10 @@ use egui::{
     Style, TextStyle, Vec2, Visuals,
 };
 use nexus_storage::settings::{Settings, ThemeMode};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU32, Ordering},
+    Arc, OnceLock,
+};
 
 pub const ACCENTS: [(&str, Color32); 4] = [
     ("Violeta", Color32::from_rgb(0x8b, 0x7c, 0xf6)),
@@ -11,6 +14,79 @@ pub const ACCENTS: [(&str, Color32); 4] = [
     ("Verde-água", Color32::from_rgb(0x2d, 0xd4, 0xbf)),
     ("Rosa", Color32::from_rgb(0xf4, 0x72, 0xb6)),
 ];
+
+/// Minimum WCAG AA contrast for normal-size text.
+const AA_TEXT_CONTRAST: f32 = 4.5;
+
+fn srgb_channel(c: u8) -> f32 {
+    let c = c as f32 / 255.0;
+    if c <= 0.039_28 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn luminance(c: Color32) -> f32 {
+    0.2126 * srgb_channel(c.r()) + 0.7152 * srgb_channel(c.g()) + 0.0722 * srgb_channel(c.b())
+}
+
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn mix(from: Color32, to: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let c = |a: u8, b: u8| -> u8 {
+        ((a as f32 + (b as f32 - a as f32) * t).round() as i32).clamp(0, 255) as u8
+    };
+    Color32::from_rgb(
+        c(from.r(), to.r()),
+        c(from.g(), to.g()),
+        c(from.b(), to.b()),
+    )
+}
+
+/// Ink that is legible on a filled button, computed from the actual fill.
+fn readable_on(fill: Color32) -> Color32 {
+    let dark = Color32::from_rgb(0x0a, 0x0a, 0x0e);
+    let light = Color32::WHITE;
+    let (ink, target) = if contrast(dark, fill) >= contrast(light, fill) {
+        (dark, Color32::BLACK)
+    } else {
+        (light, Color32::WHITE)
+    };
+    for step in 0..=40 {
+        let candidate = mix(ink, target, step as f32 / 40.0);
+        if contrast(candidate, fill) >= AA_TEXT_CONTRAST {
+            return candidate;
+        }
+    }
+    target
+}
+
+/// Accent-coloured *text* needs more punch than an accent fill: on light
+/// themes it is darkened towards black, on dark themes lightened towards white
+/// until it clears AA on every surface it is drawn on.
+fn readable_text(accent: Color32, surfaces: &[Color32], dark_theme: bool) -> Color32 {
+    let target = if dark_theme {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
+    for step in 0..=100 {
+        let candidate = mix(accent, target, step as f32 / 100.0);
+        if surfaces
+            .iter()
+            .all(|surface| contrast(candidate, *surface) >= AA_TEXT_CONTRAST)
+        {
+            return candidate;
+        }
+    }
+    target
+}
 
 #[derive(Clone)]
 pub struct Palette {
@@ -27,7 +103,13 @@ pub struct Palette {
     pub strong: Color32,
     pub muted: Color32,
     pub faint: Color32,
+    /// Accent used for fills (buttons, indicators, progress).
     pub accent: Color32,
+    /// Legible ink on top of `accent` and `danger` fills.
+    pub on_accent: Color32,
+    pub on_danger: Color32,
+    /// Accent adjusted for use as text / icon colour on the theme surfaces.
+    pub accent_text: Color32,
     pub accent_soft: Color32,
     pub selection: Color32,
     pub code_bg: Color32,
@@ -44,7 +126,8 @@ impl Palette {
             .get(accent_idx)
             .map(|(_, c)| *c)
             .unwrap_or(ACCENTS[0].1);
-        match mode {
+        let on_accent = readable_on(accent);
+        let mut palette = match mode {
             ThemeMode::Dark => Self {
                 dark: true,
                 // Enhanced dark theme with better contrast and sophistication
@@ -61,6 +144,9 @@ impl Palette {
                 muted: Color32::from_rgb(0x9c, 0x9c, 0xaa),
                 faint: Color32::from_rgb(0x87, 0x87, 0x9a),
                 accent,
+                on_accent,
+                on_danger: Color32::WHITE,
+                accent_text: accent,
                 accent_soft: Color32::from_rgba_unmultiplied(
                     accent.r(),
                     accent.g(),
@@ -91,6 +177,9 @@ impl Palette {
                 muted: Color32::from_rgb(0x65, 0x65, 0x6f),
                 faint: Color32::from_rgb(0x70, 0x70, 0x7e),
                 accent,
+                on_accent,
+                on_danger: Color32::WHITE,
+                accent_text: accent,
                 accent_soft: Color32::from_rgba_unmultiplied(
                     accent.r(),
                     accent.g(),
@@ -105,7 +194,14 @@ impl Palette {
                 danger: Color32::from_rgb(0xd6, 0x3b, 0x3b),
                 info: Color32::from_rgb(0x1d, 0x6f, 0xd0),
             },
-        }
+        };
+        palette.on_danger = readable_on(palette.danger);
+        palette.accent_text = readable_text(
+            accent,
+            &[palette.bg, palette.panel, palette.card, palette.rail],
+            palette.dark,
+        );
+        palette
     }
 }
 
@@ -129,8 +225,229 @@ pub fn reading() -> FontFamily {
     FontFamily::Name(Arc::from("reading"))
 }
 
+/// Named font sizes, expressed in unscaled points. Every size ends up in
+/// [`font`], so [`set_font_scale`] scales headings, reader text and labels alike.
+pub mod font_size {
+    pub const TINY: f32 = 9.0;
+    pub const MICRO: f32 = 10.0;
+    pub const SMALL: f32 = 10.5;
+    pub const CAPTION: f32 = 11.0;
+    pub const LABEL: f32 = 12.0;
+    pub const BUTTON: f32 = 12.5;
+    pub const BODY: f32 = 13.0;
+    pub const SUBTITLE: f32 = 15.0;
+    pub const TITLE: f32 = 17.0;
+    pub const HEADING: f32 = 20.0;
+    pub const DISPLAY: f32 = 28.0;
+    pub const HERO: f32 = 32.0;
+}
+
+static FONT_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+/// Global multiplier applied by [`font`] to every named size.
+/// Call when the font-scale setting changes; values are clamped to 0.5–2.5.
+pub fn set_font_scale(scale: f32) {
+    let scale = if scale.is_finite() {
+        scale.clamp(0.5, 2.5)
+    } else {
+        1.0
+    };
+    FONT_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
+}
+
+pub fn font_scale() -> f32 {
+    f32::from_bits(FONT_SCALE_BITS.load(Ordering::Relaxed))
+}
+
 pub fn font(size: f32, family: FontFamily) -> FontId {
-    FontId::new(size, family)
+    FontId::new((size * font_scale()).max(6.0), family)
+}
+
+/// Values of `NEXUS_REDUCED_MOTION` that count as an explicit opt-in.
+fn env_override_says_reduced(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+const MOTION_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Run a desktop-settings helper with a *shared* deadline, so a slow or
+/// broken helper can never hold up startup for long. The helper runs on a
+/// detached thread: if it outlives the deadline the result is simply dropped.
+/// Everything here is best-effort — errors and timeouts mean "no preference".
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn probe_stdout(program: &str, args: &[&str], deadline: std::time::Instant) -> Option<Vec<u8>> {
+    let program = program.to_owned();
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("nexus-motion-probe".to_owned())
+        .spawn(move || {
+            let mut command = std::process::Command::new(&program);
+            command
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            // The receiver is dropped on timeout; ignore the send error.
+            let _ = tx.send(command.output());
+        })
+        .ok()?;
+    match rx.recv_timeout(remaining) {
+        Ok(Ok(output)) if output.status.success() => Some(output.stdout),
+        _ => None,
+    }
+}
+
+/// Parse the `[KDE]` section of a `kdeglobals` file. Factored out so the
+/// parser can be unit-tested without touching env vars or the filesystem.
+#[cfg(any(test, target_os = "linux"))]
+fn kde_globals_text_disables_animations(text: &str) -> bool {
+    let mut in_kde_section = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_kde_section = line.eq_ignore_ascii_case("[KDE]");
+            continue;
+        }
+        if !in_kde_section {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("AnimationDuration") && value.trim() == "0" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn kde_globals_disables_animations() -> bool {
+    let dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| std::path::Path::new(path).is_absolute())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+        });
+    let Some(dir) = dir else {
+        return false;
+    };
+    match std::fs::read_to_string(dir.join("kdeglobals")) {
+        Ok(text) => kde_globals_text_disables_animations(&text),
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_prefers_reduced_motion() -> bool {
+    let deadline = std::time::Instant::now() + MOTION_PROBE_BUDGET;
+
+    // GNOME / GTK: the same switch apps use for "reduce animation".
+    if let Some(output) = probe_stdout(
+        "gsettings",
+        &["get", "org.gnome.desktop.interface", "enable-animations"],
+        deadline,
+    ) {
+        if output.trim_ascii() == b"false" {
+            return true;
+        }
+    }
+
+    // KDE Plasma: AnimationDuration=0 under [KDE] disables animations.
+    // kreadconfig6 covers Plasma 6, kreadconfig5 older setups; reading the
+    // config file directly is a no-spawn fallback when neither is installed.
+    for tool in ["kreadconfig6", "kreadconfig5"] {
+        if let Some(output) = probe_stdout(
+            tool,
+            &["--group", "KDE", "--key", "AnimationDuration"],
+            deadline,
+        ) {
+            if output.trim_ascii() == b"0" {
+                return true;
+            }
+        }
+    }
+    if kde_globals_disables_animations() {
+        return true;
+    }
+
+    // XFCE is deliberately not probed: there is no single stable
+    // reduced-motion key (animations are spread across xfwm4, xfce4-panel,
+    // ...), so querying xfconf would spawn several processes for little
+    // value. XFCE users can set NEXUS_REDUCED_MOTION=1 instead.
+
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn desktop_prefers_reduced_motion() -> bool {
+    // NSWorkspace.shared.accessibilityDisplayShouldReduceMotion needs ObjC;
+    // the `defaults` CLI exposes the same global preference without deps.
+    let deadline = std::time::Instant::now() + MOTION_PROBE_BUDGET;
+    match probe_stdout("defaults", &["read", "-g", "AppleReduceMotion"], deadline) {
+        Some(output) => output.trim_ascii() == b"1",
+        None => false,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn desktop_prefers_reduced_motion() -> bool {
+    // MinAnimate = 0 in the WindowMetrics registry key means "no animation".
+    let deadline = std::time::Instant::now() + MOTION_PROBE_BUDGET;
+    let Some(output) = probe_stdout(
+        "reg",
+        &[
+            "query",
+            r"HKCU\Control Panel\Desktop\WindowMetrics",
+            "/v",
+            "MinAnimate",
+        ],
+        deadline,
+    ) else {
+        return false;
+    };
+    // Typical line: `    MinAnimate    REG_SZ    0`.
+    let text = String::from_utf8_lossy(&output);
+    text.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let is_min_animate = fields
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("MinAnimate"));
+        let _kind = fields.next();
+        is_min_animate && fields.next().is_some_and(|value| value == "0")
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn desktop_prefers_reduced_motion() -> bool {
+    false
+}
+
+/// egui 0.29 has no accessibility event for reduced motion, so honour an
+/// explicit override first and then ask the desktop environment once.
+fn prefers_reduced_motion() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        // The override wins and avoids spawning anything at all.
+        if let Ok(value) = std::env::var("NEXUS_REDUCED_MOTION") {
+            if env_override_says_reduced(&value) {
+                return true;
+            }
+        }
+        desktop_prefers_reduced_motion()
+    })
+}
+
+/// Disable egui transitions when the system asks for reduced motion.
+/// Safe to call every frame: the system query is cached.
+pub fn apply_reduced_motion(ctx: &egui::Context) {
+    if prefers_reduced_motion() {
+        ctx.style_mut(|style| style.animation_time = 0.0);
+    }
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
@@ -201,7 +518,7 @@ pub fn build_style(palette: &Palette, font_size: f32) -> Style {
     // Enhanced typography hierarchy
     style
         .text_styles
-        .insert(TextStyle::Heading, font(28.0, semibold()));
+        .insert(TextStyle::Heading, font(font_size::DISPLAY, semibold()));
     style
         .text_styles
         .insert(TextStyle::Body, font(font_size, proportional()));
@@ -242,7 +559,7 @@ fn visuals(p: &Palette) -> Visuals {
     v.popup_shadow = v.window_shadow;
     v.selection.bg_fill = p.selection;
     v.selection.stroke = Stroke::new(2.0_f32, p.accent); // More prominent selection
-    v.hyperlink_color = p.accent;
+    v.hyperlink_color = p.accent_text;
     v.warn_fg_color = p.warning;
     v.error_fg_color = p.danger;
     v.striped = false;
@@ -260,7 +577,9 @@ fn visuals(p: &Palette) -> Visuals {
     v.widgets.inactive.rounding = Rounding::same(8.0);
 
     v.widgets.hovered.bg_fill = p.active;
-    v.widgets.hovered.weak_bg_fill = p.active;
+    // Transparent-fill buttons (ghost buttons) use weak_bg_fill: keep it in
+    // sync with the custom icon buttons' hover fill.
+    v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_stroke = Stroke::new(1.5_f32, p.border);
     v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, p.strong);
     v.widgets.hovered.rounding = Rounding::same(8.0);
@@ -272,7 +591,7 @@ fn visuals(p: &Palette) -> Visuals {
     v.widgets.active.rounding = Rounding::same(8.0);
 
     v.widgets.open.bg_fill = p.active;
-    v.widgets.open.weak_bg_fill = p.active;
+    v.widgets.open.weak_bg_fill = p.hover;
     v.widgets.open.bg_stroke = Stroke::new(1.5_f32, p.border);
     v.widgets.open.fg_stroke = Stroke::new(1.5_f32, p.strong);
     v.widgets.open.rounding = Rounding::same(8.0);
@@ -282,33 +601,21 @@ fn visuals(p: &Palette) -> Visuals {
 
 pub fn apply(ctx: &egui::Context, settings: &Settings) {
     let palette = Palette::new(settings.theme, settings.accent);
-    ctx.set_style(build_style(&palette, settings.font_size));
+    // `settings.font_size` is already the desired body size: divide out the
+    // global scale here so it is not applied twice when app.rs mirrors the
+    // setting through set_font_scale().
+    ctx.set_style(build_style(&palette, settings.font_size / font_scale()));
+    apply_reduced_motion(ctx);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Palette;
-    use egui::Color32;
+    use super::kde_globals_text_disables_animations;
+    use super::{
+        contrast, env_override_says_reduced, font, font_scale, set_font_scale, Palette, ACCENTS,
+    };
+    use egui::{Color32, FontFamily};
     use nexus_storage::settings::ThemeMode;
-
-    fn channel(c: u8) -> f32 {
-        let c = c as f32 / 255.0;
-        if c <= 0.039_28 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    }
-
-    fn luminance(c: Color32) -> f32 {
-        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
-    }
-
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let (la, lb) = (luminance(a), luminance(b));
-        let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
-        (hi + 0.05) / (lo + 0.05)
-    }
 
     /// WCAG AA for normal-size text.
     fn assert_aa(label: &str, fg: Color32, bg: Color32) {
@@ -319,23 +626,83 @@ mod tests {
         );
     }
 
+    /// Every accent × theme must keep body text, accent text and button ink
+    /// readable on the surfaces the app actually paints.
+    fn check_theme(mode: ThemeMode) {
+        for (idx, (name, _)) in ACCENTS.iter().enumerate() {
+            let p = Palette::new(mode, idx);
+            let theme = if p.dark { "dark" } else { "light" };
+            for surface in [p.bg, p.panel, p.card, p.rail] {
+                assert_aa(&format!("{theme}/{name} text"), p.text, surface);
+                assert_aa(
+                    &format!("{theme}/{name} accent_text"),
+                    p.accent_text,
+                    surface,
+                );
+            }
+            assert_aa(&format!("{theme}/{name} muted"), p.muted, p.panel);
+            assert_aa(&format!("{theme}/{name} faint"), p.faint, p.panel);
+            assert_aa(&format!("{theme}/{name} on_accent"), p.on_accent, p.accent);
+            assert_aa(&format!("{theme}/{name} on_danger"), p.on_danger, p.danger);
+        }
+    }
+
     #[test]
     fn dark_theme_text_is_readable() {
-        let p = Palette::new(ThemeMode::Dark, 0);
-        assert_aa("text/bg", p.text, p.bg);
-        assert_aa("text/panel", p.text, p.panel);
-        assert_aa("text/card", p.text, p.card);
-        assert_aa("muted/panel", p.muted, p.panel);
-        assert_aa("faint/panel", p.faint, p.panel);
+        check_theme(ThemeMode::Dark);
     }
 
     #[test]
     fn light_theme_text_is_readable() {
-        let p = Palette::new(ThemeMode::Light, 0);
-        assert_aa("text/bg", p.text, p.bg);
-        assert_aa("text/panel", p.text, p.panel);
-        assert_aa("text/card", p.text, p.card);
-        assert_aa("muted/panel", p.muted, p.panel);
-        assert_aa("faint/panel", p.faint, p.panel);
+        check_theme(ThemeMode::Light);
+    }
+
+    #[test]
+    fn font_scale_applies_to_every_font_id() {
+        set_font_scale(1.5);
+        assert!((font_scale() - 1.5).abs() < f32::EPSILON);
+        assert!((font(20.0, FontFamily::Proportional).size - 30.0).abs() < 0.01);
+        set_font_scale(1.0);
+        assert!((font(20.0, FontFamily::Proportional).size - 20.0).abs() < 0.01);
+    }
+
+    /// The env override is parsed before any desktop probe, so these cases
+    /// must not depend on the host's desktop environment.
+    #[test]
+    fn reduced_motion_env_override_parsing() {
+        for value in ["1", "true", "TRUE", " Yes ", "on", "ON", "yes"] {
+            assert!(env_override_says_reduced(value), "{value:?} should opt in");
+        }
+        for value in [
+            "0", "false", "no", "off", "", "   ", "maybe", "2", "enabled",
+        ] {
+            assert!(
+                !env_override_says_reduced(value),
+                "{value:?} should not opt in"
+            );
+        }
+    }
+
+    #[test]
+    fn kde_globals_animation_duration_parsing() {
+        let with_zero = "[General]\nfoo=bar\n\n[KDE]\nAnimationDuration=0\n";
+        assert!(kde_globals_text_disables_animations(with_zero));
+
+        // Case/whitespace tolerance and comments.
+        let messy = "[kde]\n# comment\n  animationduration = 0  \n";
+        assert!(kde_globals_text_disables_animations(messy));
+
+        // Non-zero, missing key, or a value in another section must not opt in.
+        for text in [
+            "[KDE]\nAnimationDuration=200\n",
+            "[KDE]\nAnimationDuration=\n",
+            "[General]\nAnimationDuration=0\n",
+            "",
+        ] {
+            assert!(
+                !kde_globals_text_disables_animations(text),
+                "{text:?} should not opt in"
+            );
+        }
     }
 }

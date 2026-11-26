@@ -9,9 +9,17 @@ use nexus_storage::vault;
 /// never lost. Only a confirm or cancel closes the dialog.
 pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
     let Some(dialog) = app.dialog.clone() else {
+        app.dialog_focus_key = None;
         return;
     };
     let p = app.palette.clone();
+
+    // Hand the keyboard to the dialog on the frame it opens. Gating this on
+    // "nothing is focused" fails when the shortcut was invoked from the editor:
+    // the editor keeps focus and the typed name lands in the note instead.
+    let dialog_key = format!("{dialog:?}");
+    let focus_field = app.dialog_focus_key.as_deref() != Some(dialog_key.as_str());
+    app.dialog_focus_key = Some(dialog_key);
 
     // Backdrop: dims the app and swallows clicks that would otherwise reach the
     // editor behind the dialog.
@@ -38,8 +46,16 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
             match dialog {
                 Dialog::NewNote { parent, value } => {
                     let mut value = value;
-                    let (submit, cancel) =
-                        text_dialog(ui, &p, "Nova nota", "Nome da nota:", None, &mut value, "Criar");
+                    let (submit, cancel) = text_dialog(
+                        ui,
+                        &p,
+                        "Nova nota",
+                        "Nome da nota:",
+                        None,
+                        &mut value,
+                        "Criar",
+                        focus_field,
+                    );
                     if submit && value.trim().is_empty() {
                         app.show_toast(ToastKind::Error, "Dê um nome à nota", None);
                     } else if submit {
@@ -61,6 +77,7 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                         None,
                         &mut value,
                         "Criar",
+                        focus_field,
                     );
                     if submit && value.trim().is_empty() {
                         app.show_toast(ToastKind::Error, "Dê um nome à pasta", None);
@@ -84,6 +101,7 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                         Some(&rel),
                         &mut value,
                         "Renomear",
+                        focus_field,
                     );
                     if submit && value.trim().is_empty() {
                         app.show_toast(ToastKind::Error, "O nome não pode ficar vazio", None);
@@ -112,7 +130,7 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
-                            "O item vai para a pasta .nexus/lixeira do vault e pode ser recuperado.",
+                            "O item vai para a pasta .nexus/trash do vault e pode ser recuperado.",
                         )
                         .font(theme::font(11.5, theme::proportional()))
                         .color(p.muted),
@@ -135,7 +153,11 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                         app.dialog = Some(Dialog::Trash { rel, is_dir });
                     }
                 }
-                Dialog::Move { rel, is_dir, destination } => {
+                Dialog::Move {
+                    rel,
+                    is_dir,
+                    destination,
+                } => {
                     let kind = if is_dir { "pasta" } else { "nota" };
                     ui.label(
                         RichText::new(format!("Mover {kind}?"))
@@ -198,7 +220,11 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                         }
                     });
                     if !done {
-                        app.dialog = Some(Dialog::Move { rel, is_dir, destination });
+                        app.dialog = Some(Dialog::Move {
+                            rel,
+                            is_dir,
+                            destination,
+                        });
                     }
                 }
                 Dialog::Link { target, from } => {
@@ -227,11 +253,7 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                         .rsplit_once('/')
                         .map(|(dir, _)| dir.to_string())
                         .unwrap_or_default();
-                    let name = target
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&target)
-                        .to_string();
+                    let name = target.rsplit('/').next().unwrap_or(&target).to_string();
                     let mut done = false;
                     ui.horizontal(|ui| {
                         if widgets::primary_button(ui, "Criar nota", &p).clicked() {
@@ -255,6 +277,7 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
 
 /// Title, optional path hint, a text field bound back to the dialog state, and
 /// Confirm/Cancel buttons. Returns `(confirm, cancel)`.
+#[allow(clippy::too_many_arguments)]
 fn text_dialog(
     ui: &mut Ui,
     p: &Palette,
@@ -263,6 +286,7 @@ fn text_dialog(
     hint: Option<&str>,
     value: &mut String,
     confirm_label: &str,
+    focus: bool,
 ) -> (bool, bool) {
     ui.label(
         RichText::new(title)
@@ -288,9 +312,9 @@ fn text_dialog(
             .font(theme::font(13.5, theme::medium()))
             .desired_width(f32::INFINITY),
     );
-    // Focus the field when the dialog opens, then stop: requesting focus every
-    // frame made it impossible to select another field with the mouse.
-    if ui.memory(|m| m.focused().is_none()) {
+    // Focus only on the opening frame: requesting focus every frame made it
+    // impossible to select another field with the mouse.
+    if focus {
         resp.request_focus();
     }
     ui.add_space(14.0);

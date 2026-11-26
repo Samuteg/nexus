@@ -1,15 +1,241 @@
 use crate::app::{Command, Dialog, NexusApp, ViewMode};
-use crate::application::editor::{completion, session::ConflictContext};
+use crate::application::editor::completion::{self, CompletionItem, CompletionKind};
+use crate::application::editor::session::CharBlockMapping;
+use crate::application::editor::session::ConflictContext;
 use crate::application::use_cases::{ConflictResolver, ResolutionChoice};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::ui::widgets;
+use egui::text::{Galley, LayoutJob, LayoutSection, TextFormat, TextWrapping};
 use egui::{
-    pos2, Align, Align2, Color32, FontFamily, Frame, Id, Layout, Margin, RichText, Rounding,
-    ScrollArea, Sense, Stroke, Ui, Vec2,
+    pos2, Align, Align2, Color32, FontFamily, FontId, Frame, Id, Layout, Margin, RichText,
+    Rounding, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
-use nexus_core::markdown::{self, InlineStyle, LinkTarget, MdBlock};
+use nexus_core::markdown::{self, HighlightKind, InlineStyle, LinkTarget, MdBlock, TableAlignment};
+use nexus_storage::index::Index;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+const FIND_CACHE_ID: &str = "nexus_editor_find";
+const COMPLETION_CACHE_ID: &str = "nexus_editor_completion";
+const SYNC_CACHE_ID: &str = "nexus_editor_sync";
+/// Reserved space to the left of the editor where line numbers are painted.
+const GUTTER_WIDTH: f32 = 44.0;
+
+fn editor_id(rel: &str) -> Id {
+    Id::new(("nexus_editor", rel.to_string()))
+}
+
+fn find_id() -> Id {
+    Id::new(FIND_CACHE_ID)
+}
+
+fn digest_of_text(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+// -------------------------------------------------------- syntax highlighting
+
+fn highlight_cache_id(rel: &str) -> Id {
+    Id::new(("nexus_highlight", rel.to_string()))
+}
+
+/// Everything besides the text that changes the highlighted galley's pixels.
+/// The `LayoutJob` itself is rebuilt only when one of these changes.
+#[derive(Clone, PartialEq)]
+struct HighlightStyleKey {
+    dark: bool,
+    accent: Color32,
+    accent_text: Color32,
+    text: Color32,
+    strong: Color32,
+    muted: Color32,
+    info: Color32,
+    positive: Color32,
+    warning: Color32,
+    code_bg: Color32,
+    font_size_bits: u32,
+    pixels_per_point_bits: u32,
+}
+
+impl HighlightStyleKey {
+    fn new(p: &Palette, font: &FontId, pixels_per_point: f32) -> Self {
+        Self {
+            dark: p.dark,
+            accent: p.accent,
+            accent_text: p.accent_text,
+            text: p.text,
+            strong: p.strong,
+            muted: p.muted,
+            info: p.info,
+            positive: p.positive,
+            warning: p.warning,
+            code_bg: p.code_bg,
+            font_size_bits: font.size.to_bits(),
+            pixels_per_point_bits: pixels_per_point.to_bits(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct HighlightCache {
+    digest: u64,
+    wrap_width_bits: u32,
+    style: HighlightStyleKey,
+    galley: Arc<Galley>,
+}
+
+fn highlight_format(kind: HighlightKind, p: &Palette, font: &FontId) -> TextFormat {
+    let mut format = TextFormat::simple(font.clone(), p.text);
+    match kind {
+        HighlightKind::Plain => {}
+        HighlightKind::Heading => format.color = p.accent_text,
+        HighlightKind::Bold => format.color = p.strong,
+        HighlightKind::Italic => {
+            format.color = p.text;
+            format.italics = true;
+        }
+        HighlightKind::Code => {
+            format.color = p.info;
+            format.background = p.code_bg;
+        }
+        HighlightKind::WikiLink | HighlightKind::Link => {
+            format.color = p.accent_text;
+            format.underline = Stroke::new(1.0_f32, p.accent);
+        }
+        HighlightKind::Tag => format.color = p.warning,
+        HighlightKind::Task => format.color = p.positive,
+        HighlightKind::Quote => format.color = p.muted,
+    }
+    format
+}
+
+/// Builds a layout job whose glyph metrics are identical to the plain-text
+/// layout: same font, same wrap width, same defaults. Only colours change, so
+/// egui's caret mapping (which uses the returned galley) stays in sync.
+fn highlight_layout_job(text: &str, wrap_width: f32, p: &Palette, font: &FontId) -> LayoutJob {
+    let mut job = LayoutJob {
+        text: text.to_string(),
+        wrap: TextWrapping {
+            max_width: wrap_width,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let spans = markdown::highlight_ranges(text);
+    if spans.is_empty() {
+        job.sections.push(LayoutSection {
+            leading_space: 0.0,
+            byte_range: 0..0,
+            format: TextFormat::simple(font.clone(), p.text),
+        });
+        return job;
+    }
+    for span in spans {
+        if span.byte_range.is_empty() {
+            continue;
+        }
+        job.sections.push(LayoutSection {
+            leading_space: 0.0,
+            byte_range: span.byte_range,
+            format: highlight_format(span.kind, p, font),
+        });
+    }
+    job
+}
+
+/// The `TextEdit::layouter` callback: caches the laid-out galley per text
+/// digest so a stationary editor does no highlighting or layout work per frame.
+fn highlighted_galley(
+    ui: &Ui,
+    text: &str,
+    wrap_width: f32,
+    cache_id: Id,
+    p: &Palette,
+    font: &FontId,
+) -> Arc<Galley> {
+    let digest = digest_of_text(text);
+    let wrap_width_bits = wrap_width.to_bits();
+    let style = HighlightStyleKey::new(p, font, ui.ctx().pixels_per_point());
+    if let Some(cache) = ui.ctx().data(|d| d.get_temp::<HighlightCache>(cache_id)) {
+        if cache.digest == digest
+            && cache.wrap_width_bits == wrap_width_bits
+            && cache.style == style
+        {
+            return cache.galley;
+        }
+    }
+    let job = highlight_layout_job(text, wrap_width, p, font);
+    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            HighlightCache {
+                digest,
+                wrap_width_bits,
+                style,
+                galley: Arc::clone(&galley),
+            },
+        )
+    });
+    galley
+}
+
+/// Pairs each *source* line number with the screen position of its first
+/// visual row. Wrapped continuation rows have no line number.
+///
+/// `(row_min_y, row_height, ends_with_newline)` mirrors `epaint::text::Row`.
+fn gutter_rows(rows: &[(f32, f32, bool)], galley_pos_y: f32) -> Vec<(usize, f32, f32)> {
+    let mut line = 1usize;
+    let mut at_line_start = true;
+    let mut labels = Vec::new();
+    for &(min_y, height, ends_with_newline) in rows {
+        if at_line_start {
+            labels.push((line, min_y + galley_pos_y, height));
+        }
+        if ends_with_newline {
+            line += 1;
+            at_line_start = true;
+        } else {
+            at_line_start = false;
+        }
+    }
+    labels
+}
+
+/// Replaces `range` (character indices) with `before + selection + after` and
+/// returns the new text plus the character range of the wrapped selection.
+fn wrap_selection(
+    text: &str,
+    range: Range<usize>,
+    before: &str,
+    after: &str,
+) -> (String, Range<usize>) {
+    let chars: Vec<char> = text.chars().collect();
+    let total = chars.len();
+    let start = range.start.min(total);
+    let end = range.end.min(total).max(start);
+    let mut out = String::with_capacity(text.len() + before.len() + after.len());
+    out.extend(chars[..start].iter());
+    out.push_str(before);
+    out.extend(chars[start..end].iter());
+    out.push_str(after);
+    out.extend(chars[end..].iter());
+    let selected_start = start + before.chars().count();
+    (out, selected_start..selected_start + (end - start))
+}
+
+/// True when the note editor (or its in-note find field) owns the keyboard.
+/// `app.rs` uses this to leave Ctrl+F to the in-note find bar instead of
+/// opening the vault-wide search on top of it.
+pub fn has_editor_focus(ctx: &egui::Context, rel: &str) -> bool {
+    ctx.memory(|m| m.has_focus(editor_id(rel)) || m.has_focus(find_id()))
+}
 
 pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     let p = app.palette.clone();
@@ -53,6 +279,17 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
         )
     };
 
+    // Ctrl+F inside the note opens the in-note find bar. The global vault
+    // search belongs to app.rs; we only consume the key while the editor (or
+    // the find field itself) has focus, so the two never fight over it.
+    if ui.memory(|m| m.has_focus(editor_id(&rel)) || m.has_focus(find_id()))
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
+    {
+        ui.ctx()
+            .data_mut(|d| d.get_temp_mut_or_default::<FindState>(find_id()).open = true);
+        ui.memory_mut(|m| m.request_focus(find_id()));
+    }
+
     let mut bar = EditorBar {
         app,
         p: &p,
@@ -73,6 +310,7 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
             conflict: &conflict,
         },
     );
+    find_bar(app, ui, idx, &rel, &p);
     match mode {
         ViewMode::Edit => editor_view(app, ui, idx),
         ViewMode::Read => reader_view(app, ui, idx, &rel, &p, scroll_to),
@@ -246,6 +484,18 @@ impl<'a> EditorBar<'a> {
                 {
                     self.app.run_command(Command::Save);
                 }
+                if widgets::ghost_button(ui, "Buscar na nota", self.p, false).clicked() {
+                    ui.ctx().data_mut(|d| {
+                        d.get_temp_mut_or_default::<FindState>(find_id()).open = true
+                    });
+                    ui.memory_mut(|m| m.request_focus(find_id()));
+                }
+                if widgets::ghost_button(ui, "Copiar nota", self.p, false).clicked() {
+                    if let Some(tab) = self.app.active.and_then(|i| self.app.tabs.get(i)) {
+                        let text = tab.session.working_text.clone();
+                        ui.output_mut(|o| o.copied_text = text);
+                    }
+                }
             });
         });
     }
@@ -395,11 +645,302 @@ fn char_index_of_line(text: &str, line: usize) -> Option<usize> {
     (current + 1 == line).then_some(chars)
 }
 
+/// Character range of `line`. Unlike `session::char_offset_of_line`, this
+/// counts characters, so accented text maps to the same offsets egui uses.
+fn char_range_of_line(text: &str, line: usize) -> Option<Range<usize>> {
+    // `char_index_of_line` treats one line past the last newline as valid,
+    // which would create a phantom empty line for text without a trailing \n.
+    if line >= text.split('\n').count() {
+        return None;
+    }
+    let start = char_index_of_line(text, line)?;
+    let end = char_index_of_line(text, line + 1).unwrap_or_else(|| text.chars().count());
+    Some(start..end.max(start))
+}
+
+/// Line containing a character offset (egui cursor units).
+pub fn line_of_char_index(text: &str, char_index: usize) -> usize {
+    let mut line = 0usize;
+    for (index, (_, ch)) in text.char_indices().enumerate() {
+        if index >= char_index {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+        }
+    }
+    line
+}
+
+/// Correct char-offset map for `EditorReaderSync` (its own `build_map` still
+/// uses byte lengths). Kept here so no file outside the editor UI has to change.
+fn correct_char_map(text: &str) -> Vec<CharBlockMapping> {
+    let lines = text.split('\n').count();
+    (0..lines)
+        .filter_map(|line| {
+            let char_range = char_range_of_line(text, line)?;
+            Some(CharBlockMapping {
+                char_range,
+                line_no: line,
+                block_idx: line,
+                inline_offset: 0,
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Default)]
+struct SyncMapCache {
+    rel: String,
+    digest: u64,
+}
+
+/// Find bar state, kept in egui memory so it survives tab switches without
+/// adding fields to `NexusApp`.
+#[derive(Clone, Default)]
+struct FindState {
+    open: bool,
+    query: String,
+    case_sensitive: bool,
+    current: usize,
+    /// (text digest, query, case sensitivity) the matches were built for.
+    match_key: (u64, String, bool),
+    /// Non-overlapping matches as (start, end) character ranges.
+    matches: Vec<(usize, usize)>,
+}
+
+/// Finds `query` in `text` and returns character ranges.
+///
+/// Lowercasing is done char by char while tracking the original character
+/// index, so non-ASCII text never shifts the reported offsets.
+fn find_matches(text: &str, query: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
+    let raw_query: Vec<char> = query.chars().collect();
+    if raw_query.is_empty() {
+        return Vec::new();
+    }
+    let needle: Vec<char> = if case_sensitive {
+        raw_query
+    } else {
+        raw_query.iter().flat_map(|c| c.to_lowercase()).collect()
+    };
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut haystack = Vec::new();
+    let mut original_index = Vec::new();
+    for (char_index, ch) in text.chars().enumerate() {
+        if case_sensitive {
+            haystack.push(ch);
+            original_index.push(char_index);
+        } else {
+            for lower in ch.to_lowercase() {
+                haystack.push(lower);
+                original_index.push(char_index);
+            }
+        }
+    }
+    let mut matches = Vec::new();
+    let mut start = 0usize;
+    while start + needle.len() <= haystack.len() {
+        if haystack[start..start + needle.len()] == needle[..] {
+            matches.push((
+                original_index[start],
+                original_index[start + needle.len() - 1] + 1,
+            ));
+            start += needle.len();
+        } else {
+            start += 1;
+        }
+    }
+    matches
+}
+
+#[derive(Clone, Default)]
+struct CompletionCache {
+    entries_len: usize,
+    data: completion::CompletionData,
+    queries: HashMap<(u8, String), Vec<CompletionItem>>,
+}
+
+/// Suggestions backed by pre-lowercased index data and a small query cache.
+fn cached_completion_items(
+    ctx: &egui::Context,
+    index: Option<&Index>,
+    kind: CompletionKind,
+    query: &str,
+    limit: usize,
+) -> Vec<CompletionItem> {
+    let entries_len = index.map(|i| i.entries.len()).unwrap_or(0);
+    ctx.data_mut(|d| {
+        let cache = d.get_temp_mut_or_default::<CompletionCache>(Id::new(COMPLETION_CACHE_ID));
+        if cache.entries_len != entries_len {
+            cache.entries_len = entries_len;
+            cache.data = index
+                .map(completion::CompletionData::from_index)
+                .unwrap_or_default();
+            cache.queries.clear();
+        }
+        let kind_key = match kind {
+            CompletionKind::WikiLink => 0,
+            CompletionKind::Tag => 1,
+        };
+        let key = (kind_key, query.to_string());
+        if let Some(items) = cache.queries.get(&key) {
+            return items.clone();
+        }
+        let items = completion::items_from_data(&cache.data, kind, query, limit);
+        if cache.queries.len() >= 64 {
+            cache.queries.clear();
+        }
+        cache.queries.insert(key, items.clone());
+        items
+    })
+}
+
+fn find_bar(app: &mut NexusApp, ui: &mut Ui, idx: usize, rel: &str, p: &Palette) {
+    let id = find_id();
+    let digest = digest_of_text(&app.tabs[idx].session.working_text);
+    let mut state = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<FindState>(id).unwrap_or_default());
+    if !state.open {
+        return;
+    }
+
+    let key = (digest, state.query.clone(), state.case_sensitive);
+    if state.match_key != key {
+        state.matches = find_matches(
+            &app.tabs[idx].session.working_text,
+            &state.query,
+            state.case_sensitive,
+        );
+        state.match_key = key;
+        state.current = 0;
+    }
+
+    let focused = ui.memory(|m| m.has_focus(id));
+    let shift = ui.input(|i| i.modifiers.shift);
+    let mut step = 0isize;
+    let mut close = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Buscar:")
+                .font(theme::font(11.5, theme::medium()))
+                .color(p.muted),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut state.query)
+                .id(id)
+                .desired_width(190.0)
+                .hint_text("texto na nota"),
+        );
+        if focused {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                step = if shift { -1 } else { 1 };
+            }
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                close = true;
+            }
+        }
+        let count = if state.matches.is_empty() {
+            "0 resultados".to_string()
+        } else {
+            format!("{} / {}", state.current + 1, state.matches.len())
+        };
+        ui.label(
+            RichText::new(count)
+                .font(theme::font(11.0, theme::proportional()))
+                .color(p.muted),
+        );
+        if widgets::icon_button(ui, Icon::ArrowLeft, 12.0, p.muted, "Anterior  Shift+Enter")
+            .clicked()
+        {
+            step = -1;
+        }
+        if widgets::icon_button(ui, Icon::ArrowRight, 12.0, p.muted, "Próximo  Enter").clicked() {
+            step = 1;
+        }
+        if widgets::icon_button(ui, Icon::Close, 12.0, p.muted, "Fechar busca").clicked() {
+            close = true;
+        }
+    });
+
+    if step != 0 && !state.matches.is_empty() {
+        let len = state.matches.len() as isize;
+        state.current = ((state.current as isize + step).rem_euclid(len)) as usize;
+        let (start, _) = state.matches[state.current];
+        let line = line_of_char_index(&app.tabs[idx].session.working_text, start);
+        app.tabs[idx].scroll_to_line = Some(line);
+    }
+    if close {
+        state.open = false;
+        ui.memory_mut(|m| m.request_focus(editor_id(rel)));
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, state));
+}
+
 fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
     let Some(rel) = app.tabs.get(idx).map(|t| t.rel.clone()) else {
         return;
     };
     let scroll_to = app.tabs.get(idx).and_then(|t| t.scroll_to_line);
+    let editor_font = theme::font((app.settings.font_size - 1.0).max(12.0), theme::mono());
+    let palette = app.palette.clone();
+
+    // Formatting shortcuts. They only run while this TextEdit owns the
+    // keyboard, and never while a completion popup is navigating with Enter.
+    // The selection comes from the state the TextEdit stored last frame.
+    let mut formatting_selection: Option<Range<usize>> = None;
+    let mut suppressed_palette = false;
+    {
+        let completion_active = app
+            .tabs
+            .get(idx)
+            .is_some_and(|tab| tab.session.completion.active);
+        if ui.memory(|m| m.has_focus(editor_id(&rel))) && !completion_active {
+            let mut markers: Option<(&'static str, &'static str)> = None;
+            ui.input_mut(|input| {
+                if input.consume_key(egui::Modifiers::CTRL, egui::Key::B) {
+                    markers = Some(("**", "**"));
+                } else if input.consume_key(egui::Modifiers::CTRL, egui::Key::I) {
+                    markers = Some(("_", "_"));
+                } else if input.consume_key(egui::Modifiers::CTRL, egui::Key::K) {
+                    markers = Some(("[", "]()"));
+                    suppressed_palette = true;
+                } else if input.modifiers.ctrl && input.num_presses(egui::Key::K) > 0 {
+                    // app.rs consumes Ctrl+K for the command palette before
+                    // the editor sees this frame. `num_presses` still reports
+                    // it, so the editor can own the shortcut when focused.
+                    markers = Some(("[", "]()"));
+                    suppressed_palette = true;
+                }
+            });
+            if let Some((before, after)) = markers {
+                let state =
+                    egui::widgets::text_edit::TextEditState::load(ui.ctx(), editor_id(&rel));
+                let range = state
+                    .and_then(|state| state.cursor.char_range())
+                    .map(|range| {
+                        let start = range.primary.index.min(range.secondary.index);
+                        let end = range.primary.index.max(range.secondary.index);
+                        start..end
+                    })
+                    .unwrap_or(0..0);
+                if let Some(tab) = app.tabs.get_mut(idx) {
+                    let (text, selection) =
+                        wrap_selection(&tab.session.working_text, range, before, after);
+                    tab.session.working_text = text;
+                    formatting_selection = Some(selection);
+                }
+                if suppressed_palette {
+                    // Undo the palette app.rs opened with the same key press.
+                    app.palette_open = false;
+                    app.palette_focus = false;
+                }
+            }
+        }
+    }
+    let formatting_applied = formatting_selection.is_some();
 
     // 1. Keyboard navigation for an open completion popup. This runs *before*
     //    the TextEdit so consumed keys never insert a newline or move the caret.
@@ -407,7 +948,7 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
     let mut pending_cursor: Option<usize>;
     {
         let tab = &mut app.tabs[idx];
-        let mut completion = tab.session.completion.clone();
+        let completion = &mut tab.session.completion;
         pending_cursor = completion.pending_cursor.take();
         if completion.active && !completion.items.is_empty() {
             let mut up = false;
@@ -443,7 +984,6 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
                 }
             }
         }
-        tab.session.completion = completion;
     }
 
     // 2. Render the editor and capture the caret position / popup anchor.
@@ -457,66 +997,152 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
                 let Some(tab) = app.tabs.get_mut(idx) else {
                     return;
                 };
-                let editor_id = Id::new(("nexus_editor", tab.rel.clone()));
-                let mut resp = egui::TextEdit::multiline(&mut tab.session.working_text)
-                    .code_editor()
-                    .desired_rows(26)
-                    .desired_width(ui.available_width())
-                    .id(editor_id)
-                    .show(ui);
+                let cache_id = highlight_cache_id(&rel);
+                let p = &palette;
+                let layouter_font = editor_font.clone();
+                let mut layouter = move |ui: &Ui, text: &str, wrap_width: f32| {
+                    highlighted_galley(ui, text, wrap_width, cache_id, p, &layouter_font)
+                };
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let (gutter_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(GUTTER_WIDTH, 0.0), Sense::hover());
+                    let mut resp = egui::TextEdit::multiline(&mut tab.session.working_text)
+                        .code_editor()
+                        .font(editor_font.clone())
+                        .desired_rows(26)
+                        .desired_width(ui.available_width())
+                        .id(editor_id(&rel))
+                        .layouter(&mut layouter)
+                        .show(ui);
 
-                // Apply a caret set by a completion (or by scroll_to_line).
-                let override_cursor = pending_cursor.or_else(|| {
-                    scroll_to.and_then(|line| char_index_of_line(&tab.session.working_text, line))
-                });
-                let need_store = override_cursor.is_some();
-                if let Some(ccursor_index) = override_cursor {
-                    let ccursor = egui::text::CCursor::new(ccursor_index);
-                    resp.state
-                        .cursor
-                        .set_char_range(Some(egui::text::CCursorRange::one(ccursor)));
-                }
+                    // Apply a caret set by a formatting shortcut, a completion
+                    // or by scroll_to_line (in that priority order).
+                    let override_range = formatting_selection
+                        .clone()
+                        .map(|range| {
+                            egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(range.start),
+                                egui::text::CCursor::new(range.end),
+                            )
+                        })
+                        .or_else(|| {
+                            pending_cursor
+                                .or_else(|| {
+                                    scroll_to.and_then(|line| {
+                                        char_index_of_line(&tab.session.working_text, line)
+                                    })
+                                })
+                                .map(|index| {
+                                    egui::text::CCursorRange::one(egui::text::CCursor::new(index))
+                                })
+                        });
+                    let need_store = override_range.is_some();
+                    if let Some(range) = override_range {
+                        resp.state.cursor.set_char_range(Some(range));
+                    }
 
-                // Capture the caret for completion detection.
-                if let Some(range) = resp.state.cursor.char_range() {
-                    let cursor = range.primary.index;
-                    let anchor = resp
+                    // Keep the char-offset map aligned with the current text. The
+                    // map is what `EditorReaderSync::sync_position()` reads when the
+                    // mode is toggled, and its own byte-based builder is wrong for
+                    // accented notes.
+                    let digest = digest_of_text(&tab.session.working_text);
+                    let mut sync_cache = ui.ctx().data_mut(|d| {
+                        d.get_temp::<SyncMapCache>(Id::new(SYNC_CACHE_ID))
+                            .unwrap_or_default()
+                    });
+                    if sync_cache.rel != rel || sync_cache.digest != digest {
+                        tab.session.reader_sync.char_to_block_map =
+                            correct_char_map(&tab.session.working_text);
+                        sync_cache.rel = rel.clone();
+                        sync_cache.digest = digest;
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(Id::new(SYNC_CACHE_ID), sync_cache));
+                    }
+
+                    // Capture the caret for completion detection and mode sync.
+                    if let Some(range) = resp.state.cursor.char_range() {
+                        tab.session.reader_sync.capture_cursor(Some(range));
+                        let cursor = range.primary.index;
+                        let anchor = resp
+                            .galley
+                            .pos_from_ccursor(egui::text::CCursor::new(cursor))
+                            .translate(resp.galley_pos.to_vec2())
+                            .left_top();
+                        caret = Some((cursor, anchor, resp.response.id));
+                    }
+
+                    // Gutter: one label per source line, placed on the first
+                    // visual row of that line. Wrapped rows are left blank.
+                    let rows: Vec<(f32, f32, bool)> = resp
                         .galley
-                        .pos_from_ccursor(egui::text::CCursor::new(cursor))
-                        .translate(resp.galley_pos.to_vec2())
-                        .left_top();
-                    caret = Some((cursor, anchor, resp.response.id));
-                }
-                if need_store {
-                    resp.state.store(ui.ctx(), resp.response.id);
-                }
+                        .rows
+                        .iter()
+                        .map(|row| (row.rect.min.y, row.rect.height(), row.ends_with_newline))
+                        .collect();
+                    let labels = gutter_rows(&rows, resp.galley_pos.y);
+                    let clip_top = resp.text_clip_rect.top().max(ui.clip_rect().top());
+                    let clip_bottom = resp.text_clip_rect.bottom().min(ui.clip_rect().bottom());
+                    if clip_bottom > clip_top {
+                        let clip = egui::Rect::from_min_max(
+                            pos2(gutter_rect.min.x, clip_top),
+                            pos2(gutter_rect.max.x, clip_bottom),
+                        );
+                        let painter = ui.painter().with_clip_rect(clip);
+                        let active_line = resp.state.cursor.char_range().map(|range| {
+                            line_of_char_index(&tab.session.working_text, range.primary.index)
+                        });
+                        for (line_no, y, height) in labels {
+                            if y < clip_top - height || y > clip_bottom {
+                                continue;
+                            }
+                            let color = if active_line == Some(line_no - 1) {
+                                palette.accent_text
+                            } else {
+                                palette.faint
+                            };
+                            painter.text(
+                                pos2(gutter_rect.max.x - 8.0, y + height * 0.5),
+                                Align2::RIGHT_CENTER,
+                                line_no.to_string(),
+                                editor_font.clone(),
+                                color,
+                            );
+                        }
+                    }
 
-                let target = scroll_to.and_then(|line| {
-                    let ccursor = egui::text::CCursor::new(char_index_of_line(
-                        &tab.session.working_text,
-                        line,
-                    )?);
-                    Some(
-                        resp.galley
-                            .pos_from_ccursor(ccursor)
-                            .translate(resp.galley_pos.to_vec2()),
-                    )
-                });
-                (resp.response.changed(), target)
+                    if need_store {
+                        resp.state.store(ui.ctx(), resp.response.id);
+                    }
+
+                    let target = scroll_to.and_then(|line| {
+                        let ccursor = egui::text::CCursor::new(char_index_of_line(
+                            &tab.session.working_text,
+                            line,
+                        )?);
+                        Some(
+                            resp.galley
+                                .pos_from_ccursor(ccursor)
+                                .translate(resp.galley_pos.to_vec2()),
+                        )
+                    });
+                    (resp.response.changed(), target)
+                })
+                .inner
             };
             if let Some(rect) = target {
                 ui.scroll_to_rect(rect, Some(Align::Min));
             }
-            changed = resp_changed;
+            changed = resp_changed || formatting_applied;
         });
 
     // 3. Detect a trigger and refresh suggestions.
     let mut popup_anchor = None;
     if let Some((cursor, anchor, _editor_id)) = caret {
-        let text = app.tabs[idx].session.working_text.clone();
-        let mut completion = app.tabs[idx].session.completion.clone();
-        match completion::detect_trigger(&text, cursor) {
+        match completion::detect_trigger(&app.tabs[idx].session.working_text, cursor) {
             Some((kind, start, query)) => {
+                let tab = &mut app.tabs[idx];
+                let completion = &mut tab.session.completion;
                 let suppressed = completion.dismissed
                     && completion.query == query
                     && completion.kind == Some(kind);
@@ -525,7 +1151,13 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
                         || completion.kind != Some(kind)
                         || !completion.active;
                     if rebuild {
-                        let items = completion::build_items(app.index.as_ref(), kind, &query, 12);
+                        let items = cached_completion_items(
+                            ui.ctx(),
+                            app.index.as_deref(),
+                            kind,
+                            &query,
+                            12,
+                        );
                         completion.active = !items.is_empty();
                         completion.dismissed = false;
                         completion.kind = Some(kind);
@@ -540,9 +1172,8 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
                     popup_anchor = Some(anchor);
                 }
             }
-            None => completion.reset(),
+            None => app.tabs[idx].session.completion.reset(),
         }
-        app.tabs[idx].session.completion = completion;
     }
 
     if changed {
@@ -558,29 +1189,27 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
     if let Some(anchor) = popup_anchor {
         let p = app.palette.clone();
         let tab = &mut app.tabs[idx];
-        let mut completion = tab.session.completion.clone();
         let picked = crate::ui::completion::show(
             ui.ctx(),
             Id::new(("nexus_completion", rel.clone())),
             &p,
-            &mut completion,
+            &mut tab.session.completion,
             anchor,
         );
         if let Some(i) = picked {
-            if let Some(item) = completion.items.get(i).cloned() {
+            if let Some(item) = tab.session.completion.items.get(i).cloned() {
                 let (new_text, new_cursor) = completion::apply_completion(
                     &tab.session.working_text,
-                    completion.trigger_start,
-                    completion.cursor,
+                    tab.session.completion.trigger_start,
+                    tab.session.completion.cursor,
                     &item.insert,
                 );
                 tab.session.working_text = new_text;
-                completion.pending_cursor = Some(new_cursor);
-                completion.dismiss();
+                tab.session.completion.pending_cursor = Some(new_cursor);
+                tab.session.completion.dismiss();
                 completion_applied = true;
             }
         }
-        tab.session.completion = completion;
     }
 
     if completion_applied && !changed {
@@ -604,10 +1233,30 @@ fn reader_view(
     let blocks = app
         .reader_cache
         .blocks(rel, &app.tabs[idx].session.working_text);
+    let alignments = app.reader_cache.alignments().to_vec();
+    let highlight_line = {
+        let state = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<FindState>(find_id()).unwrap_or_default());
+        if state.open && !state.matches.is_empty() {
+            let current = state.current.min(state.matches.len() - 1);
+            Some(line_of_char_index(
+                &app.tabs[idx].session.working_text,
+                state.matches[current].0,
+            ))
+        } else {
+            None
+        }
+    };
     let rel = rel.to_string();
     let mut scrolled = false;
+    // A target line can fall in the middle of a block (e.g. a paragraph); jump
+    // to the last block that starts at or before it.
+    let jump_idx =
+        scroll_to.and_then(|target| blocks.iter().rposition(|(line_no, _)| *line_no <= target));
+    let mut block_positions: Vec<(usize, f32, f32)> = Vec::new();
 
-    ScrollArea::vertical()
+    let output = ScrollArea::vertical()
         .id_salt(Id::new(("nexus_reader", rel.clone())))
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -616,33 +1265,72 @@ fn reader_view(
             ui.horizontal(|ui| {
                 ui.add_space(14.0);
                 ui.vertical(|ui| {
-                    for (line_no, block) in blocks.iter() {
-                        let jumps_here = scroll_to == Some(*line_no) && !scrolled;
-                        if jumps_here {
+                    for (block_idx, (line_no, block)) in blocks.iter().enumerate() {
+                        if jump_idx == Some(block_idx) && !scrolled {
                             ui.scroll_to_cursor(Some(Align::Min));
                             scrolled = true;
                         }
-                        render_block(app, ui, p, &rel, *line_no, block);
+                        let y_start = ui.cursor().min.y;
+                        let next_line = blocks
+                            .get(block_idx + 1)
+                            .map(|(line, _)| *line)
+                            .unwrap_or(usize::MAX);
+                        let highlighted = highlight_line
+                            .map(|line| *line_no <= line && line < next_line)
+                            .unwrap_or(false);
+                        let mut render = |ui: &mut Ui| {
+                            render_block(app, ui, p, &rel, *line_no, block_idx, block, &alignments);
+                        };
+                        if highlighted {
+                            Frame::none()
+                                .fill(p.accent_soft.gamma_multiply(0.35))
+                                .rounding(Rounding::same(4.0))
+                                .show(ui, render);
+                        } else {
+                            render(ui);
+                        }
+                        block_positions.push((*line_no, y_start, ui.cursor().min.y));
                     }
                 });
             });
             ui.add_space(24.0);
         });
 
-    if scrolled {
-        if let Some(tab) = app.tabs.get_mut(idx) {
+    // Record which source lines are on screen so toggling to Edit mode can
+    // restore the same position. Scroll-area content coordinates start at
+    // `inner_rect.min - offset`, hence the conversion below.
+    let content_origin = output.inner_rect.min.y - output.state.offset.y;
+    let viewport_top = output.state.offset.y;
+    let viewport_bottom = viewport_top + output.inner_rect.height();
+    let first_visible = block_positions
+        .iter()
+        .find(|(_, _, end)| *end - content_origin > viewport_top + 1.0)
+        .map(|(line, _, _)| *line);
+    let last_visible = block_positions
+        .iter()
+        .rev()
+        .find(|(_, start, _)| *start - content_origin < viewport_bottom - 1.0)
+        .map(|(line, _, _)| *line);
+    if let Some(tab) = app.tabs.get_mut(idx) {
+        tab.session
+            .reader_sync
+            .update_viewport(first_visible, last_visible);
+        if scrolled {
             tab.scroll_to_line = None;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_block(
     app: &mut NexusApp,
     ui: &mut Ui,
     p: &Palette,
     rel: &str,
     line_no: usize,
+    block_idx: usize,
     block: &MdBlock,
+    alignments: &[Vec<TableAlignment>],
 ) {
     match block {
         MdBlock::Blank => {
@@ -658,7 +1346,7 @@ fn render_block(
                 _ => 13.5,
             };
             ui.add_space(if *level <= 2 { 8.0 } else { 4.0 });
-            let spans = markdown::parse_inline(text);
+            let spans = app.reader_cache.spans(text);
             render_inline(
                 app,
                 ui,
@@ -676,7 +1364,7 @@ fn render_block(
             }
         }
         MdBlock::Paragraph(lines) => {
-            let joined = lines.join(" ");
+            let joined = markdown::join_paragraph_lines(lines);
             // Check if this paragraph is a task item
             let trimmed = joined.trim_start();
             let is_task = trimmed.starts_with("- [ ] ")
@@ -687,9 +1375,9 @@ fn render_block(
                 || trimmed.starts_with("* [X] ");
 
             let spans = if is_task {
-                markdown::parse_task_inline(&joined)
+                app.reader_cache.task_spans(&joined)
             } else {
-                markdown::parse_inline(&joined)
+                app.reader_cache.spans(&joined)
             };
             render_inline(
                 app,
@@ -718,13 +1406,21 @@ fn render_block(
                 .inner_margin(Margin::symmetric(12.0, 10.0))
                 .show(ui, |ui| {
                     ui.set_max_width(ui.available_width());
-                    if let Some(lang) = title {
-                        ui.label(
-                            RichText::new(lang)
-                                .font(theme::font(10.0, theme::mono()))
-                                .color(p.faint),
-                        );
-                    }
+                    ui.horizontal(|ui| {
+                        if let Some(lang) = title {
+                            ui.label(
+                                RichText::new(lang)
+                                    .font(theme::font(10.0, theme::mono()))
+                                    .color(p.faint),
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::ghost_button(ui, "Copiar", p, true).clicked() {
+                                let text = markdown::code_block_text(lines);
+                                ui.output_mut(|o| o.copied_text = text);
+                            }
+                        });
+                    });
                     ScrollArea::vertical()
                         .max_height(320.0)
                         .auto_shrink([false, false])
@@ -742,7 +1438,7 @@ fn render_block(
         }
         MdBlock::Quote { lines, .. } => {
             for quote_line in lines {
-                let spans = markdown::parse_inline(quote_line);
+                let spans = app.reader_cache.spans(quote_line);
                 ui.horizontal(|ui| {
                     let height = 18.0;
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(3.0, height), Sense::hover());
@@ -784,7 +1480,7 @@ fn render_block(
                         if cb.changed() && checked != *done {
                             app.toggle_task_any(rel, line_no);
                         }
-                        let spans = markdown::parse_inline(text);
+                        let spans = app.reader_cache.spans(text);
                         render_inline(
                             app,
                             ui,
@@ -805,7 +1501,7 @@ fn render_block(
                             p.accent.gamma_multiply(0.8),
                         );
                         ui.add_space(10.0);
-                        let spans = markdown::parse_inline(text);
+                        let spans = app.reader_cache.spans(text);
                         render_inline(
                             app,
                             ui,
@@ -835,7 +1531,7 @@ fn render_block(
                         .color(p.accent),
                 );
                 ui.add_space(2.0);
-                let spans = markdown::parse_inline(text);
+                let spans = app.reader_cache.spans(text);
                 render_inline(
                     app,
                     ui,
@@ -852,13 +1548,14 @@ fn render_block(
         }
         MdBlock::Table { header, rows } => {
             let id = Id::new(("nexus_table", line_no));
+            let table_alignments = alignments.get(block_idx);
             egui::Grid::new(id)
                 .striped(true)
                 .spacing([16.0, 5.0])
                 .show(ui, |ui| {
-                    for cell in header {
-                        let spans = markdown::parse_inline(cell);
-                        render_inline(
+                    for (column, cell) in header.iter().enumerate() {
+                        let spans = app.reader_cache.spans(cell);
+                        render_inline_aligned(
                             app,
                             ui,
                             p,
@@ -869,13 +1566,14 @@ fn render_block(
                                 family: theme::proportional(),
                                 heading: false,
                             },
+                            table_alignment_align(table_alignments, column),
                         );
                     }
                     ui.end_row();
                     for row in rows {
-                        for cell in row {
-                            let spans = markdown::parse_inline(cell);
-                            render_inline(
+                        for (column, cell) in row.iter().enumerate() {
+                            let spans = app.reader_cache.spans(cell);
+                            render_inline_aligned(
                                 app,
                                 ui,
                                 p,
@@ -886,6 +1584,7 @@ fn render_block(
                                     family: theme::proportional(),
                                     heading: false,
                                 },
+                                table_alignment_align(table_alignments, column),
                             );
                         }
                         ui.end_row();
@@ -944,6 +1643,14 @@ struct TextStyle {
     heading: bool,
 }
 
+fn table_alignment_align(alignments: Option<&Vec<TableAlignment>>, column: usize) -> Align {
+    match alignments.and_then(|row| row.get(column)) {
+        Some(TableAlignment::Center) => Align::Center,
+        Some(TableAlignment::Right) => Align::Max,
+        _ => Align::Min,
+    }
+}
+
 fn render_inline(
     app: &mut NexusApp,
     ui: &mut Ui,
@@ -952,7 +1659,23 @@ fn render_inline(
     spans: &[markdown::InlineSpan],
     style: TextStyle,
 ) {
-    ui.horizontal_wrapped(|ui| {
+    render_inline_aligned(app, ui, p, rel, spans, style, Align::Min);
+}
+
+/// Same as `render_inline`, with main-axis alignment (used by table columns).
+fn render_inline_aligned(
+    app: &mut NexusApp,
+    ui: &mut Ui,
+    p: &Palette,
+    rel: &str,
+    spans: &[markdown::InlineSpan],
+    style: TextStyle,
+    align: Align,
+) {
+    let layout = Layout::left_to_right(Align::Center)
+        .with_main_wrap(true)
+        .with_main_align(align);
+    ui.with_layout(layout, |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.spacing_mut().item_spacing.y = 0.0;
         for span in spans {
@@ -1155,7 +1878,10 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{char_index_of_line, resolve_in};
+    use super::{
+        char_index_of_line, char_range_of_line, correct_char_map, find_matches, gutter_rows,
+        line_of_char_index, resolve_in, wrap_selection,
+    };
     use std::fs;
 
     fn fixture(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -1213,5 +1939,87 @@ mod tests {
     fn line_indices_are_chars_not_bytes() {
         let text = "áé\ní";
         assert_eq!(char_index_of_line(text, 1), Some(3));
+    }
+
+    #[test]
+    fn char_ranges_count_characters_with_accents() {
+        let text = "áé\ní\nx";
+        // Ranges include the newline, matching EditorReaderSync's convention.
+        assert_eq!(char_range_of_line(text, 0), Some(0..3));
+        assert_eq!(char_range_of_line(text, 1), Some(3..5));
+        assert_eq!(char_range_of_line(text, 2), Some(5..6));
+        assert_eq!(char_range_of_line(text, 3), None);
+        // A byte-based helper would report 6 for line 1.
+        assert_ne!(char_range_of_line(text, 1).unwrap().start, 6);
+    }
+
+    #[test]
+    fn sync_map_uses_character_offsets() {
+        let text = "áé\ní\nx";
+        let map = correct_char_map(text);
+        assert_eq!(map.len(), 3);
+        assert_eq!(map[0].char_range, 0..3);
+        assert_eq!(map[1].char_range, 3..5);
+        assert_eq!(map[2].char_range, 5..6);
+        assert_eq!(map[1].line_no, 1);
+        assert_eq!(line_of_char_index(text, 3), 1);
+        assert_eq!(line_of_char_index(text, 5), 2);
+    }
+
+    #[test]
+    fn find_matches_reports_character_ranges() {
+        let text = "Ávila café\nmaçã café";
+        assert_eq!(find_matches(text, "café", false), vec![(6, 10), (16, 20)]);
+        assert_eq!(find_matches(text, "Ávila", true), vec![(0, 5)]);
+        assert!(find_matches(text, "ÁVILA", true).is_empty());
+        assert_eq!(find_matches(text, "ÁVILA", false), vec![(0, 5)]);
+        assert_eq!(line_of_char_index(text, 16), 1);
+    }
+
+    #[test]
+    fn wrap_selection_with_empty_cursor_selects_the_inserted_slot() {
+        let (text, range) = wrap_selection("Olá mundo", 4..4, "**", "**");
+        assert_eq!(text, "Olá ****mundo");
+        assert_eq!(range, 6..6);
+        assert_eq!(&text[6..6], "");
+    }
+
+    #[test]
+    fn wrap_selection_preserves_a_multiline_selection() {
+        let (text, range) = wrap_selection("linha um\nlinha dois\n", 0..19, "**", "**");
+        assert_eq!(text, "**linha um\nlinha dois**\n");
+        assert_eq!(range, 2..21);
+        assert_eq!(&text[2..21], "linha um\nlinha dois");
+    }
+
+    #[test]
+    fn wrap_selection_counts_accented_characters_not_bytes() {
+        // "Ávila é aquí" has twelve characters but fourteen bytes.
+        let (text, range) = wrap_selection("Ávila é aquí", 8..11, "[", "]()");
+        assert_eq!(text, "Ávila é [aqu]()í");
+        assert_eq!(range, 9..12);
+        assert_eq!(
+            text.chars()
+                .skip(range.start)
+                .take(range.end - range.start)
+                .collect::<String>(),
+            "aqu"
+        );
+    }
+
+    #[test]
+    fn gutter_rows_skip_wrapped_continuations_and_number_trailing_empty_row() {
+        // (row min y, row height, ends_with_newline). Line 2 occupies two
+        // visual rows: only the first one carries the number.
+        let rows = [
+            (0.0, 18.0, true),   // source line 1
+            (18.0, 18.0, false), // first visual row of source line 2
+            (36.0, 18.0, true),  // wrapped continuation of line 2
+            (54.0, 18.0, false), // trailing empty row after the final newline
+        ];
+        assert_eq!(
+            gutter_rows(&rows, 100.0),
+            vec![(1, 100.0, 18.0), (2, 118.0, 18.0), (3, 154.0, 18.0)]
+        );
     }
 }

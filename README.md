@@ -1,16 +1,20 @@
 # NEXUS
 
 Sistema de conhecimento pessoal local-first: as notas são arquivos Markdown
-comuns em uma pasta do seu computador, sem banco de dados e sem nuvem.
+comuns em uma pasta do seu computador, sem nuvem. Um índice SQLite/FTS5 local
+(`<vault>/.nexus/index.sqlite`) acelera busca e links; a fonte da verdade
+continuam sendo os arquivos Markdown.
 
 - `app/` — workspace Cargo do aplicativo desktop em Rust + egui/eframe:
   - `crates/nexus-core` — domínio puro (parser Markdown, relógio, tipos de tema); sem egui, sem SQLite.
   - `crates/nexus-storage` — persistência (vault Markdown, índice, fila de salvamento, configurações).
   - `crates/nexus-ui` — interface egui/eframe, binário `nexus`.
 - `PRODUCT.md`, `PRD.md`, `REDESIGN_PLAN.md` — produto, requisitos e plano de
-  redesenho. **Atenção:** esses documentos descrevem a visão de produto
-  (Tauri + React + SQLite/FTS5), não a implementação atual. O app hoje é egui
-  puro, com índice em memória e configuração em JSON.
+  redesenho. **Atenção:** Tauri e React nesses documentos são visão de longo
+  prazo, não a implementação atual. O app hoje é egui
+  puro, com índice derivado em memória espelhado em SQLite/FTS5
+  (`<vault>/.nexus/index.sqlite`) e snapshot JSON de recuperação
+  (`<vault>/.nexus/index.json`). Configuração em JSON.
 
 ## Requisitos
 

@@ -3,10 +3,20 @@ use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::ui::{search, widgets};
 use egui::{
-    pos2, Align2, Color32, Context, Frame, Id, Key, Margin, Order, RichText, Rounding, ScrollArea,
-    Sense, Stroke, Ui, Vec2,
+    pos2, Align2, Color32, Context, Frame, Id, Key, Margin, Modifiers, Order, RichText, Rounding,
+    ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use nexus_storage::vault::TreeNode;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Instant;
+
+const TREE_ROWS_ID: &str = "nexus.sidebar.tree_rows.v1";
+const TAG_ROWS_ID: &str = "nexus.sidebar.tag_rows.v1";
+const TASK_ROWS_ID: &str = "nexus.sidebar.task_rows.v1";
+/// Must match the height allocated by `tree_row`; `show_rows` adds the ui's
+/// vertical item spacing on top of this to get the row pitch.
+const TREE_ROW_HEIGHT: f32 = 32.0;
 
 pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     match app.sidebar {
@@ -17,6 +27,144 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
         Sidebar::Today => today_panel(app, ui),
         Sidebar::Tasks => tasks_panel(app, ui),
     }
+}
+
+// ------------------------------------------------------------------ tree cache
+
+/// Cheap, allocation-free signature of the tree. Hashing every visible node is
+/// still far cheaper than cloning the tree and laying out every row each frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TreeRevision {
+    root: String,
+    note_count: usize,
+    tree_len: usize,
+    tree_sig: u64,
+    expanded_sig: u64,
+    selected_dir: String,
+}
+
+#[derive(Clone)]
+struct TreeCache {
+    revision: TreeRevision,
+    rows: Arc<Vec<TreeRowData>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TreeRowData {
+    rel: String,
+    name: String,
+    depth: usize,
+    is_dir: bool,
+}
+
+/// A borrowed view of a tree node while flattening.
+#[derive(Clone, Copy)]
+struct FlatRow<'a> {
+    node: &'a TreeNode,
+    depth: usize,
+}
+
+fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash = hash
+            .wrapping_mul(0x1000_0000_01b3)
+            .wrapping_add(u64::from(*byte));
+    }
+    *hash = hash.wrapping_mul(0x1000_0000_01b3).wrapping_add(0xff);
+}
+
+fn tree_signature(nodes: &[TreeNode]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for node in nodes {
+        hash_bytes(&mut hash, node.rel.as_bytes());
+        hash_bytes(&mut hash, node.name.as_bytes());
+        hash ^= u64::from(node.is_dir);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+        hash ^= tree_signature(&node.children);
+    }
+    hash
+}
+
+/// Order-independent: a swapped expansion (collapse A, expand B) must change
+/// the signature even though the set length stays the same.
+fn expanded_signature(expanded: &HashSet<String>) -> u64 {
+    let mut acc = 0u64;
+    for rel in expanded {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        hash_bytes(&mut hash, rel.as_bytes());
+        acc = acc.wrapping_add(hash);
+    }
+    acc
+}
+
+/// Flattens only the nodes that are actually visible. Pure function so the
+/// traversal order can be tested without an egui context.
+fn flatten_tree<'a>(
+    nodes: &'a [TreeNode],
+    expanded: &HashSet<String>,
+    depth: usize,
+    out: &mut Vec<FlatRow<'a>>,
+) {
+    for node in nodes {
+        out.push(FlatRow { node, depth });
+        if node.is_dir && expanded.contains(&node.rel) {
+            flatten_tree(&node.children, expanded, depth + 1, out);
+        }
+    }
+}
+
+fn tree_revision(app: &NexusApp) -> Option<TreeRevision> {
+    let vault = app.vault.as_ref()?;
+    Some(TreeRevision {
+        root: vault.root.to_string_lossy().into_owned(),
+        note_count: vault.notes.len(),
+        tree_len: vault.tree.len(),
+        tree_sig: tree_signature(&vault.tree),
+        expanded_sig: expanded_signature(&app.expanded),
+        selected_dir: app.selected_dir.clone(),
+    })
+}
+
+/// Borrows the vault tree; only owned row descriptions are stored in the cache.
+fn collect_tree_rows(app: &NexusApp) -> Vec<TreeRowData> {
+    let Some(vault) = app.vault.as_ref() else {
+        return Vec::new();
+    };
+    let mut flat = Vec::new();
+    flatten_tree(&vault.tree, &app.expanded, 0, &mut flat);
+    flat.into_iter()
+        .map(|row| TreeRowData {
+            rel: row.node.rel.clone(),
+            name: row.node.name.clone(),
+            depth: row.depth,
+            is_dir: row.node.is_dir,
+        })
+        .collect()
+}
+
+/// Returns a cheaply-clonable handle to the cached rows. Rebuilds only when the
+/// revision changes; the `Arc` is cloned, never the row vector itself.
+fn tree_rows(app: &NexusApp, ui: &Ui) -> Arc<Vec<TreeRowData>> {
+    let Some(revision) = tree_revision(app) else {
+        return Arc::new(Vec::new());
+    };
+    let id = Id::new(TREE_ROWS_ID);
+    ui.memory_mut(|m| {
+        if let Some(cache) = m.data.get_temp::<TreeCache>(id) {
+            if cache.revision == revision {
+                return Arc::clone(&cache.rows);
+            }
+        }
+        let rows = Arc::new(collect_tree_rows(app));
+        m.data.insert_temp(
+            id,
+            TreeCache {
+                revision,
+                rows: Arc::clone(&rows),
+            },
+        );
+        rows
+    })
 }
 
 fn panel_header(app: &mut NexusApp, ui: &mut Ui, title: &str, p: &Palette) {
@@ -41,105 +189,149 @@ fn panel_header(app: &mut NexusApp, ui: &mut Ui, title: &str, p: &Palette) {
 
 fn files_panel(app: &mut NexusApp, ui: &mut Ui) {
     let p = app.palette.clone();
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            panel_header(app, ui, "ARQUIVOS", &p);
+    panel_header(app, ui, "ARQUIVOS", &p);
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-                if let Some(resp) = widgets::ghost_button_group(
-                    ui,
-                    &[
-                        (Icon::Plus, "Nova nota", "Ctrl+N"),
-                        (Icon::FolderOpen, "Nova pasta", ""),
-                        (Icon::Clock, "Nota de hoje", "Ctrl+Shift+D"),
-                        (Icon::Refresh, "Reindexar", "Ctrl+Shift+R"),
-                    ],
-                    &p,
-                ) {
-                    if resp.clicked() {
-                        let idx = ui.memory_mut(|m| {
-                            m.data
-                                .get_temp(Id::new("ghost_btn_idx"))
-                                .unwrap_or_default()
-                        });
-                        match idx {
-                            0 => app.run_command(Command::NewNote),
-                            1 => app.run_command(Command::NewFolder),
-                            2 => app.run_command(Command::DailyNote),
-                            3 => app.run_command(Command::Reindex),
-                            _ => {}
-                        }
-                    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+        let actions = [
+            (Icon::Plus, "Nova nota", "Ctrl+N"),
+            (Icon::FolderOpen, "Nova pasta", ""),
+            (Icon::Clock, "Nota de hoje", "Ctrl+Shift+D"),
+            (Icon::Refresh, "Reindexar", "Ctrl+Shift+R"),
+        ];
+        if let Some(resp) = widgets::ghost_button_group(ui, &actions, &p) {
+            if resp.clicked() {
+                let idx = widgets::ghost_button_group_index(ui, &actions);
+                match idx {
+                    0 => app.run_command(Command::NewNote),
+                    1 => app.run_command(Command::NewFolder),
+                    2 => app.run_command(Command::DailyNote),
+                    3 => app.run_command(Command::Reindex),
+                    _ => {}
                 }
-            });
-            ui.add_space(10.0);
-
-            let tree = app
-                .vault
-                .as_ref()
-                .map(|v| v.tree.clone())
-                .unwrap_or_default();
-            if tree.is_empty() {
-                if let Some(_action) = widgets::empty_state(
-                    ui,
-                    Icon::File,
-                    "Vazio",
-                    "Crie sua primeira nota para começar",
-                    Some("+ Nova nota"),
-                    &p,
-                ) {
-                    app.run_command(Command::NewNote);
-                }
-                return;
             }
-            tree_rows(app, ui, &tree, 0, &p);
-        });
-}
+        }
+    });
+    ui.add_space(10.0);
 
-fn tree_rows(app: &mut NexusApp, ui: &mut Ui, nodes: &[TreeNode], depth: usize, p: &Palette) {
-    for node in nodes {
-        let active = !node.is_dir
-            && app
-                .active
-                .and_then(|i| app.tabs.get(i))
-                .map(|t| t.rel == node.rel)
-                .unwrap_or(false);
-        let resp = tree_row(TreeRowArgs {
+    let rows = tree_rows(app, ui);
+    if rows.is_empty() {
+        if let Some(_action) = widgets::empty_state(
             ui,
-            depth,
-            name: &node.name,
-            is_dir: node.is_dir,
-            expanded: app.expanded.contains(&node.rel),
-            active,
-            p,
+            Icon::File,
+            "Vazio",
+            "Crie sua primeira nota para começar",
+            Some("+ Nova nota"),
+            &p,
+        ) {
+            app.run_command(Command::NewNote);
+        }
+        return;
+    }
+
+    let nav = widgets::ListNav::new("nexus.sidebar.tree");
+    let (selected, activate) = nav.handle(ui, rows.len());
+    let focused = nav.focused(ui);
+
+    // Left/Right fold the focused folder. Up/Down/Home/End/Enter/Space are
+    // already consumed by the shared navigation helper.
+    let mut fold: Option<bool> = None;
+    if focused {
+        ui.input_mut(|input| {
+            if input.consume_key(Modifiers::NONE, Key::ArrowRight) {
+                fold = Some(true);
+            } else if input.consume_key(Modifiers::NONE, Key::ArrowLeft) {
+                fold = Some(false);
+            }
         });
-        if node.is_dir {
-            if resp.clicked() {
-                app.selected_dir = node.rel.clone();
-                if app.expanded.contains(&node.rel) {
-                    app.expanded.remove(&node.rel);
+    }
+    if let Some(expand) = fold {
+        if let Some(row) = rows.get(selected) {
+            if row.is_dir {
+                app.selected_dir = row.rel.clone();
+                if expand {
+                    app.expanded.insert(row.rel.clone());
                 } else {
-                    app.expanded.insert(node.rel.clone());
+                    app.expanded.remove(&row.rel);
                 }
-            }
-            if resp.secondary_clicked() {
-                app.selected_dir = node.rel.clone();
-                app.context_menu = Some((node.rel.clone(), true));
-            }
-            if app.expanded.contains(&node.rel) {
-                tree_rows(app, ui, &node.children, depth + 1, p);
-            }
-        } else {
-            if resp.clicked() {
-                app.open_note(&node.rel);
-            }
-            if resp.secondary_clicked() {
-                app.context_menu = Some((node.rel.clone(), false));
             }
         }
     }
+    if activate {
+        if let Some(row) = rows.get(selected) {
+            if row.is_dir {
+                app.selected_dir = row.rel.clone();
+                if app.expanded.contains(&row.rel) {
+                    app.expanded.remove(&row.rel);
+                } else {
+                    app.expanded.insert(row.rel.clone());
+                }
+            } else {
+                app.open_note(&row.rel);
+            }
+        }
+    }
+
+    if focused {
+        // `show_rows` allocates only visible rows, so the selected row may not
+        // have a rect yet. Scroll using its virtual position instead.
+        let pitch = TREE_ROW_HEIGHT + ui.spacing().item_spacing.y;
+        // `show_rows` starts its content at the cursor, not at the panel top.
+        let content_top = ui.cursor().min.y;
+        nav.ensure_visible_virtual(ui, selected, content_top, pitch, TREE_ROW_HEIGHT);
+    }
+
+    // `show_rows` lays out only the rows intersecting the viewport. The cache
+    // holds every visible row, but widgets are allocated for a handful of them.
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show_rows(ui, TREE_ROW_HEIGHT, rows.len(), |ui, range| {
+            for i in range {
+                let row = &rows[i];
+                let active = !row.is_dir
+                    && app
+                        .active
+                        .and_then(|i| app.tabs.get(i))
+                        .map(|t| t.rel == row.rel)
+                        .unwrap_or(false);
+                let expanded = app.expanded.contains(&row.rel);
+                let resp = tree_row(TreeRowArgs {
+                    ui,
+                    depth: row.depth,
+                    name: &row.name,
+                    is_dir: row.is_dir,
+                    expanded,
+                    active,
+                    focused: focused && i == selected,
+                    p: &p,
+                });
+                if row.is_dir {
+                    if resp.clicked() {
+                        nav.select(ui, i);
+                        app.selected_dir = row.rel.clone();
+                        if app.expanded.contains(&row.rel) {
+                            app.expanded.remove(&row.rel);
+                        } else {
+                            app.expanded.insert(row.rel.clone());
+                        }
+                    }
+                    if resp.secondary_clicked() {
+                        nav.select(ui, i);
+                        app.selected_dir = row.rel.clone();
+                        app.context_menu = Some((row.rel.clone(), true));
+                    }
+                } else {
+                    if resp.clicked() {
+                        nav.select(ui, i);
+                        app.open_note(&row.rel);
+                    }
+                    if resp.secondary_clicked() {
+                        nav.select(ui, i);
+                        app.context_menu = Some((row.rel.clone(), false));
+                    }
+                }
+            }
+        });
 }
 
 struct TreeRowArgs<'a> {
@@ -149,6 +341,7 @@ struct TreeRowArgs<'a> {
     is_dir: bool,
     expanded: bool,
     active: bool,
+    focused: bool,
     p: &'a Palette,
 }
 
@@ -160,6 +353,7 @@ fn tree_row(args: TreeRowArgs<'_>) -> egui::Response {
         is_dir,
         expanded,
         active,
+        focused,
         p,
     } = args;
     let height = 32.0;
@@ -174,13 +368,17 @@ fn tree_row(args: TreeRowArgs<'_>) -> egui::Response {
         Color32::TRANSPARENT
     };
 
+    let rounding = if depth == 0 {
+        Rounding::same(6.0)
+    } else {
+        Rounding::same(4.0)
+    };
     if fill != Color32::TRANSPARENT {
-        let rounding = if depth == 0 {
-            Rounding::same(6.0)
-        } else {
-            Rounding::same(4.0)
-        };
         ui.painter().rect_filled(rect.shrink(4.0), rounding, fill);
+    }
+    if focused {
+        ui.painter()
+            .rect_stroke(rect.shrink(4.0), rounding, Stroke::new(1.5_f32, p.accent));
     }
 
     let x0 = rect.left() + 8.0 + depth as f32 * 16.0;
@@ -255,40 +453,127 @@ fn favorites_panel(app: &mut NexusApp, ui: &mut Ui) {
                 );
                 return;
             }
-            for rel in app.favorites.clone() {
+            let nav = widgets::ListNav::new("nexus.sidebar.favorites");
+            let (selected, activate) = nav.handle(ui, app.favorites.len());
+            let focused = nav.focused(ui);
+
+            // Defer mutations so we can iterate the favorites by reference
+            // instead of cloning the whole vector every frame.
+            let mut to_open: Option<String> = None;
+            let mut to_unfavorite: Option<String> = None;
+            for (i, rel) in app.favorites.iter().enumerate() {
                 let active = app
                     .active
                     .and_then(|i| app.tabs.get(i))
-                    .map(|t| t.rel == rel)
+                    .map(|t| t.rel == *rel)
                     .unwrap_or(false);
-                let title = widgets::note_title(&rel);
-                let (row, star) = widgets::list_row_trailing(
+                let title = widgets::note_title(rel);
+                let (row, star) = widgets::list_row_trailing_focused(
                     ui,
                     &title,
-                    Some(&rel),
+                    Some(rel),
                     active,
+                    focused && i == selected,
                     Icon::StarFilled,
                     &p,
                 );
                 if row.clicked() {
-                    app.open_note(&rel);
+                    nav.select(ui, i);
+                    to_open = Some(rel.clone());
                 }
                 if star.clicked() {
-                    app.toggle_favorite(&rel);
+                    nav.select(ui, i);
+                    to_unfavorite = Some(rel.clone());
                 }
+                if focused && i == selected {
+                    ui.scroll_to_rect(row.rect, None);
+                }
+            }
+            if activate {
+                if let Some(rel) = app.favorites.get(selected) {
+                    to_open = Some(rel.clone());
+                }
+            }
+            if let Some(rel) = to_open {
+                app.open_note(&rel);
+            }
+            if let Some(rel) = to_unfavorite {
+                app.toggle_favorite(&rel);
             }
         });
 }
 
 // ------------------------------------------------------------------ tags
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TagRevision {
+    index_ptr: usize,
+    dirty: Option<Instant>,
+    entries_len: usize,
+}
+
+#[derive(Clone)]
+struct TagCache {
+    revision: TagRevision,
+    rows: Arc<Vec<TagRow>>,
+}
+
+/// Pre-formatted row; `all_tags()` and the per-tag allocations run only when
+/// the index revision changes.
+struct TagRow {
+    tag: String,
+    label: String,
+    count_label: String,
+}
+
+fn tag_revision(app: &NexusApp) -> Option<TagRevision> {
+    let index = app.index.as_ref()?;
+    Some(TagRevision {
+        index_ptr: index as *const _ as usize,
+        dirty: index.index_dirty_at,
+        entries_len: index.entries.len(),
+    })
+}
+
+fn tag_rows(app: &NexusApp, ui: &Ui) -> Arc<Vec<TagRow>> {
+    let Some(revision) = tag_revision(app) else {
+        return Arc::new(Vec::new());
+    };
+    let id = Id::new(TAG_ROWS_ID);
+    ui.memory_mut(|m| {
+        if let Some(cache) = m.data.get_temp::<TagCache>(id) {
+            if cache.revision == revision {
+                return Arc::clone(&cache.rows);
+            }
+        }
+        let tags = app.index.as_ref().map(|i| i.all_tags()).unwrap_or_default();
+        let rows: Vec<TagRow> = tags
+            .into_iter()
+            .map(|(tag, count)| TagRow {
+                label: format!("#{tag}"),
+                count_label: format!("{count} nota(s)"),
+                tag,
+            })
+            .collect();
+        let rows = Arc::new(rows);
+        m.data.insert_temp(
+            id,
+            TagCache {
+                revision,
+                rows: Arc::clone(&rows),
+            },
+        );
+        rows
+    })
+}
+
 fn tags_panel(app: &mut NexusApp, ui: &mut Ui) {
     let p = app.palette.clone();
+    let rows = tag_rows(app, ui);
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             panel_header(app, ui, "Tags", &p);
-            let tags = app.index.as_ref().map(|i| i.all_tags()).unwrap_or_default();
             if app.index.is_none() {
                 ui.label(
                     RichText::new("Indexando o vault…")
@@ -297,7 +582,7 @@ fn tags_panel(app: &mut NexusApp, ui: &mut Ui) {
                 );
                 return;
             }
-            if tags.is_empty() {
+            if rows.is_empty() {
                 ui.label(
                     RichText::new(
                         "Sem tags ainda. Escreva #assunto numa nota ou tags no cabeçalho YAML.",
@@ -307,19 +592,37 @@ fn tags_panel(app: &mut NexusApp, ui: &mut Ui) {
                 );
                 return;
             }
-            for (tag, count) in tags {
-                let row = widgets::list_row(
+            let nav = widgets::ListNav::new("nexus.sidebar.tags");
+            let (selected, activate) = nav.handle(ui, rows.len());
+            let focused = nav.focused(ui);
+
+            let mut pending_tag: Option<String> = None;
+            for (i, row) in rows.iter().enumerate() {
+                let resp = widgets::list_row_focused(
                     ui,
-                    &format!("#{tag}"),
-                    Some(&format!("{count} nota(s)")),
+                    &row.label,
+                    Some(&row.count_label),
                     false,
+                    focused && i == selected,
                     &p,
                 );
-                if row.clicked() {
-                    app.sidebar = Sidebar::Search;
-                    app.note_search_query(&format!("#{tag}"));
-                    app.search_focus = true;
+                if resp.clicked() {
+                    nav.select(ui, i);
+                    pending_tag = Some(row.tag.clone());
                 }
+                if focused && i == selected {
+                    ui.scroll_to_rect(resp.rect, None);
+                }
+            }
+            if activate {
+                if let Some(row) = rows.get(selected) {
+                    pending_tag = Some(row.tag.clone());
+                }
+            }
+            if let Some(tag) = pending_tag {
+                app.sidebar = Sidebar::Search;
+                app.note_search_query(&format!("#{tag}"));
+                app.search_focus = true;
             }
         });
 }
@@ -345,32 +648,114 @@ fn today_panel(app: &mut NexusApp, ui: &mut Ui) {
             ui.add_space(14.0);
             widgets::section_label(ui, "Recentes", &p);
             ui.add_space(4.0);
-            let recents: Vec<String> = app.recent_notes.iter().take(8).cloned().collect();
-            if recents.is_empty() {
+            if app.recent_notes.is_empty() {
                 ui.label(
                     RichText::new("As notas abertas aparecem aqui.")
                         .font(theme::font(12.0, theme::proportional()))
                         .color(p.muted),
                 );
             }
-            for rel in recents {
+            let items = app.recent_notes.len().min(8);
+            let nav = widgets::ListNav::new("nexus.sidebar.today.recents");
+            let (selected, activate) = nav.handle(ui, items);
+            let focused = nav.focused(ui);
+
+            // Iterate by reference; defer the mutation until after the loop.
+            let mut to_open: Option<String> = None;
+            for (i, rel) in app.recent_notes.iter().take(8).enumerate() {
                 let active = app
                     .active
                     .and_then(|i| app.tabs.get(i))
-                    .map(|t| t.rel == rel)
+                    .map(|t| t.rel == *rel)
                     .unwrap_or(false);
-                let row = widgets::list_row(ui, &widgets::note_title(&rel), Some(&rel), active, &p);
+                let row = widgets::list_row_focused(
+                    ui,
+                    &widgets::note_title(rel),
+                    Some(rel),
+                    active,
+                    focused && i == selected,
+                    &p,
+                );
                 if row.clicked() {
-                    app.open_note(&rel);
+                    nav.select(ui, i);
+                    to_open = Some(rel.clone());
                 }
+                if focused && i == selected {
+                    ui.scroll_to_rect(row.rect, None);
+                }
+            }
+            if activate {
+                if let Some(rel) = app.recent_notes.get(selected) {
+                    to_open = Some(rel.clone());
+                }
+            }
+            if let Some(rel) = to_open {
+                app.open_note(&rel);
             }
         });
 }
 
 // ------------------------------------------------------------------ tasks
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TaskRevision {
+    stamp: Option<Instant>,
+    len: usize,
+}
+
+#[derive(Clone)]
+struct TaskCache {
+    revision: TaskRevision,
+    rows: Arc<Vec<TaskRow>>,
+}
+
+struct TaskRow {
+    rel: String,
+    line: usize,
+    done: bool,
+    text: String,
+    /// Pre-formatted "em {note_title}" secondary label.
+    secondary: String,
+}
+
+fn task_rows(app: &NexusApp, ui: &Ui) -> Arc<Vec<TaskRow>> {
+    let revision = TaskRevision {
+        stamp: app.tasks_stamp,
+        len: app.tasks.len(),
+    };
+    let id = Id::new(TASK_ROWS_ID);
+    ui.memory_mut(|m| {
+        if let Some(cache) = m.data.get_temp::<TaskCache>(id) {
+            if cache.revision == revision {
+                return Arc::clone(&cache.rows);
+            }
+        }
+        let rows: Vec<TaskRow> = app
+            .tasks
+            .iter()
+            .map(|task| TaskRow {
+                rel: task.rel.clone(),
+                line: task.line,
+                done: task.done,
+                text: task.text.clone(),
+                secondary: format!("em {}", task.note_title),
+            })
+            .collect();
+        let rows = Arc::new(rows);
+        m.data.insert_temp(
+            id,
+            TaskCache {
+                revision,
+                rows: Arc::clone(&rows),
+            },
+        );
+        rows
+    })
+}
+
 fn tasks_panel(app: &mut NexusApp, ui: &mut Ui) {
     let p = app.palette.clone();
+    let rows = task_rows(app, ui);
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -401,8 +786,8 @@ fn tasks_panel(app: &mut NexusApp, ui: &mut Ui) {
             }
             ui.add_space(4.0);
 
-            let total = app.tasks.len();
-            let done_count = app.tasks.iter().filter(|t| t.done).count();
+            let total = rows.len();
+            let done_count = rows.iter().filter(|t| t.done).count();
             ui.label(
                 RichText::new(format!("{done_count} de {total} concluídas"))
                     .font(theme::font(10.5, theme::proportional()))
@@ -410,10 +795,23 @@ fn tasks_panel(app: &mut NexusApp, ui: &mut Ui) {
             );
             ui.add_space(6.0);
 
-            for task in app.tasks.clone() {
-                if task.done && !app.tasks_show_done {
-                    continue;
-                }
+            // Only tasks actually on screen are selectable.
+            let visible: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, task)| app.tasks_show_done || !task.done)
+                .map(|(i, _)| i)
+                .collect();
+            let nav = widgets::ListNav::new("nexus.sidebar.tasks");
+            let (selected, activate) = nav.handle(ui, visible.len());
+            let focused = nav.focused(ui);
+
+            // Row data is cached; mutations are applied after the render pass
+            // so the rows can be borrowed instead of cloned every frame.
+            let mut toggle: Option<(String, usize)> = None;
+            let mut open: Option<(String, usize)> = None;
+            for (slot, &idx) in visible.iter().enumerate() {
+                let task = &rows[idx];
                 let width = ui.available_width();
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
                 let fill = if resp.hovered() {
@@ -424,6 +822,14 @@ fn tasks_panel(app: &mut NexusApp, ui: &mut Ui) {
                 if fill != Color32::TRANSPARENT {
                     ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
                 }
+                if focused && slot == selected {
+                    ui.painter().rect_stroke(
+                        rect.shrink(1.0),
+                        Rounding::same(6.0),
+                        Stroke::new(1.5_f32, p.accent),
+                    );
+                    ui.scroll_to_rect(rect, None);
+                }
                 let cb_rect = egui::Rect::from_min_size(
                     pos2(rect.left() + 10.0, rect.center().y - 8.0),
                     Vec2::splat(16.0),
@@ -431,7 +837,8 @@ fn tasks_panel(app: &mut NexusApp, ui: &mut Ui) {
                 let mut checked = task.done;
                 let cb = ui.put(cb_rect, egui::Checkbox::new(&mut checked, ""));
                 if cb.changed() && checked != task.done {
-                    app.toggle_task_any(&task.rel, task.line);
+                    nav.select(ui, slot);
+                    toggle = Some((task.rel.clone(), task.line));
                 }
                 let color = if task.done { p.faint } else { p.text };
                 ui.painter().text(
@@ -448,13 +855,26 @@ fn tasks_panel(app: &mut NexusApp, ui: &mut Ui) {
                 ui.painter().text(
                     pos2(rect.left() + 34.0, rect.top() + 25.0),
                     Align2::LEFT_TOP,
-                    format!("em {}", task.note_title),
+                    &task.secondary,
                     theme::font(10.0, theme::proportional()),
                     p.faint,
                 );
                 if resp.clicked() {
-                    app.open_note_at(&task.rel, task.line);
+                    nav.select(ui, slot);
+                    open = Some((task.rel.clone(), task.line));
                 }
+            }
+            if activate {
+                if let Some(&idx) = visible.get(selected) {
+                    let task = &rows[idx];
+                    toggle = Some((task.rel.clone(), task.line));
+                }
+            }
+            if let Some((rel, line)) = toggle {
+                app.toggle_task_any(&rel, line);
+            }
+            if let Some((rel, line)) = open {
+                app.open_note_at(&rel, line);
             }
         });
 }
@@ -605,4 +1025,97 @@ fn menu_item(ui: &mut Ui, p: &Palette, icon: Icon, label: &str, shortcut: &str) 
     }
 
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(name: &str, rel: &str, is_dir: bool, children: Vec<TreeNode>) -> TreeNode {
+        TreeNode {
+            name: name.to_string(),
+            rel: rel.to_string(),
+            is_dir,
+            children,
+        }
+    }
+
+    fn sample_tree() -> Vec<TreeNode> {
+        vec![
+            node(
+                "A",
+                "A",
+                true,
+                vec![
+                    node("a1", "A/a1.md", false, Vec::new()),
+                    node("a2", "A/a2.md", false, Vec::new()),
+                ],
+            ),
+            node(
+                "B",
+                "B",
+                true,
+                vec![node("b1", "B/b1.md", false, Vec::new())],
+            ),
+            node("root", "root.md", false, Vec::new()),
+        ]
+    }
+
+    fn visible(tree: &[TreeNode], expanded: &[&str]) -> Vec<(String, usize)> {
+        let expanded: HashSet<String> = expanded.iter().map(|s| (*s).to_string()).collect();
+        let mut flat = Vec::new();
+        flatten_tree(tree, &expanded, 0, &mut flat);
+        flat.into_iter()
+            .map(|row| (row.node.rel.clone(), row.depth))
+            .collect()
+    }
+
+    #[test]
+    fn flatten_only_expands_visible_directories() {
+        let tree = sample_tree();
+        assert_eq!(
+            visible(&tree, &[]),
+            vec![
+                ("A".to_string(), 0),
+                ("B".to_string(), 0),
+                ("root.md".to_string(), 0),
+            ]
+        );
+        assert_eq!(
+            visible(&tree, &["A"]),
+            vec![
+                ("A".to_string(), 0),
+                ("A/a1.md".to_string(), 1),
+                ("A/a2.md".to_string(), 1),
+                ("B".to_string(), 0),
+                ("root.md".to_string(), 0),
+            ]
+        );
+        assert_eq!(
+            visible(&tree, &["A", "B"]),
+            vec![
+                ("A".to_string(), 0),
+                ("A/a1.md".to_string(), 1),
+                ("A/a2.md".to_string(), 1),
+                ("B".to_string(), 0),
+                ("B/b1.md".to_string(), 1),
+                ("root.md".to_string(), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn revision_signatures_detect_rename_and_swapped_expansion() {
+        let tree = sample_tree();
+        let base = tree_signature(&tree);
+        let mut renamed = sample_tree();
+        renamed[0].children[0].name = "renamed".to_string();
+        assert_ne!(base, tree_signature(&renamed));
+
+        let a: HashSet<String> = ["A".to_string()].into_iter().collect();
+        let b: HashSet<String> = ["B".to_string()].into_iter().collect();
+        assert_ne!(expanded_signature(&a), expanded_signature(&b));
+        let a_again: HashSet<String> = ["A".to_string()].into_iter().collect();
+        assert_eq!(expanded_signature(&a), expanded_signature(&a_again));
+    }
 }

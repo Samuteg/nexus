@@ -10,7 +10,7 @@ pub mod sidebar;
 pub mod welcome;
 pub mod widgets;
 
-use crate::app::{NexusApp, SaveState, Screen, Sidebar, ToastKind};
+use crate::app::{Command, NexusApp, SaveState, Screen, Sidebar, ToastKind};
 use crate::icons::{self, Icon};
 use crate::theme;
 use egui::{
@@ -37,14 +37,20 @@ pub fn root(app: &mut NexusApp, ctx: &egui::Context) {
 }
 
 fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
-    let p = app.palette.clone();
+    // Colour32 is Copy: keep the values we need for the panel frames instead
+    // of cloning the whole palette every frame (and holding a borrow of app
+    // across panels that need &mut app).
+    let rail_fill = app.palette.rail;
+    let panel_fill = app.palette.panel;
+    let border_soft = app.palette.border_soft;
+    let bg = app.palette.bg;
 
     TopBottomPanel::bottom("status_bar")
         .exact_height(27.0)
         .frame(
             Frame::none()
-                .fill(p.rail)
-                .stroke(Stroke::new(1.0_f32, p.border_soft))
+                .fill(rail_fill)
+                .stroke(Stroke::new(1.0_f32, border_soft))
                 .inner_margin(Margin::symmetric(10.0, 0.0)),
         )
         .show(ctx, |ui| status_bar(app, ui));
@@ -54,8 +60,8 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
         .resizable(false)
         .frame(
             Frame::none()
-                .fill(p.rail)
-                .stroke(Stroke::new(1.0_f32, p.border_soft))
+                .fill(rail_fill)
+                .stroke(Stroke::new(1.0_f32, border_soft))
                 .inner_margin(Margin::symmetric(5.0, 8.0)),
         );
     panel.show(ctx, |ui| rail(app, ui));
@@ -76,8 +82,8 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
             .width_range(220.0..=left_max)
             .frame(
                 Frame::none()
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1.0_f32, p.border_soft))
+                    .fill(panel_fill)
+                    .stroke(Stroke::new(1.0_f32, border_soft))
                     .inner_margin(Margin::symmetric(10.0, 8.0)),
             );
         let response = sidebar.show(ctx, |ui| sidebar::show(app, ui));
@@ -96,8 +102,8 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
             .width_range(240.0..=right_max)
             .frame(
                 Frame::none()
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1.0_f32, p.border_soft))
+                    .fill(panel_fill)
+                    .stroke(Stroke::new(1.0_f32, border_soft))
                     .inner_margin(Margin::symmetric(12.0, 8.0)),
             );
         let response = right.show(ctx, |ui| right::show(app, ui));
@@ -108,77 +114,159 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
     }
 
     egui::CentralPanel::default()
-        .frame(Frame::none().fill(p.bg))
+        .frame(Frame::none().fill(bg))
         .show(ctx, |ui| {
             editor::show(app, ui);
         });
 }
 
-fn rail(app: &mut NexusApp, ui: &mut Ui) {
-    let p = app.palette.clone();
-    ui.with_layout(Layout::top_down(Align::Center), |ui| {
-        ui.add_space(2.0);
-        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(rect, Rounding::same(9.0), p.hover);
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        icons::paint_at(ui.painter(), rect.center(), 27.0, Icon::Logo, p.accent);
-        if resp.on_hover_text("NEXUS — início e vaults").clicked() {
-            app.run_command(crate::app::Command::Home);
-        }
-
-        ui.add_space(12.0);
-        rail_item(app, ui, Icon::Files, Sidebar::Files, "Arquivos  Ctrl+/");
-        rail_item(app, ui, Icon::Search, Sidebar::Search, "Busca  Ctrl+F");
-        rail_item(app, ui, Icon::Star, Sidebar::Favorites, "Favoritos");
-        rail_item(app, ui, Icon::Hash, Sidebar::Tags, "Tags");
-        rail_item(app, ui, Icon::Clock, Sidebar::Today, "Hoje  Ctrl+Shift+D");
-        rail_item(app, ui, Icon::Check, Sidebar::Tasks, "Tarefas");
-
-        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-            ui.add_space(6.0);
-            let icon = if app.settings.theme == ThemeMode::Dark {
-                Icon::Sun
-            } else {
-                Icon::Moon
-            };
-            let tip = if app.settings.theme == ThemeMode::Dark {
-                "Tema claro"
-            } else {
-                "Tema escuro"
-            };
-            if widgets::icon_button(ui, icon, 17.0, p.muted, tip).clicked() {
-                app.run_command(crate::app::Command::ToggleTheme);
-            }
-            ui.add_space(4.0);
-            if widgets::icon_button(ui, Icon::Settings, 17.0, p.muted, "Configurações  Ctrl+,")
-                .clicked()
-            {
-                app.run_command(crate::app::Command::Settings);
-            }
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("local")
-                    .font(theme::font(9.0, theme::medium()))
-                    .color(p.faint),
-            );
-            ui.add_space(4.0);
-            icons::paint_at(
-                ui.painter(),
-                ui.cursor().min + Vec2::new(19.0, 6.0),
-                10.0,
-                Icon::CloudOff,
-                p.faint,
-            );
-            ui.add_space(14.0);
-        });
-    });
+enum RailAction {
+    Home,
+    Sidebar(Sidebar),
+    ToggleTheme,
+    Settings,
 }
 
-fn rail_item(app: &mut NexusApp, ui: &mut Ui, icon: Icon, target: Sidebar, tip: &str) {
-    let p = app.palette.clone();
-    let active = app.sidebar == target && app.left_open;
+fn rail(app: &mut NexusApp, ui: &mut Ui) {
+    let mut action: Option<RailAction> = None;
+    {
+        // Paint from a shared borrow, then apply the click once painting is
+        // done: no palette clone per frame, no overlapping mutable borrows.
+        let p = &app.palette;
+        let dark = app.settings.theme == ThemeMode::Dark;
+        let (theme_icon, theme_tip) = if dark {
+            (Icon::Sun, "Tema claro")
+        } else {
+            (Icon::Moon, "Tema escuro")
+        };
+        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+            ui.add_space(2.0);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, Rounding::same(9.0), p.hover);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            icons::paint_at(ui.painter(), rect.center(), 27.0, Icon::Logo, p.accent);
+            if resp.on_hover_text("NEXUS — início e vaults").clicked() {
+                action = Some(RailAction::Home);
+            }
+
+            ui.add_space(12.0);
+            // Ctrl+/ only toggles the panel; it does not select the Files view.
+            rail_item(
+                ui,
+                p,
+                Icon::Files,
+                Sidebar::Files,
+                "Mostrar/ocultar painel  Ctrl+/",
+                app.sidebar == Sidebar::Files && app.left_open,
+                &mut action,
+            );
+            rail_item(
+                ui,
+                p,
+                Icon::Search,
+                Sidebar::Search,
+                "Busca  Ctrl+F",
+                app.sidebar == Sidebar::Search && app.left_open,
+                &mut action,
+            );
+            rail_item(
+                ui,
+                p,
+                Icon::Star,
+                Sidebar::Favorites,
+                "Favoritos",
+                app.sidebar == Sidebar::Favorites && app.left_open,
+                &mut action,
+            );
+            rail_item(
+                ui,
+                p,
+                Icon::Hash,
+                Sidebar::Tags,
+                "Tags",
+                app.sidebar == Sidebar::Tags && app.left_open,
+                &mut action,
+            );
+            rail_item(
+                ui,
+                p,
+                Icon::Clock,
+                Sidebar::Today,
+                "Hoje  Ctrl+Shift+D",
+                app.sidebar == Sidebar::Today && app.left_open,
+                &mut action,
+            );
+            rail_item(
+                ui,
+                p,
+                Icon::Check,
+                Sidebar::Tasks,
+                "Tarefas",
+                app.sidebar == Sidebar::Tasks && app.left_open,
+                &mut action,
+            );
+
+            ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                ui.add_space(6.0);
+                if widgets::icon_button(ui, theme_icon, 17.0, p.muted, theme_tip).clicked() {
+                    action = Some(RailAction::ToggleTheme);
+                }
+                ui.add_space(4.0);
+                if widgets::icon_button(ui, Icon::Settings, 17.0, p.muted, "Configurações  Ctrl+,")
+                    .clicked()
+                {
+                    action = Some(RailAction::Settings);
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("local")
+                        .font(theme::font(theme::font_size::TINY, theme::medium()))
+                        .color(p.faint),
+                );
+                ui.add_space(4.0);
+                icons::paint_at(
+                    ui.painter(),
+                    ui.cursor().min + Vec2::new(19.0, 6.0),
+                    10.0,
+                    Icon::CloudOff,
+                    p.faint,
+                );
+                ui.add_space(14.0);
+            });
+        });
+    }
+
+    match action {
+        Some(RailAction::Home) => app.run_command(Command::Home),
+        Some(RailAction::ToggleTheme) => app.run_command(Command::ToggleTheme),
+        Some(RailAction::Settings) => app.run_command(Command::Settings),
+        Some(RailAction::Sidebar(target)) => {
+            if app.sidebar == target && app.left_open {
+                app.left_open = false;
+            } else {
+                app.sidebar = target;
+                app.left_open = true;
+                if target == Sidebar::Search {
+                    app.search_focus = true;
+                }
+                app.remember_workspace();
+            }
+        }
+        None => {}
+    }
+}
+
+fn rail_item(
+    ui: &mut Ui,
+    p: &theme::Palette,
+    icon: Icon,
+    target: Sidebar,
+    tip: &str,
+    active: bool,
+    action: &mut Option<RailAction>,
+) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 36.0), Sense::click());
     if active {
         ui.painter()
@@ -191,57 +279,55 @@ fn rail_item(app: &mut NexusApp, ui: &mut Ui, icon: Icon, target: Sidebar, tip: 
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, Rounding::same(8.0), p.hover);
     }
-    let color = if active { p.accent } else { p.muted };
+    let color = if active { p.accent_text } else { p.muted };
     icons::paint_at(ui.painter(), rect.center(), 18.0, icon, color);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let resp = resp.on_hover_text(tip);
-    if resp.clicked() {
-        if active {
-            app.left_open = false;
-        } else {
-            app.sidebar = target;
-            app.left_open = true;
-            if target == Sidebar::Search {
-                app.search_focus = true;
-            }
-            app.remember_workspace();
-        }
+    if resp.on_hover_text(tip).clicked() {
+        *action = Some(RailAction::Sidebar(target));
     }
 }
 
-fn status_bar(app: &mut NexusApp, ui: &mut Ui) {
-    let p = app.palette.clone();
+fn status_bar(app: &NexusApp, ui: &mut Ui) {
+    let p = &app.palette;
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 7.0;
         ui.add_space(2.0);
+        let (cloud_rect, cloud_resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
         icons::paint_at(
             ui.painter(),
-            ui.cursor().min + Vec2::new(7.0, 13.0),
+            cloud_rect.center(),
             12.0,
             Icon::CloudOff,
             p.faint,
         );
-        ui.add_space(14.0);
+        cloud_resp.on_hover_text("Somente local — nada é enviado para a nuvem");
+        ui.add_space(12.0);
+        let vault_name = app
+            .vault
+            .as_ref()
+            .map(|v| v.name.as_str())
+            .unwrap_or("NEXUS");
         ui.label(
-            RichText::new(
-                app.vault
-                    .as_ref()
-                    .map(|v| v.name.clone())
-                    .unwrap_or_else(|| "NEXUS".into()),
-            )
-            .font(theme::font(11.0, theme::medium()))
-            .color(p.muted),
+            RichText::new(vault_name)
+                .font(theme::font(theme::font_size::CAPTION, theme::medium()))
+                .color(p.muted),
         );
         ui.label(
             RichText::new("·")
-                .font(theme::font(11.0, theme::proportional()))
+                .font(theme::font(
+                    theme::font_size::CAPTION,
+                    theme::proportional(),
+                ))
                 .color(p.faint),
         );
         ui.label(
             RichText::new("somente local")
-                .font(theme::font(11.0, theme::proportional()))
+                .font(theme::font(
+                    theme::font_size::CAPTION,
+                    theme::proportional(),
+                ))
                 .color(p.faint),
         );
 
@@ -253,34 +339,37 @@ fn status_bar(app: &mut NexusApp, ui: &mut Ui) {
                 SaveState::Saving => ("Salvando…", p.muted),
                 SaveState::Error(_) => ("Erro ao salvar", p.danger),
             };
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+            let (rect, save_resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             ui.painter().circle_filled(rect.center(), 2.5, color);
+            save_resp.on_hover_text(label);
             ui.label(
                 RichText::new(label)
-                    .font(theme::font(10.5, theme::proportional()))
+                    .font(theme::font(theme::font_size::SMALL, theme::proportional()))
                     .color(p.muted),
             );
             ui.add_space(6.0);
             ui.label(
                 RichText::new("·")
-                    .font(theme::font(11.0, theme::proportional()))
+                    .font(theme::font(
+                        theme::font_size::CAPTION,
+                        theme::proportional(),
+                    ))
                     .color(p.faint),
             );
 
-            let counts = app
-                .active_tab()
-                .map(|t| t.counts_label().to_string())
-                .unwrap_or_else(|| "0 palavras · 0 caracteres".to_string());
-            if app.active_tab().is_some() {
+            if let Some(counts) = app.active_tab().map(|t| t.counts_label()) {
                 ui.label(
                     RichText::new(counts)
-                        .font(theme::font(10.5, theme::proportional()))
+                        .font(theme::font(theme::font_size::SMALL, theme::proportional()))
                         .color(p.faint),
                 );
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new("·")
-                        .font(theme::font(11.0, theme::proportional()))
+                        .font(theme::font(
+                            theme::font_size::CAPTION,
+                            theme::proportional(),
+                        ))
                         .color(p.faint),
                 );
             }
@@ -294,7 +383,7 @@ fn status_bar(app: &mut NexusApp, ui: &mut Ui) {
                 };
                 ui.label(
                     RichText::new(format!("Indexando {done}/{total}"))
-                        .font(theme::font(10.5, theme::proportional()))
+                        .font(theme::font(theme::font_size::SMALL, theme::proportional()))
                         .color(p.muted),
                 );
                 ui.add_space(4.0);
@@ -307,7 +396,7 @@ fn status_bar(app: &mut NexusApp, ui: &mut Ui) {
             } else if let Some(index) = &app.index {
                 ui.label(
                     RichText::new(format!("Indexado · {} notas", index.entries.len()))
-                        .font(theme::font(10.5, theme::proportional()))
+                        .font(theme::font(theme::font_size::SMALL, theme::proportional()))
                         .color(p.faint),
                 );
             }
@@ -315,11 +404,11 @@ fn status_bar(app: &mut NexusApp, ui: &mut Ui) {
     });
 }
 
-fn toast(app: &mut NexusApp, ctx: &egui::Context) {
+fn toast(app: &NexusApp, ctx: &egui::Context) {
     let Some(toast) = &app.toast else {
         return;
     };
-    let p = app.palette.clone();
+    let p = &app.palette;
     let age = toast.at.elapsed().as_secs_f32();
     let alpha = if age > 5.4 {
         ((6.0 - age) / 0.6).clamp(0.0, 1.0)
@@ -332,8 +421,8 @@ fn toast(app: &mut NexusApp, ctx: &egui::Context) {
         ToastKind::Info => (p.info, Icon::Info),
         ToastKind::Warning => (p.warning, Icon::Warning),
     };
-    let text = toast.text.clone();
-    let detail = toast.detail.clone();
+    let text = toast.text.as_str();
+    let detail = toast.detail.as_deref();
     egui::Area::new(egui::Id::new("nexus_toast"))
         .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -44.0))
         .order(egui::Order::Foreground)
@@ -364,13 +453,16 @@ fn toast(app: &mut NexusApp, ctx: &egui::Context) {
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new(text)
-                                .font(theme::font(12.5, theme::semibold()))
+                                .font(theme::font(theme::font_size::BUTTON, theme::semibold()))
                                 .color(p.strong.gamma_multiply(alpha)),
                         );
-                        if let Some(detail) = &detail {
+                        if let Some(detail) = detail {
                             ui.label(
                                 RichText::new(detail)
-                                    .font(theme::font(11.0, theme::proportional()))
+                                    .font(theme::font(
+                                        theme::font_size::CAPTION,
+                                        theme::proportional(),
+                                    ))
                                     .color(p.muted.gamma_multiply(alpha)),
                             );
                         }

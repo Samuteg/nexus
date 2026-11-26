@@ -86,7 +86,9 @@ impl eframe::App for Shell {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Durability pass: fsync everything still dirty, then persist settings.
         self.app.flush_dirty();
-        self.app.settings.save();
+        if let Err(err) = self.app.settings.save() {
+            eprintln!("NEXUS: falha ao salvar configurações ao sair: {err}");
+        }
     }
 }
 

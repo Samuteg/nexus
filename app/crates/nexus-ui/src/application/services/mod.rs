@@ -1,12 +1,7 @@
-//! Application Services.
+//! Application services.
 //!
-//! Services encapsulate the core business operations for a specific domain.
-//! They coordinate between the application layer and the storage layer.
-
-mod note_service;
-mod search_service;
-mod vault_service;
-
-pub use note_service::NoteService;
-pub use search_service::SearchService;
-pub use vault_service::VaultService;
+//! This module is intentionally empty. The previous `NoteService`,
+//! `SearchService` and `VaultService` types were never constructed by the
+//! application — `NexusApp` talks to the storage layer directly and the
+//! background `SaveWorker` owns note writes. Keeping unimplemented service
+//! shells only suggested a layer that did not exist.

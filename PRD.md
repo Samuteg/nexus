@@ -150,7 +150,7 @@ Antes de implementar, verificar a compatibilidade real das tecnologias no ambien
 
 Não substituir tecnologias por alternativas mais simples sem documentar o motivo técnico.
 
-> **Status real da implementação (atualizado em 2026-11-18):** a stack listada acima é o alvo de longo prazo. O app atual é **Rust + egui (eframe)** — aplicação desktop nativa pura, sem Tauri, sem WebView, sem React, sem TypeScript. A interface é desenhada diretamente com egui (painéis, navegação, widgets). O índice é em memória (`BTreeMap`), persistido em `<vault>/.nexus/index.json` (versão 1, sem FTS5). Não há SQLite, backend, autenticação, colaboração ou criptografia. Consulte `docs/refactoring/` e o CHANGELOG para o estado detalhado.
+> **Status real da implementação (atualizado em 2026-11-26):** a stack listada acima é o alvo de longo prazo. O app atual é **Rust + egui (eframe)** — aplicação desktop nativa pura, sem Tauri, sem WebView, sem React, sem TypeScript. A interface é desenhada diretamente com egui (painéis, navegação, widgets). A fonte da verdade são arquivos Markdown; o índice derivado vive em memória e é persistido em `<vault>/.nexus/index.json` (versão 2). O índice derivado é espelhado em um banco **SQLite/FTS5 local** (`<vault>/.nexus/index.sqlite`) usado para busca, tags, backlinks e links externos; `<vault>/.nexus/index.json` permanece como snapshot de recuperação. Não há backend remoto, autenticação, colaboração ou criptografia. Consulte `docs/refactoring/` e o CHANGELOG para o estado detalhado.
 
 ## 4.3. Arquitetura modular
 

@@ -649,6 +649,339 @@ fn inner_for_display(inner: &str) -> &str {
     }
 }
 
+// ---------------------------------------------------------- editor highlights
+
+/// A visual style for a range of the *raw* Markdown source (editor only).
+///
+/// These ranges are deliberately byte based: `TextEdit`'s layouter builds an
+/// epaint `LayoutJob`, whose sections are byte ranges into the original text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HighlightKind {
+    Plain,
+    Heading,
+    Bold,
+    Italic,
+    Code,
+    WikiLink,
+    Link,
+    Tag,
+    Task,
+    Quote,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HighlightSpan {
+    pub kind: HighlightKind,
+    pub byte_range: Range<usize>,
+}
+
+fn paint_highlight(
+    kinds: &mut [HighlightKind],
+    byte_to_char: &[usize],
+    start: usize,
+    end: usize,
+    kind: HighlightKind,
+) {
+    if start >= end || end > byte_to_char.len() - 1 {
+        return;
+    }
+    let from = byte_to_char[start];
+    let to = byte_to_char[end];
+    for slot in kinds[from..to].iter_mut() {
+        *slot = kind;
+    }
+}
+
+/// Length and position of the `[ ]` / `[x]` checkbox in a task list line.
+fn task_checkbox(rest: &str) -> Option<(usize, usize)> {
+    let indent = rest.len() - rest.trim_start().len();
+    let body = rest.trim_start();
+    let after_bullet = body
+        .strip_prefix("- ")
+        .or_else(|| body.strip_prefix("* "))?;
+    let marker = after_bullet.get(..3)?;
+    if !matches!(marker, "[ ]" | "[x]" | "[X]") || !after_bullet[3..].starts_with(' ') {
+        return None;
+    }
+    Some((indent + 2, 3))
+}
+
+/// Paint inline emphasis, links, code spans and tags inside one source line.
+fn scan_highlight_inline(line: &str, base: usize, kinds: &mut [HighlightKind], map: &[usize]) {
+    let mut i = 0usize;
+    while i < line.len() {
+        let rest = &line[i..];
+
+        // Inline code wins over everything else: no nested syntax inside it.
+        if let Some(after) = rest.strip_prefix('`') {
+            if let Some(end) = after.find('`') {
+                let total = end + 2;
+                paint_highlight(kinds, map, base + i, base + i + total, HighlightKind::Code);
+                i += total;
+                continue;
+            }
+        }
+
+        if let Some(after) = rest.strip_prefix("[[") {
+            if let Some(end) = after.find("]]") {
+                let total = end + 4;
+                paint_highlight(
+                    kinds,
+                    map,
+                    base + i,
+                    base + i + total,
+                    HighlightKind::WikiLink,
+                );
+                i += total;
+                continue;
+            }
+        }
+
+        let link_start = if rest.starts_with("![") { 2 } else { 1 };
+        if rest.starts_with('[') {
+            if let Some(close) = rest.find("](") {
+                if close >= link_start {
+                    if let Some(end) = rest[close + 2..].find(')') {
+                        let total = close + 2 + end + 1;
+                        paint_highlight(
+                            kinds,
+                            map,
+                            base + i,
+                            base + i + total,
+                            HighlightKind::Link,
+                        );
+                        i += total;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let bold_marker = if rest.starts_with("**") {
+            Some("**")
+        } else if rest.starts_with("__") {
+            Some("__")
+        } else {
+            None
+        };
+        if let Some(marker) = bold_marker {
+            let underscore = marker == "__";
+            let can_open = !underscore || at_word_start(line, i);
+            let close = if underscore {
+                find_underscore_close(line, i + 2).map(|rel| i + 2 + rel)
+            } else {
+                line[i + 2..].find(marker).map(|rel| i + 2 + rel)
+            };
+            if can_open {
+                if let Some(close) = close {
+                    if close > i + 2 {
+                        let total = close + 2 - i;
+                        paint_highlight(
+                            kinds,
+                            map,
+                            base + i,
+                            base + i + total,
+                            HighlightKind::Bold,
+                        );
+                        i += total;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let italic_marker = if rest.starts_with('*') {
+            Some('*')
+        } else if rest.starts_with('_') {
+            Some('_')
+        } else {
+            None
+        };
+        if let Some(marker) = italic_marker {
+            let underscore = marker == '_';
+            let can_open = !underscore || at_word_start(line, i);
+            let close = if underscore {
+                find_underscore_close(line, i + 1).map(|rel| i + 1 + rel)
+            } else {
+                line[i + 1..].find(marker).map(|rel| i + 1 + rel)
+            };
+            if can_open {
+                if let Some(close) = close {
+                    if close > i + 1 {
+                        let total = close + 1 - i;
+                        paint_highlight(
+                            kinds,
+                            map,
+                            base + i,
+                            base + i + total,
+                            HighlightKind::Italic,
+                        );
+                        i += total;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if rest.starts_with('#') {
+            let prev = if i == 0 {
+                None
+            } else {
+                line[..i].chars().next_back()
+            };
+            let boundary = prev
+                .map(|c| c.is_whitespace() || "([{".contains(c))
+                .unwrap_or(true);
+            if boundary {
+                let mut end = i + 1;
+                for (off, ch) in line[i + 1..].char_indices() {
+                    if is_tag_char(ch) {
+                        end = i + 1 + off + ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let tag = &line[i + 1..end];
+                if tag.chars().any(|c| c.is_alphabetic()) {
+                    paint_highlight(kinds, map, base + i, base + end, HighlightKind::Tag);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        i += line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+}
+
+/// Non-overlapping style ranges covering the whole raw Markdown text.
+///
+/// Ordering is stable and contiguous, and every range starts/ends on a UTF-8
+/// boundary, so the ranges can be fed directly to a `LayoutJob` without ever
+/// shifting character offsets used by the editor caret.
+pub fn highlight_ranges(text: &str) -> Vec<HighlightSpan> {
+    let char_count = text.chars().count();
+    if char_count == 0 {
+        return Vec::new();
+    }
+
+    // Map every byte offset onto the character it belongs to. This keeps the
+    // scanner O(n) even with accented text (no repeated `chars().count()`).
+    let mut byte_to_char = vec![0usize; text.len() + 1];
+    for (char_idx, (byte_idx, ch)) in text.char_indices().enumerate() {
+        for slot in byte_to_char.iter_mut().skip(byte_idx).take(ch.len_utf8()) {
+            *slot = char_idx;
+        }
+        byte_to_char[byte_idx + ch.len_utf8()] = char_idx + 1;
+    }
+    byte_to_char[text.len()] = char_count;
+
+    let mut kinds = vec![HighlightKind::Plain; char_count];
+    let mut offset = 0usize;
+    let mut fence: Option<String> = None;
+
+    for raw in text.split_inclusive('\n') {
+        let line_end = offset + raw.len();
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim_start();
+
+        if let Some(marker) = fence.clone() {
+            paint_highlight(
+                &mut kinds,
+                &byte_to_char,
+                offset,
+                line_end,
+                HighlightKind::Code,
+            );
+            if trimmed.starts_with(&marker) {
+                fence = None;
+            }
+            offset = line_end;
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = Some(trimmed.chars().take(3).collect());
+            paint_highlight(
+                &mut kinds,
+                &byte_to_char,
+                offset,
+                line_end,
+                HighlightKind::Code,
+            );
+            offset = line_end;
+            continue;
+        }
+
+        if heading_of(line).is_some() {
+            // A heading marker is only meaningful at the start of the line;
+            // colour the whole line and skip inline `#` tag detection on it.
+            paint_highlight(
+                &mut kinds,
+                &byte_to_char,
+                offset + indent,
+                offset + line.len(),
+                HighlightKind::Heading,
+            );
+            offset = line_end;
+            continue;
+        }
+
+        let mut from = indent;
+        if trimmed.starts_with('>') {
+            let markers = trimmed.chars().take_while(|c| *c == '>').count();
+            let mut marker_bytes = markers; // `>` is one byte
+            if trimmed[markers..].starts_with(' ') {
+                marker_bytes += 1;
+            }
+            paint_highlight(
+                &mut kinds,
+                &byte_to_char,
+                offset + from,
+                offset + from + marker_bytes,
+                HighlightKind::Quote,
+            );
+            from += marker_bytes;
+        }
+        if let Some((checkbox, len)) = task_checkbox(&line[from..]) {
+            paint_highlight(
+                &mut kinds,
+                &byte_to_char,
+                offset + from + checkbox,
+                offset + from + checkbox + len,
+                HighlightKind::Task,
+            );
+            from += checkbox + len + 1; // also skip the trailing space
+        }
+        scan_highlight_inline(
+            &line[from.min(line.len())..],
+            offset + from.min(line.len()),
+            &mut kinds,
+            &byte_to_char,
+        );
+        offset = line_end;
+    }
+
+    // Coalesce adjacent characters with the same style into byte ranges.
+    let mut char_bytes: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
+    char_bytes.push(text.len());
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    while start < char_count {
+        let kind = kinds[start];
+        let mut end = start + 1;
+        while end < char_count && kinds[end] == kind {
+            end += 1;
+        }
+        spans.push(HighlightSpan {
+            kind,
+            byte_range: char_bytes[start]..char_bytes[end],
+        });
+        start = end;
+    }
+    spans
+}
+
 // ------------------------------------------------------------------ blocks
 
 /// A rendered Markdown block, produced by a pure parser so tests can cover it.
@@ -714,6 +1047,94 @@ fn is_table_separator(cells: &[String]) -> bool {
         && cells
             .iter()
             .all(|c| c.replace([':', '-'], "").trim().is_empty())
+}
+
+/// Column alignment declared by a table's separator row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TableAlignment {
+    #[default]
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+/// Reads `:---`, `:---:`, `---:` and `---` from a separator row.
+pub fn parse_table_alignment(separator_line: &str) -> Vec<TableAlignment> {
+    table_cells(separator_line.trim_end_matches('\r').trim())
+        .map(|cells| {
+            cells
+                .iter()
+                .map(|cell| {
+                    let cell = cell.trim();
+                    match (cell.starts_with(':'), cell.ends_with(':')) {
+                        (true, true) => TableAlignment::Center,
+                        (true, false) => TableAlignment::Left,
+                        (false, true) => TableAlignment::Right,
+                        (false, false) => TableAlignment::None,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Alignment for every table block, indexed by block index (empty elsewhere).
+///
+/// The table separator is consumed while parsing blocks, so it is recovered
+/// here from the source line immediately after each table's header.
+pub fn table_alignments(content: &str, blocks: &[(usize, MdBlock)]) -> Vec<Vec<TableAlignment>> {
+    let lines: Vec<&str> = content.split('\n').collect();
+    blocks
+        .iter()
+        .map(|(line_no, block)| {
+            if matches!(block, MdBlock::Table { .. }) {
+                lines
+                    .get(line_no + 1)
+                    .map(|line| parse_table_alignment(line))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
+}
+
+/// Joins the source lines of a paragraph for the reader.
+///
+/// CommonMark hard breaks (two trailing spaces or a trailing backslash) become
+/// a real newline; ordinary line breaks become a single space.
+pub fn join_paragraph_lines(lines: &[String]) -> String {
+    let mut out = String::new();
+    let mut previous_hard = false;
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            out.push(if previous_hard { '\n' } else { ' ' });
+        }
+        let (body, hard) = hard_break_body(line);
+        out.push_str(body);
+        previous_hard = hard;
+    }
+    out
+}
+
+fn hard_break_body(line: &str) -> (&str, bool) {
+    if line.ends_with("  ") {
+        return (line.trim_end(), true);
+    }
+    let trimmed = line.trim_end();
+    // A literal `\\` is not a hard break; an odd number of backslashes is.
+    let backslashes = trimmed.bytes().rev().take_while(|b| *b == b'\\').count();
+    if backslashes % 2 == 1 {
+        (&trimmed[..trimmed.len() - 1], true)
+    } else {
+        (trimmed, false)
+    }
+}
+
+/// Exact source text of a code block, for the reader's "Copiar" action.
+pub fn code_block_text(lines: &[String]) -> String {
+    lines.join("\n")
 }
 
 /// Splits note text into renderable blocks with their source line numbers.
@@ -945,12 +1366,13 @@ pub fn parse_blocks(content: &str, frontmatter_end: usize) -> Vec<(usize, MdBloc
             }
         }
 
-        // Paragraph: gather consecutive plain lines.
-        let mut para = vec![trimmed.to_string()];
+        // Paragraph: gather consecutive plain lines. Keep trailing spaces and
+        // backslashes: they carry hard-break information for the reader.
+        let mut para = vec![raw_trimmed.trim_start().to_string()];
         i += 1;
         while i < lines.len() {
             let nxt = lines[i].trim_end_matches('\r');
-            let t = nxt.trim();
+            let t = nxt.trim_start();
             if t.is_empty()
                 || heading_of(nxt).is_some()
                 || t.starts_with("```")
@@ -1050,6 +1472,73 @@ mod block_tests {
         let blocks = parse_blocks("> uma\n> duas\n\nfim", 0);
         assert!(matches!(&blocks[0].1, MdBlock::Quote { lines, .. } if lines.len() == 2));
     }
+
+    #[test]
+    fn paragraph_lines_keep_hard_break_markers() {
+        let blocks = parse_blocks("linha um  \nlinha dois\\\nlinha tres", 0);
+        assert!(matches!(
+            &blocks[0].1,
+            MdBlock::Paragraph(lines)
+                if lines == &vec![
+                    "linha um  ".to_string(),
+                    "linha dois\\".to_string(),
+                    "linha tres".to_string(),
+                ]
+        ));
+        assert_eq!(
+            join_paragraph_lines(match &blocks[0].1 {
+                MdBlock::Paragraph(lines) => lines,
+                _ => unreachable!(),
+            }),
+            "linha um\nlinha dois\nlinha tres"
+        );
+    }
+
+    #[test]
+    fn joins_paragraph_lines_without_losing_ordinary_spaces() {
+        let lines = vec!["uma".to_string(), "duas".to_string()];
+        assert_eq!(join_paragraph_lines(&lines), "uma duas");
+        // A doubled backslash is a literal backslash, not a hard break.
+        let lines = vec!["a\\\\".to_string(), "b".to_string()];
+        assert_eq!(join_paragraph_lines(&lines), "a\\\\ b");
+    }
+
+    #[test]
+    fn reads_table_alignment_from_separator_row() {
+        let sep = parse_table_alignment("| :--- | :---: | ---: | --- |");
+        assert_eq!(
+            sep,
+            vec![
+                TableAlignment::Left,
+                TableAlignment::Center,
+                TableAlignment::Right,
+                TableAlignment::None,
+            ]
+        );
+        let note = "| a | b |\n| :- | -: |\n| 1 | 2 |";
+        let (_, end) = parse_frontmatter(note);
+        let blocks = parse_blocks(note, end);
+        let alignments = table_alignments(note, &blocks);
+        assert_eq!(alignments.len(), blocks.len());
+        let table_idx = blocks
+            .iter()
+            .position(|(_, block)| matches!(block, MdBlock::Table { .. }))
+            .unwrap();
+        assert_eq!(
+            alignments[table_idx],
+            vec![TableAlignment::Left, TableAlignment::Right]
+        );
+        assert!(alignments
+            .iter()
+            .enumerate()
+            .all(|(i, a)| i == table_idx || a.is_empty()));
+    }
+
+    #[test]
+    fn code_block_copy_text_keeps_line_breaks() {
+        let lines = vec!["fn a()".to_string(), "fn b()".to_string()];
+        assert_eq!(code_block_text(&lines), "fn a()\nfn b()");
+    }
 }
 
 #[cfg(test)]
@@ -1148,5 +1637,74 @@ mod tests {
     #[test]
     fn word_count_ignores_punctuation_only_tokens() {
         assert_eq!(word_count("Olá, mundo! -- 123"), 3);
+    }
+
+    #[test]
+    fn highlight_ranges_cover_text_contiguously_on_utf8_boundaries() {
+        let text = "# Ávila **café** e [[Nota]]\n> citação\n";
+        let spans = highlight_ranges(text);
+        let mut cursor = 0usize;
+        for span in &spans {
+            assert_eq!(span.byte_range.start, cursor);
+            assert!(text.is_char_boundary(span.byte_range.start));
+            assert!(text.is_char_boundary(span.byte_range.end));
+            cursor = span.byte_range.end;
+        }
+        assert_eq!(cursor, text.len());
+    }
+
+    fn kind_of(text: &str, needle: &str) -> HighlightKind {
+        let start = text.find(needle).expect("needle not found");
+        let end = start + needle.len();
+        highlight_ranges(text)
+            .iter()
+            .find(|span| span.byte_range.start <= start && span.byte_range.end >= end)
+            .unwrap_or_else(|| panic!("no span covering {needle:?}"))
+            .kind
+    }
+
+    #[test]
+    fn highlight_ranges_recognise_inline_markdown() {
+        let text = "# Título\n**negrito** e *leve* e `código`\n[[Nota]] [site](https://x) #tag\n> citação\n- [ ] tarefa\n";
+        assert_eq!(kind_of(text, "# Título"), HighlightKind::Heading);
+        assert_eq!(kind_of(text, "**negrito**"), HighlightKind::Bold);
+        assert_eq!(kind_of(text, "*leve*"), HighlightKind::Italic);
+        assert_eq!(kind_of(text, "`código`"), HighlightKind::Code);
+        assert_eq!(kind_of(text, "[[Nota]]"), HighlightKind::WikiLink);
+        assert_eq!(kind_of(text, "[site](https://x)"), HighlightKind::Link);
+        assert_eq!(kind_of(text, "#tag"), HighlightKind::Tag);
+        assert_eq!(kind_of(text, ">"), HighlightKind::Quote);
+        assert_eq!(kind_of(text, "[ ]"), HighlightKind::Task);
+    }
+
+    #[test]
+    fn highlight_ranges_treat_fenced_code_as_opaque() {
+        let text = "antes\n```rust\n**não é bold** #nemtag\n```\ndepois";
+        assert_eq!(kind_of(text, "antes"), HighlightKind::Plain);
+        assert_eq!(
+            kind_of(text, "```rust\n**não é bold** #nemtag\n```"),
+            HighlightKind::Code
+        );
+        assert_eq!(kind_of(text, "depois"), HighlightKind::Plain);
+    }
+
+    #[test]
+    fn highlight_ranges_use_byte_offsets_with_accents() {
+        let text = "Ávila **café**";
+        let bold = highlight_ranges(text)
+            .into_iter()
+            .find(|span| span.kind == HighlightKind::Bold)
+            .unwrap();
+        assert_eq!(&text[bold.byte_range.clone()], "**café**");
+        // "Ávila " is six characters but seven bytes.
+        assert_eq!(bold.byte_range.start, 7);
+    }
+
+    #[test]
+    fn highlight_ranges_do_not_italicise_snake_case() {
+        let text = "snake_case_name";
+        assert!(highlight_ranges(text)
+            .iter()
+            .all(|span| span.kind != HighlightKind::Italic));
     }
 }

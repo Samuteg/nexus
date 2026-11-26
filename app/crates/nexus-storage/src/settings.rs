@@ -101,17 +101,18 @@ impl Settings {
         settings
     }
 
-    pub fn save(&self) {
+    /// Saves settings atomically. Errors are returned so callers can surface
+    /// them instead of silently believing preferences were persisted.
+    pub fn save(&self) -> std::io::Result<()> {
         let path = settings_path();
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(tmp, path);
-            }
-        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        fs::rename(tmp, path)
     }
 
     pub fn touch_recent(&mut self, root: &Path) {
@@ -129,7 +130,9 @@ impl Settings {
             self.last_vault = None;
         }
         self.vaults.remove(&key);
-        self.save();
+        if let Err(err) = self.save() {
+            eprintln!("NEXUS: falha ao salvar configurações: {err}");
+        }
     }
 
     pub fn workspace(&self, root: &Path) -> WorkspaceState {
@@ -158,7 +161,9 @@ use crate::SettingsRepository;
 
 impl SettingsRepository for Settings {
     fn save(&self) {
-        Settings::save(self);
+        if let Err(err) = Settings::save(self) {
+            eprintln!("NEXUS: falha ao salvar configurações: {err}");
+        }
     }
     fn touch_recent(&mut self, root: &Path) {
         Settings::touch_recent(self, root);

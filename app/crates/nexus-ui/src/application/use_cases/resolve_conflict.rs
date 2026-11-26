@@ -210,33 +210,26 @@ fn three_way_merge(base: &str, local: &str, external: &str) -> String {
                 l_idx += 1;
                 e_idx += 1;
             }
-            // Base and external agree, local differs
-            (Some(&bl), Some(&_ll), Some(&el)) if bl == el => {
-                if !result.is_empty() {
-                    result.push('\n');
-                }
-                result.push_str(el);
-                b_idx += 1;
-                l_idx += 1;
-                e_idx += 1;
-            }
-            // Local only changed at this position
-            (Some(&bl), Some(&ll), Some(&el)) if bl != ll && bl == el => {
-                // Local has addition/modification
+            // Base and external agree: this is a local-only change, so keep
+            // the local line. The previous implementation pushed `el` here,
+            // silently dropping every local-only edit in a mixed merge.
+            (Some(&bl), Some(&ll), Some(&el)) if bl == el => {
                 if !result.is_empty() {
                     result.push('\n');
                 }
                 result.push_str(ll);
+                b_idx += 1;
                 l_idx += 1;
-                // Don't advance b_idx since we need to compare again
+                e_idx += 1;
             }
-            // External only changed at this position
-            (Some(&bl), Some(&ll), Some(&el)) if bl == ll && bl != el => {
-                // External has addition/modification
+            // Both sides made the same change - no conflict
+            (Some(&_bl), Some(&ll), Some(&el)) if ll == el => {
                 if !result.is_empty() {
                     result.push('\n');
                 }
-                result.push_str(el);
+                result.push_str(ll);
+                b_idx += 1;
+                l_idx += 1;
                 e_idx += 1;
             }
             // Conflict: both sides changed differently
@@ -372,6 +365,17 @@ mod tests {
         let merged = three_way_merge(base, local, external);
         // Local modified, external same as base -> should return local
         assert!(merged.contains("NEW"));
+    }
+
+    #[test]
+    fn test_three_way_merge_keeps_local_only_lines_in_mixed_merge() {
+        // Neither side matches the whole text, so the line-by-line path runs.
+        let base = "a\nb\nc\nd";
+        let local = "a\nB-local\nc\nD-local";
+        let external = "A-external\nb\nc\nd";
+
+        let merged = three_way_merge(base, local, external);
+        assert_eq!(merged, "A-external\nB-local\nc\nD-local");
     }
 
     #[test]
