@@ -234,6 +234,22 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                     any = true;
                 }
 
+                // Notas orfas (globais): nao linkadas por nenhuma outra nota.
+                let orphans = view.index.as_ref().map(|i| i.orphans()).unwrap_or_default();
+                if !orphans.is_empty() {
+                    widgets::section_label(ui, "Notas órfãs", p);
+                    ui.add_space(4.0);
+                    for rel in &orphans {
+                        let title = widgets::note_title(rel);
+                        if widgets::ghost_button(ui, &title, p, false).clicked() {
+                            action = Some(Action::Open(rel.clone()));
+                        }
+                        ui.add_space(2.0);
+                    }
+                    ui.add_space(10.0);
+                    any = true;
+                }
+
                 if !any {
                     widgets::empty_state(
                         ui,

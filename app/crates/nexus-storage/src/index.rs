@@ -939,6 +939,20 @@ impl Index {
         }
         out
     }
+
+    /// Returns notes that no other note links to (orphan notes).
+    pub fn orphans(&self) -> Vec<String> {
+        self.ensure_derived_fresh();
+        let maps = self.link_maps.borrow();
+        let mut out: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|rel| !maps.reverse.contains_key(*rel))
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
 }
 
 pub fn collect_note_rels(vault: &Vault) -> Vec<String> {
@@ -1443,6 +1457,11 @@ impl IndexWithSqlite {
         self.inner.outgoing(vault, source_rel)
     }
 
+    /// Returns notes that no other note links to (orphan notes).
+    pub fn orphans(&self) -> Vec<String> {
+        self.inner.orphans()
+    }
+
     /// Returns the SQLite database path if it exists.
     pub fn sqlite_path(&self) -> Option<&Path> {
         self.sqlite.as_ref().map(|s| s.path())
@@ -1579,6 +1598,10 @@ impl IndexRepository for IndexWithSqlite {
 
     fn outgoing(&self, vault: &dyn VaultRepository, rel: &str) -> Vec<(String, Option<String>)> {
         IndexWithSqlite::outgoing(self, vault, rel)
+    }
+
+    fn orphans(&self) -> Vec<String> {
+        IndexWithSqlite::orphans(self)
     }
 
     fn sync_from_vault(&mut self, vault: &dyn VaultRepository) {
@@ -1860,6 +1883,9 @@ impl IndexRepository for Index {
     }
     fn outgoing(&self, vault: &dyn VaultRepository, rel: &str) -> Vec<(String, Option<String>)> {
         Index::outgoing(self, vault, rel)
+    }
+    fn orphans(&self) -> Vec<String> {
+        Index::orphans(self)
     }
     fn sync_from_vault(&mut self, vault: &dyn VaultRepository) {
         Index::sync_from_vault(self, vault)
@@ -2599,6 +2625,19 @@ mod integration_tests {
         assert_eq!(outgoing.len(), 1, "should have 1 outgoing link");
 
         let _ = std::fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn orphan_notes_detection() {
+        let mut idx = Index::default();
+        idx.upsert("a.md", "links to [[b.md]]");
+        idx.upsert("b.md", "target");
+        idx.upsert("c.md", "no links");
+        // b has backlink from a; a and c have none incoming -> orphans a,c
+        let orphans = idx.orphans();
+        assert!(orphans.contains(&"a.md".to_string()));
+        assert!(orphans.contains(&"c.md".to_string()));
+        assert!(!orphans.contains(&"b.md".to_string()));
     }
 }
 

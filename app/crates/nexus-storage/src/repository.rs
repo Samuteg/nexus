@@ -119,6 +119,7 @@ pub trait IndexRepository: Send {
     fn all_tags(&self) -> Vec<(String, usize)>;
     fn backlinks(&self, vault: &dyn VaultRepository, rel: &str) -> Vec<Backlink>;
     fn outgoing(&self, vault: &dyn VaultRepository, rel: &str) -> Vec<(String, Option<String>)>;
+    fn orphans(&self) -> Vec<String>;
     fn save_index(&self, path: &Path) -> RepoResult<()>;
     fn snapshot(&self) -> RepoResult<IndexSnapshot>;
 }
