@@ -1,4 +1,4 @@
-use crate::app::{Command, Dialog, NexusApp, ViewMode};
+use crate::app::{Command, Dialog, NexusApp, Sidebar, ViewMode};
 use crate::application::editor::completion::{self, CompletionItem, CompletionKind};
 use crate::application::editor::session::CharBlockMapping;
 use crate::application::editor::session::ConflictContext;
@@ -420,85 +420,183 @@ struct EditorBar<'a> {
 impl<'a> EditorBar<'a> {
     fn render(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let can_back = self.app.history_pos > 0;
-            let can_forward = self.app.history_pos + 1 < self.app.history.len();
-            if widgets::icon_button(
-                ui,
-                Icon::ArrowLeft,
-                15.0,
-                if can_back { self.p.muted } else { self.p.faint },
-                "Voltar  Alt+←",
-            )
-            .clicked()
-            {
-                self.app.go_back();
-            }
-            if widgets::icon_button(
-                ui,
-                Icon::ArrowRight,
-                15.0,
-                if can_forward {
-                    self.p.muted
-                } else {
-                    self.p.faint
-                },
-                "Avançar  Alt+→",
-            )
-            .clicked()
-            {
-                self.app.go_forward();
-            }
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(self.title)
-                    .font(theme::font(14.0, theme::semibold()))
-                    .color(self.p.strong),
-            );
-            if self.dirty {
-                ui.label(
-                    RichText::new("●")
-                        .font(theme::font(9.0, theme::proportional()))
-                        .color(self.p.warning),
-                )
-                .on_hover_text(
-                    "Alterações não salvas — o salvamento automático entra em instantes.",
-                );
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (icon, tip) = if self.mode == ViewMode::Edit {
-                    (Icon::Book, "Modo leitura  Ctrl+E")
-                } else {
-                    (Icon::Pencil, "Modo edição  Ctrl+E")
-                };
-                if widgets::icon_button(ui, icon, 15.0, self.p.muted, tip).clicked() {
-                    self.app.run_command(Command::ToggleMode);
-                }
-                let save_color = if self.dirty {
-                    self.p.accent
-                } else {
-                    self.p.faint
-                };
-                if widgets::icon_button(ui, Icon::Save, 15.0, save_color, "Salvar agora  Ctrl+S")
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let height = ui.available_height().max(28.0);
+            let full = ui.available_width();
+            // In a narrow editor the two text actions become icons; the title
+            // therefore keeps its space instead of being painted over them.
+            let compact = full < 700.0;
+            let nav_w = 60.0;
+            let actions_w = if compact {
+                4.0 * 27.0 + 3.0 * 6.0
+            } else {
+                2.0 * 27.0 + 112.0 + 96.0 + 5.0 * 6.0
+            };
+            let title_w = (full - nav_w - actions_w).max(24.0);
+
+            // ---------------------------------------------------- navigation
+            ui.allocate_ui_with_layout(
+                Vec2::new(nav_w, height),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let can_back = self.app.history_pos > 0;
+                    let can_forward = self.app.history_pos + 1 < self.app.history.len();
+                    if widgets::icon_button(
+                        ui,
+                        Icon::ArrowLeft,
+                        15.0,
+                        if can_back { self.p.muted } else { self.p.faint },
+                        "Voltar  Alt+←",
+                    )
                     .clicked()
-                {
-                    self.app.run_command(Command::Save);
-                }
-                if widgets::ghost_button(ui, "Buscar na nota", self.p, false).clicked() {
-                    ui.ctx().data_mut(|d| {
-                        d.get_temp_mut_or_default::<FindState>(find_id()).open = true
-                    });
-                    ui.memory_mut(|m| m.request_focus(find_id()));
-                }
-                if widgets::ghost_button(ui, "Copiar nota", self.p, false).clicked() {
-                    if let Some(tab) = self.app.active.and_then(|i| self.app.tabs.get(i)) {
-                        let text = tab.session.working_text.clone();
-                        ui.output_mut(|o| o.copied_text = text);
+                    {
+                        self.app.go_back();
                     }
-                }
-            });
+                    if widgets::icon_button(
+                        ui,
+                        Icon::ArrowRight,
+                        15.0,
+                        if can_forward {
+                            self.p.muted
+                        } else {
+                            self.p.faint
+                        },
+                        "Avançar  Alt+→",
+                    )
+                    .clicked()
+                    {
+                        self.app.go_forward();
+                    }
+                },
+            );
+
+            // --------------------------------------------------------- title
+            ui.allocate_ui_with_layout(
+                Vec2::new(title_w, height),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let font = theme::font(theme::font_size::SUBTITLE, theme::semibold());
+                    let text_w = (title_w - if self.dirty { 18.0 } else { 4.0 }).max(8.0);
+                    let label = elided(ui, self.title, text_w, &font, self.p.strong);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(text_w, height), Sense::hover());
+                    ui.painter().text(
+                        rect.left_center(),
+                        Align2::LEFT_CENTER,
+                        label,
+                        font,
+                        self.p.strong,
+                    );
+                    resp.on_hover_text(self.title);
+                    if self.dirty {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("●")
+                                .font(theme::font(9.0, theme::proportional()))
+                                .color(self.p.warning),
+                        )
+                        .on_hover_text(
+                            "Alterações não salvas — o salvamento automático entra em instantes.",
+                        );
+                    }
+                },
+            );
+
+            // ------------------------------------------------------- actions
+            ui.allocate_ui_with_layout(
+                Vec2::new(actions_w, height),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (icon, tip) = if self.mode == ViewMode::Edit {
+                        (Icon::Book, "Modo leitura  Ctrl+E")
+                    } else {
+                        (Icon::Pencil, "Modo edição  Ctrl+E")
+                    };
+                    if widgets::icon_button(ui, icon, 15.0, self.p.muted, tip).clicked() {
+                        self.app.run_command(Command::ToggleMode);
+                    }
+                    let save_color = if self.dirty {
+                        self.p.accent
+                    } else {
+                        self.p.faint
+                    };
+                    if widgets::icon_button(
+                        ui,
+                        Icon::Save,
+                        15.0,
+                        save_color,
+                        "Salvar agora  Ctrl+S",
+                    )
+                    .clicked()
+                    {
+                        self.app.run_command(Command::Save);
+                    }
+                    if compact {
+                        if widgets::icon_button(
+                            ui,
+                            Icon::Search,
+                            15.0,
+                            self.p.muted,
+                            "Buscar na nota  Ctrl+F",
+                        )
+                        .clicked()
+                        {
+                            ui.ctx().data_mut(|d| {
+                                d.get_temp_mut_or_default::<FindState>(find_id()).open = true
+                            });
+                            ui.memory_mut(|m| m.request_focus(find_id()));
+                        }
+                        if widgets::icon_button(ui, Icon::Copy, 15.0, self.p.muted, "Copiar nota")
+                            .clicked()
+                        {
+                            if let Some(tab) = self.app.active.and_then(|i| self.app.tabs.get(i)) {
+                                let text = tab.session.working_text.clone();
+                                ui.output_mut(|o| o.copied_text = text);
+                            }
+                        }
+                    } else {
+                        if widgets::ghost_button(ui, "Buscar na nota", self.p, false).clicked() {
+                            ui.ctx().data_mut(|d| {
+                                d.get_temp_mut_or_default::<FindState>(find_id()).open = true
+                            });
+                            ui.memory_mut(|m| m.request_focus(find_id()));
+                        }
+                        if widgets::ghost_button(ui, "Copiar nota", self.p, false).clicked() {
+                            if let Some(tab) = self.app.active.and_then(|i| self.app.tabs.get(i)) {
+                                let text = tab.session.working_text.clone();
+                                ui.output_mut(|o| o.copied_text = text);
+                            }
+                        }
+                    }
+                },
+            );
         });
     }
+}
+
+/// Fits a title into `max_width`, adding an ellipsis when it is clipped.
+fn elided(ui: &Ui, text: &str, max_width: f32, font: &FontId, color: Color32) -> String {
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(text.to_string(), font.clone(), color);
+    if galley.size().x <= max_width {
+        return text.to_string();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let candidate: String = chars.iter().collect::<String>() + "…";
+        if painter
+            .layout_no_wrap(candidate.clone(), font.clone(), color)
+            .size()
+            .x
+            <= max_width
+        {
+            return candidate;
+        }
+    }
+    "…".to_string()
 }
 
 // ------------------------------------------------------------------ banners
@@ -1233,6 +1331,15 @@ fn reader_view(
     let blocks = app
         .reader_cache
         .blocks(rel, &app.tabs[idx].session.working_text);
+    // Tags live in the index (frontmatter + inline #tags). Clone once so the
+    // render closure can keep borrowing `app` mutably for links and tasks.
+    let tags: Vec<String> = app
+        .index
+        .as_ref()
+        .and_then(|index| index.get(rel))
+        .map(|note| note.tags.clone())
+        .unwrap_or_default();
+    let mut tag_action: Option<String> = None;
     let alignments = app.reader_cache.alignments().to_vec();
     let highlight_line = {
         let state = ui
@@ -1262,6 +1369,21 @@ fn reader_view(
         .show(ui, |ui| {
             ui.set_max_width(ui.available_width().min(820.0));
             ui.add_space(6.0);
+            if !tags.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for tag in &tags {
+                        if widgets::tag_chip(ui, tag, p)
+                            .on_hover_text(format!("Ver tags · #{tag}"))
+                            .clicked()
+                        {
+                            tag_action = Some(tag.clone());
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
             ui.horizontal(|ui| {
                 ui.add_space(14.0);
                 ui.vertical(|ui| {
@@ -1295,6 +1417,12 @@ fn reader_view(
             });
             ui.add_space(24.0);
         });
+
+    if tag_action.is_some() {
+        app.sidebar = Sidebar::Tags;
+        app.left_open = true;
+        app.remember_workspace();
+    }
 
     // Record which source lines are on screen so toggling to Edit mode can
     // restore the same position. Scroll-area content coordinates start at
@@ -1337,15 +1465,24 @@ fn render_block(
             ui.add_space(7.0);
         }
         MdBlock::Heading { level, text } => {
+            // Titles are serif (SourceSerif4) and scale with the reading size;
+            // the body below stays sans so the hierarchy reads at a glance.
+            let base = p_font(app);
             let size = match level {
-                1 => 26.0,
-                2 => 21.0,
-                3 => 17.5,
-                4 => 15.5,
-                5 => 14.0,
-                _ => 13.5,
+                1 => (base * 1.75).max(theme::font_size::DISPLAY),
+                2 => (base * 1.35).max(theme::font_size::HEADING),
+                3 => (base * 1.12).max(theme::font_size::TITLE),
+                4 => base.max(theme::font_size::BODY),
+                5 => base,
+                _ => base - 0.5,
             };
-            ui.add_space(if *level <= 2 { 8.0 } else { 4.0 });
+            ui.add_space(if *level == 1 {
+                12.0
+            } else if *level == 2 {
+                8.0
+            } else {
+                4.0
+            });
             let spans = app.reader_cache.spans(text);
             render_inline(
                 app,
@@ -1355,12 +1492,12 @@ fn render_block(
                 &spans,
                 TextStyle {
                     size,
-                    family: theme::proportional(),
+                    family: theme::reading(),
                     heading: true,
                 },
             );
             if *level <= 2 {
-                ui.add_space(2.0);
+                ui.add_space(4.0);
             }
         }
         MdBlock::Paragraph(lines) => {
@@ -1387,11 +1524,11 @@ fn render_block(
                 &spans,
                 TextStyle {
                     size: p_font(app),
-                    family: theme::reading(),
+                    family: theme::proportional(),
                     heading: false,
                 },
             );
-            ui.add_space(3.0);
+            ui.add_space(4.0);
         }
         MdBlock::Code { lang, lines } => {
             let title = if lang.is_empty() {
@@ -1409,9 +1546,9 @@ fn render_block(
                     ui.horizontal(|ui| {
                         if let Some(lang) = title {
                             ui.label(
-                                RichText::new(lang)
-                                    .font(theme::font(10.0, theme::mono()))
-                                    .color(p.faint),
+                                RichText::new(lang.to_uppercase())
+                                    .font(theme::font(theme::font_size::MICRO, theme::mono()))
+                                    .color(p.accent_text),
                             );
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1437,36 +1574,44 @@ fn render_block(
             ui.add_space(4.0);
         }
         MdBlock::Quote { lines, .. } => {
-            for quote_line in lines {
-                let spans = app.reader_cache.spans(quote_line);
-                ui.horizontal(|ui| {
-                    let height = 18.0;
-                    let (rect, _) = ui.allocate_exact_size(Vec2::new(3.0, height), Sense::hover());
+            // One frame per quote: the accent rule spans the whole block,
+            // including wrapped lines (a fixed-height bar used to clip).
+            Frame::none()
+                .fill(p.quote_bg)
+                .rounding(Rounding::same(6.0))
+                .inner_margin(Margin::symmetric(12.0, 8.0))
+                .show(ui, |ui| {
+                    let left = ui.cursor().min.x;
+                    let top = ui.cursor().min.y;
+                    ui.add_space(12.0);
+                    for quote_line in lines {
+                        let spans = app.reader_cache.spans(quote_line);
+                        render_inline(
+                            app,
+                            ui,
+                            p,
+                            rel,
+                            &spans,
+                            TextStyle {
+                                size: p_font(app),
+                                family: theme::proportional(),
+                                heading: false,
+                            },
+                        );
+                        ui.add_space(2.0);
+                    }
+                    let bottom = (ui.cursor().min.y - 2.0).max(top + 12.0);
                     ui.painter().rect_filled(
-                        rect,
+                        egui::Rect::from_min_max(pos2(left, top), pos2(left + 3.0, bottom)),
                         Rounding::same(2.0),
                         p.accent.gamma_multiply(0.7),
                     );
-                    ui.add_space(6.0);
-                    render_inline(
-                        app,
-                        ui,
-                        p,
-                        rel,
-                        &spans,
-                        TextStyle {
-                            size: p_font(app) - 0.5,
-                            family: theme::reading(),
-                            heading: false,
-                        },
-                    );
                 });
-            }
-            ui.add_space(3.0);
+            ui.add_space(4.0);
         }
         MdBlock::Bullet { indent, text, task } => {
             ui.horizontal(|ui| {
-                ui.add_space(*indent as f32 * 14.0 + 4.0);
+                ui.add_space(*indent as f32 * 16.0 + 4.0);
                 match task {
                     Some(done) => {
                         let mut checked = *done;
@@ -1489,7 +1634,7 @@ fn render_block(
                             &spans,
                             TextStyle {
                                 size: p_font(app),
-                                family: theme::reading(),
+                                family: theme::proportional(),
                                 heading: false,
                             },
                         );
@@ -1510,7 +1655,7 @@ fn render_block(
                             &spans,
                             TextStyle {
                                 size: p_font(app),
-                                family: theme::reading(),
+                                family: theme::proportional(),
                                 heading: false,
                             },
                         );
@@ -1524,10 +1669,10 @@ fn render_block(
             text,
         } => {
             ui.horizontal(|ui| {
-                ui.add_space(*indent as f32 * 14.0 + 4.0);
+                ui.add_space(*indent as f32 * 16.0 + 4.0);
                 ui.label(
                     RichText::new(format!("{marker}."))
-                        .font(theme::font(p_font(app), theme::reading()))
+                        .font(theme::font(p_font(app), theme::proportional()))
                         .color(p.accent),
                 );
                 ui.add_space(2.0);
@@ -1540,7 +1685,7 @@ fn render_block(
                     &spans,
                     TextStyle {
                         size: p_font(app),
-                        family: theme::reading(),
+                        family: theme::proportional(),
                         heading: false,
                     },
                 );
@@ -1599,28 +1744,28 @@ fn render_block(
             let width = ui.available_width();
             let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
             ui.painter()
-                .rect_filled(rect, Rounding::same(1.0), p.border);
-            ui.add_space(4.0);
+                .rect_filled(rect, Rounding::same(1.0), p.border_soft);
+            ui.add_space(8.0);
         }
         MdBlock::Frontmatter(props) => {
             Frame::none()
                 .fill(p.quote_bg)
                 .stroke(Stroke::new(1.0_f32, p.border_soft))
                 .rounding(Rounding::same(7.0))
-                .inner_margin(Margin::same(10.0))
+                .inner_margin(Margin::same(12.0))
                 .show(ui, |ui| {
                     egui::Grid::new(Id::new("nexus_frontmatter"))
-                        .spacing([14.0, 3.0])
+                        .spacing([16.0, 4.0])
                         .show(ui, |ui| {
                             for (key, value) in props {
                                 ui.label(
                                     RichText::new(format!("{key}:"))
-                                        .font(theme::font(11.0, theme::mono()))
+                                        .font(theme::font(theme::font_size::CAPTION, theme::mono()))
                                         .color(p.faint),
                                 );
                                 ui.label(
                                     RichText::new(value.as_str())
-                                        .font(theme::font(11.5, theme::proportional()))
+                                        .font(theme::font(theme::font_size::CAPTION, theme::mono()))
                                         .color(p.muted),
                                 );
                                 ui.end_row();
@@ -1709,7 +1854,11 @@ fn render_span(
     if let Some(target) = link {
         match target {
             LinkTarget::Wiki { target, .. } => {
-                let label = RichText::new(text).size(size).color(p.accent).underline();
+                let label = RichText::new(text)
+                    .size(size)
+                    .font(theme::font(size, family.clone()))
+                    .color(p.accent)
+                    .underline();
                 let resp = ui.link(label);
                 if resp.clicked() {
                     match app.vault.as_ref().and_then(|v| v.resolve_link(target, rel)) {
@@ -1725,7 +1874,11 @@ fn render_span(
                 return;
             }
             LinkTarget::Url(url) => {
-                let label = RichText::new(text).size(size).color(p.accent).underline();
+                let label = RichText::new(text)
+                    .size(size)
+                    .font(theme::font(size, family.clone()))
+                    .color(p.accent)
+                    .underline();
                 if ui.link(label).clicked() {
                     app.open_external(url);
                 }
@@ -1736,6 +1889,7 @@ fn render_span(
                 ui.label(
                     RichText::new(format!("[imagem: {text}]"))
                         .size(size - 1.0)
+                        .font(theme::font(size - 1.0, family.clone()))
                         .italics()
                         .color(p.faint),
                 );
@@ -1746,13 +1900,17 @@ fn render_span(
 
     let mut rt = RichText::new(text)
         .size(size)
-        .font(theme::font(
-            size,
-            if heading { theme::semibold() } else { family },
-        ))
+        .font(theme::font(size, family.clone()))
         .color(if heading { p.strong } else { p.text });
     if *bold {
-        rt = rt.font(theme::font(size + 0.4, theme::semibold()));
+        // SourceSerif4 has no bold cut: grow the serif instead of silently
+        // switching a heading to the interface sans.
+        let bold_family = if heading {
+            family.clone()
+        } else {
+            theme::semibold()
+        };
+        rt = rt.font(theme::font(size + 0.4, bold_family));
     }
     if *italic {
         rt = rt.italics();

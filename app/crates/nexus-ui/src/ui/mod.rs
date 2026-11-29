@@ -885,20 +885,25 @@ fn status_bar(app: &NexusApp, ui: &mut Ui) {
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(4.0);
-            let (label, color) = match &app.save_state {
-                SaveState::Saved => ("Salvo", p.positive),
-                SaveState::Dirty => ("Alterações não salvas", p.warning),
-                SaveState::Saving => ("Salvando…", p.muted),
-                SaveState::Error(_) => ("Erro ao salvar", p.danger),
+            let (label, color, tip) = match &app.save_state {
+                SaveState::Saved => ("Salvo", p.positive, "Todas as alterações foram salvas."),
+                SaveState::Dirty => (
+                    "Não salvo",
+                    p.warning,
+                    "Alterações não salvas — o autosave entra em instantes.",
+                ),
+                SaveState::Saving => ("Salvando…", p.muted, "Gravando a nota no disco."),
+                SaveState::Error(err) => ("Erro ao salvar", p.danger, err.as_str()),
             };
             let (rect, save_resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             ui.painter().circle_filled(rect.center(), 2.5, color);
-            save_resp.on_hover_text(label);
+            save_resp.on_hover_text(tip);
             ui.label(
                 RichText::new(label)
                     .font(theme::font(theme::font_size::SMALL, theme::proportional()))
-                    .color(p.muted),
-            );
+                    .color(color),
+            )
+            .on_hover_text(tip);
             ui.add_space(6.0);
             ui.label(
                 RichText::new("·")
