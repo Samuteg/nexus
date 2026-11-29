@@ -145,7 +145,7 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
         )
         .show(ctx, |ui| status_bar(app, ui));
 
-    let panel = egui::SidePanel::left("rail")
+    let panel = egui::SidePanel::left("tool_rail")
         .exact_width(RAIL_WIDTH)
         .resizable(false)
         .frame(
@@ -156,13 +156,31 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
         );
     panel.show(ctx, |ui| rail(app, ui));
 
-    // Responsive budget: the workspace has one contextual panel on the right.
-    // File/search/task navigation is a mode of that panel; there is no second
-    // file-explorer column on the left.
+    // The file explorer is a real shell column, separate from the narrow tool
+    // rail and from the contextual panel on the right. Search, favourites and
+    // tasks remain modes of the right panel; the tree stays available here.
     let screen_w = ctx.screen_rect().width();
+    let show_files = app.left_open && screen_w >= theme::SIDEBAR_BREAKPOINT;
     let show_right = app.right_open && screen_w >= theme::RIGHT_BREAKPOINT;
-    // Budget the two global rails first, then reserve a readable center region.
-    let horizontal = (screen_w - RAIL_WIDTH * 2.0).max(0.0);
+    if show_files {
+        let left = egui::SidePanel::left("file_sidebar")
+            .resizable(true)
+            .default_width(app.left_width.clamp(245.0, 270.0))
+            .width_range(245.0..=270.0)
+            .frame(
+                Frame::none()
+                    .fill(panel_fill)
+                    .stroke(Stroke::new(1.0_f32, border_soft))
+                    .inner_margin(Margin::symmetric(10.0, 8.0)),
+            );
+        let response = left.show(ctx, |ui| sidebar::show_files(app, ui));
+        app.left_width = response.response.rect.width().clamp(245.0, 270.0);
+    }
+
+    // Budget the global rails and the optional file sidebar first, then reserve
+    // a readable center region for the document or graph canvas.
+    let horizontal =
+        (screen_w - RAIL_WIDTH * 2.0 - if show_files { app.left_width } else { 0.0 }).max(0.0);
     let center_min = if app.graph_open { 420.0 } else { 360.0 };
     let side_budget = (horizontal - center_min).max(0.0);
     let (right_min, right_max) = panel_range(
@@ -190,7 +208,7 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
         let response = right.show(ctx, |ui| {
             if app.graph_open {
                 graph::show_inspector(app, ui);
-            } else if app.sidebar == Sidebar::Connections {
+            } else if matches!(app.sidebar, Sidebar::Connections | Sidebar::Files) {
                 right::show(app, ui);
             } else {
                 sidebar::show(app, ui);
@@ -203,7 +221,7 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
     }
 
     egui::CentralPanel::default()
-        .frame(Frame::none().fill(bg))
+        .frame(Frame::none().fill(if app.graph_open { bg } else { app.palette.bg }))
         .show(ctx, |ui| {
             if app.graph_open {
                 graph::show(app, ui);
@@ -806,8 +824,8 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
                 p,
                 Icon::Files,
                 Sidebar::Files,
-                "Mostrar/ocultar painel  Ctrl+/",
-                app.sidebar == Sidebar::Files && app.right_open,
+                "Mostrar/ocultar arquivos  Ctrl+/",
+                app.left_open,
                 &mut action,
             );
             rail_item(
@@ -902,7 +920,11 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
         Some(RailAction::ToggleTheme) => app.run_command(Command::ToggleTheme),
         Some(RailAction::Settings) => app.run_command(Command::Settings),
         Some(RailAction::Sidebar(target)) => {
-            if app.sidebar == target && app.right_open {
+            if target == Sidebar::Files {
+                app.left_open = !app.left_open;
+                app.sidebar = Sidebar::Files;
+                app.remember_workspace();
+            } else if app.sidebar == target && app.right_open {
                 app.right_open = false;
             } else {
                 app.sidebar = target;

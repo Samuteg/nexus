@@ -23,24 +23,27 @@ const FOOTER_HEIGHT: f32 = 132.0;
 pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     match app.sidebar {
         Sidebar::Connections => {}
-        Sidebar::Files => {
-            let full = ui.max_rect();
-            let tree_top =
-                Rect::from_min_max(full.min, pos2(full.max.x, full.max.y - FOOTER_HEIGHT));
-            let foot = Rect::from_min_max(pos2(full.min.x, full.max.y - FOOTER_HEIGHT), full.max);
-            ui.allocate_new_ui(UiBuilder::new().max_rect(tree_top), |ui| {
-                files_panel(app, ui)
-            });
-            ui.allocate_new_ui(UiBuilder::new().max_rect(foot), |ui| {
-                sidebar_footer(app, ui)
-            });
-        }
+        Sidebar::Files => show_files(app, ui),
         Sidebar::Search => search::show(app, ui),
         Sidebar::Favorites => favorites_panel(app, ui),
         Sidebar::Tags => tags_panel(app, ui),
         Sidebar::Today => today_panel(app, ui),
         Sidebar::Tasks => tasks_panel(app, ui),
     }
+}
+
+/// Render the persistent file explorer column independently from the right
+/// contextual modes represented by [`Sidebar`].
+pub fn show_files(app: &mut NexusApp, ui: &mut Ui) {
+    let full = ui.max_rect();
+    let tree_top = Rect::from_min_max(full.min, pos2(full.max.x, full.max.y - FOOTER_HEIGHT));
+    let foot = Rect::from_min_max(pos2(full.min.x, full.max.y - FOOTER_HEIGHT), full.max);
+    ui.allocate_new_ui(UiBuilder::new().max_rect(tree_top), |ui| {
+        files_panel(app, ui)
+    });
+    ui.allocate_new_ui(UiBuilder::new().max_rect(foot), |ui| {
+        sidebar_footer(app, ui)
+    });
 }
 
 // ------------------------------------------------------------------ tree cache

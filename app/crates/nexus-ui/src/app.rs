@@ -308,6 +308,7 @@ pub struct NexusApp {
     pub tabs: Vec<Tab>,
     pub active: Option<usize>,
     pub sidebar: Sidebar,
+    /// File explorer visibility is independent from the right contextual mode.
     pub left_open: bool,
     pub right_open: bool,
     pub left_width: f32,
@@ -376,7 +377,7 @@ impl NexusApp {
             sidebar,
             left_open: true,
             right_open: true,
-            left_width: 256.0,
+            left_width: 268.0,
             right_width: 300.0,
             graph_open: false,
             graph: crate::ui::graph::GraphState::default(),
@@ -429,9 +430,10 @@ impl NexusApp {
                 app.open_vault(path);
             }
         }
-        if app.shot.is_some() && app.screen == Screen::Welcome {
-            // The automatic picture needs the real workspace in view. If the person
-            // never chose a vault here, open a safe sample vault in the app data folder.
+        if app.shot.is_some() {
+            // Screenshot validation must be deterministic: do not let a user's
+            // last real vault change the fixture or expose its private content.
+            // Normal launches still honour `last_vault` above.
             let demo = app.demo_vault_path();
             if vault::seed_new_vault_if_empty(&demo).is_ok() {
                 app.demo_vault = true;
@@ -572,7 +574,7 @@ impl NexusApp {
                 self.favorites = ws.favorites.clone();
                 self.recent_notes = ws.recent_notes.clone();
                 self.sidebar = Sidebar::from_key(&ws.sidebar);
-                self.left_open = if fresh { true } else { ws.left_open };
+                self.left_open = if fresh || demo { true } else { ws.left_open };
                 self.right_open = if fresh { true } else { ws.right_open };
                 self.vault = Some(v);
                 self.screen = Screen::Workspace;
@@ -2268,7 +2270,7 @@ impl NexusApp {
                 }
             }
             Command::ToggleSidebar => {
-                self.right_open = !self.right_open;
+                self.left_open = !self.left_open;
                 self.remember_workspace();
             }
             Command::ToggleRight => {
