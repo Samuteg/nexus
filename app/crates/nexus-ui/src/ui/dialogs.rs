@@ -46,6 +46,7 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
             match dialog {
                 Dialog::NewNote { parent, value } => {
                     let mut value = value;
+                    let valid = !value.trim().is_empty();
                     let (submit, cancel) = text_dialog(
                         ui,
                         &p,
@@ -55,6 +56,7 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                         &mut value,
                         "Criar",
                         focus_field,
+                        valid,
                     );
                     if submit && value.trim().is_empty() {
                         app.show_toast(ToastKind::Error, "Dê um nome à nota", None);
@@ -69,6 +71,7 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                 }
                 Dialog::NewFolder { parent, value } => {
                     let mut value = value;
+                    let valid = !value.trim().is_empty();
                     let (submit, cancel) = text_dialog(
                         ui,
                         &p,
@@ -78,6 +81,7 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                         &mut value,
                         "Criar",
                         focus_field,
+                        valid,
                     );
                     if submit && value.trim().is_empty() {
                         app.show_toast(ToastKind::Error, "Dê um nome à pasta", None);
@@ -93,6 +97,7 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                 Dialog::Rename { rel, is_dir, value } => {
                     let kind = if is_dir { "pasta" } else { "nota" };
                     let mut value = value;
+                    let valid = !value.trim().is_empty();
                     let (submit, cancel) = text_dialog(
                         ui,
                         &p,
@@ -102,6 +107,7 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                         &mut value,
                         "Renomear",
                         focus_field,
+                        valid,
                     );
                     if submit && value.trim().is_empty() {
                         app.show_toast(ToastKind::Error, "O nome não pode ficar vazio", None);
@@ -199,16 +205,16 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                         && (destination == rel || destination.starts_with(&format!("{rel}/")));
                     if invalid {
                         ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Escolha uma pasta fora da pasta selecionada.")
-                                .font(theme::font(11.5, theme::proportional()))
-                                .color(p.danger),
+                        widgets::error_label(
+                            ui,
+                            "Escolha uma pasta fora da pasta selecionada.",
+                            &p,
                         );
                     }
                     ui.add_space(14.0);
                     let mut done = false;
                     ui.horizontal(|ui| {
-                        if widgets::primary_button(ui, "Mover", &p).clicked() && !invalid {
+                        if widgets::primary_button_enabled(ui, "Mover", &p, !invalid).clicked() {
                             app.dialog = None;
                             app.move_item(&rel, &destination);
                             done = true;
@@ -287,6 +293,7 @@ fn text_dialog(
     value: &mut String,
     confirm_label: &str,
     focus: bool,
+    enabled: bool,
 ) -> (bool, bool) {
     ui.label(
         RichText::new(title)
@@ -318,11 +325,11 @@ fn text_dialog(
         resp.request_focus();
     }
     ui.add_space(14.0);
-    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    let enter = enabled && ui.input(|i| i.key_pressed(Key::Enter));
     let mut confirm = enter;
     let mut cancel = false;
     ui.horizontal(|ui| {
-        if widgets::primary_button(ui, confirm_label, p).clicked() {
+        if widgets::primary_button_enabled(ui, confirm_label, p, enabled).clicked() {
             confirm = true;
         }
         ui.add_space(8.0);

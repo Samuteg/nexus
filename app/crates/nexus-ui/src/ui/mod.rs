@@ -15,14 +15,23 @@ use crate::app::{BrowserMode, Command, NexusApp, SaveState, Screen, Sidebar, Toa
 use crate::icons::{self, Icon};
 use crate::theme;
 use egui::{
-    Align, Align2, Color32, Frame, Layout, Margin, RichText, Rounding, Sense, Stroke,
-    TopBottomPanel, Ui, Vec2,
+    Align, Align2, Color32, Frame, Layout, Margin, Rect, Response, RichText, Rounding, Sense,
+    Stroke, TopBottomPanel, Ui, Vec2,
 };
 use nexus_storage::settings::ThemeMode;
 use std::path::PathBuf;
 
 const TOP_BAR_HEIGHT: f32 = 46.0;
 const BREADCRUMB_HEIGHT: f32 = 30.0;
+
+/// Visible keyboard focus for hand-painted buttons. egui makes any
+/// `Sense::click()` widget focusable and activates it on Enter/Space, but only
+/// draws a focus ring for its own widgets — custom-painted ones need this.
+fn focus_if(ui: &Ui, resp: &Response, rect: Rect, p: &theme::Palette) {
+    if resp.has_focus() {
+        widgets::focus_ring(ui, rect, p);
+    }
+}
 
 pub fn root(app: &mut NexusApp, ctx: &egui::Context) {
     match app.screen {
@@ -77,8 +86,8 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
     // Responsive budget: the editor keeps a usable width instead of collapsing to
     // a few pixels when the window (or the screen) is narrow.
     let screen_w = ctx.screen_rect().width();
-    let show_sidebar = app.left_open && screen_w >= 700.0;
-    let show_right = app.right_open && screen_w >= 900.0;
+    let show_sidebar = app.left_open && screen_w >= theme::SIDEBAR_BREAKPOINT;
+    let show_right = app.right_open && screen_w >= theme::RIGHT_BREAKPOINT;
     let budget = (screen_w - 50.0 - 420.0).max(0.0);
     let left_max = budget.clamp(220.0, 430.0);
     let right_max = (budget - app.left_width.min(left_max)).clamp(240.0, 430.0);
@@ -189,6 +198,7 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
                             ui.painter().rect_filled(rect, Rounding::same(6.0), p.hover);
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
+                        focus_if(ui, &resp, rect, &p);
                         icons::paint_at(ui.painter(), rect.center(), 22.0, Icon::Logo, p.accent);
                         if resp.on_hover_text("Início").clicked() {
                             action = Some(TopAction::Home);
@@ -202,6 +212,7 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
                             )
                             .sense(Sense::click()),
                         );
+                        focus_if(ui, &brand, brand.rect, &p);
                         if brand.on_hover_text("Início").clicked() {
                             action = Some(TopAction::Home);
                         }
@@ -227,6 +238,7 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
                             Rounding::same(7.0),
                             Stroke::new(1.0_f32, p.border_soft),
                         );
+                        focus_if(ui, &resp, rect, &p);
                         icons::paint_at(
                             ui.painter(),
                             egui::pos2(rect.left() + 14.0, rect.center().y),
@@ -363,6 +375,7 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
                             theme::font(theme::font_size::CAPTION, theme::semibold()),
                             p.accent_text,
                         );
+                        focus_if(ui, &resp, rect, &p);
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
@@ -456,6 +469,7 @@ fn search_launcher(ui: &mut Ui, p: &theme::Palette, action: &mut Option<TopActio
         Rounding::same(8.0),
         Stroke::new(1.0_f32, if hovered { p.border } else { p.border_soft }),
     );
+    focus_if(ui, &resp, rect, p);
     icons::paint_at(
         ui.painter(),
         egui::pos2(rect.left() + 16.0, rect.center().y),
@@ -648,6 +662,9 @@ fn crumb(
         ui.painter().rect_filled(rect, Rounding::same(4.0), p.hover);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    if clickable {
+        focus_if(ui, &resp, rect, p);
+    }
     ui.painter().galley(rect.min + pad, galley, color);
     resp
 }
@@ -704,6 +721,7 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
                 ui.painter().rect_filled(rect, Rounding::same(9.0), p.hover);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
+            focus_if(ui, &resp, rect, p);
             icons::paint_at(ui.painter(), rect.center(), 27.0, Icon::Logo, p.accent);
             if resp.on_hover_text("NEXUS — início e vaults").clicked() {
                 action = Some(RailAction::Home);
@@ -779,6 +797,7 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
             } else if resp.hovered() {
                 ui.painter().rect_filled(rect, Rounding::same(8.0), p.hover);
             }
+            focus_if(ui, &resp, rect, p);
             let color = if app.graph_open {
                 p.accent_text
             } else {
@@ -864,7 +883,12 @@ fn rail_item(
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, Rounding::same(8.0), p.hover);
     }
-    let color = if active { p.accent_text } else { p.muted };
+    focus_if(ui, &resp, rect, p);
+    let color = if active || resp.has_focus() {
+        p.accent_text
+    } else {
+        p.muted
+    };
     icons::paint_at(ui.painter(), rect.center(), 18.0, icon, color);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1000,7 +1024,15 @@ fn toast(app: &NexusApp, ctx: &egui::Context) {
     };
     let p = &app.palette;
     let age = toast.at.elapsed().as_secs_f32();
-    let alpha = if age > 5.4 {
+    // Fade-out is a micro-interaction: with reduced motion the toast simply
+    // disappears at its deadline instead of animating over the last 0.6 s.
+    let alpha = if ctx.style().animation_time == 0.0 {
+        if age >= 6.0 {
+            0.0
+        } else {
+            1.0
+        }
+    } else if age > 5.4 {
         ((6.0 - age) / 0.6).clamp(0.0, 1.0)
     } else {
         1.0

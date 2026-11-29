@@ -7,20 +7,63 @@ use egui::{
 use std::borrow::Cow;
 
 pub fn primary_button(ui: &mut Ui, label: &str, palette: &Palette) -> Response {
+    primary_button_enabled(ui, label, palette, true)
+}
+
+/// Primary action with an explicit disabled state. Disabled buttons keep the
+/// same size and radius (no layout jump) but use surface tokens instead of the
+/// accent fill and never show the pointer hand.
+pub fn primary_button_enabled(
+    ui: &mut Ui,
+    label: &str,
+    palette: &Palette,
+    enabled: bool,
+) -> Response {
+    let (fill, stroke, text) = if enabled {
+        (palette.accent, Stroke::NONE, palette.on_accent)
+    } else {
+        (
+            palette.hover,
+            Stroke::new(1.0_f32, palette.border_soft),
+            palette.faint,
+        )
+    };
     let button = egui::Button::new(
         RichText::new(label)
-            .color(palette.on_accent)
+            .color(text)
             .font(theme::font(font_size::BODY, theme::semibold())),
     )
-    .fill(palette.accent)
-    .stroke(Stroke::NONE)
+    .fill(fill)
+    .stroke(stroke)
     .rounding(Rounding::same(7.0))
     .min_size(Vec2::new(0.0, 30.0));
-    let resp = ui.add(button);
-    if resp.hovered() {
+    let resp = ui.add_enabled(enabled, button);
+    if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+/// Inline error message using the error token and a warning glyph. Consistent
+/// with toasts and the save indicator, so a validation failure always reads
+/// the same way.
+pub fn error_label(ui: &mut Ui, text: &str, palette: &Palette) -> Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        icons::paint_at(
+            ui.painter(),
+            ui.cursor().min + Vec2::new(7.0, 8.0),
+            11.0,
+            Icon::Warning,
+            palette.danger,
+        );
+        ui.label(
+            RichText::new(text)
+                .font(theme::font(font_size::CAPTION, theme::proportional()))
+                .color(palette.danger),
+        )
+    })
+    .response
 }
 
 pub fn ghost_button(ui: &mut Ui, label: &str, palette: &Palette, active: bool) -> Response {
@@ -49,10 +92,13 @@ pub fn ghost_icon_button(ui: &mut Ui, icon: Icon, palette: &Palette, tooltip: &s
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     if resp.hovered() {
         ui.painter()
-            .rect_filled(rect, Rounding::same(6.0), palette.hover);
+            .rect_filled(rect, Rounding::same(theme::radius::MD), palette.hover);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let color = if resp.hovered() {
+    if resp.has_focus() {
+        focus_ring(ui, rect, palette);
+    }
+    let color = if resp.hovered() || resp.has_focus() {
         palette.text
     } else {
         palette.muted
@@ -170,26 +216,55 @@ pub fn danger_button(ui: &mut Ui, label: &str, palette: &Palette) -> Response {
 /// Icon-only button with a comfortable (>= 24px) hit target. The glyph keeps
 /// the requested `size`; only the interactive area grows.
 pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, color: Color32, tip: &str) -> Response {
+    icon_button_enabled(ui, icon, size, color, tip, true)
+}
+
+/// Same as [`icon_button`], with a shared disabled state: no hover fill, no
+/// pointer hand and a faint glyph, while the tooltip stays available.
+pub fn icon_button_enabled(
+    ui: &mut Ui,
+    icon: Icon,
+    size: f32,
+    color: Color32,
+    tip: &str,
+    enabled: bool,
+) -> Response {
     let hit = (size + 12.0).max(24.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(hit), Sense::click());
-    let hovered = resp.hovered();
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::splat(hit),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hovered = enabled && resp.hovered();
     if hovered {
         ui.painter().rect_filled(
             rect,
-            Rounding::same(6.0),
+            Rounding::same(theme::radius::MD),
             ui.visuals().widgets.hovered.weak_bg_fill,
         );
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if enabled && resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            Rounding::same(theme::radius::MD),
+            ui.visuals().selection.stroke,
+        );
     }
     let glyph = Rect::from_center_size(rect.center(), Vec2::splat(size));
     icons::paint(
         ui.painter(),
         glyph,
         icon,
-        if hovered {
+        if hovered || resp.has_focus() {
             ui.visuals().strong_text_color()
-        } else {
+        } else if enabled {
             color
+        } else {
+            color.gamma_multiply(0.5)
         },
     );
     if tip.is_empty() {
@@ -676,7 +751,10 @@ pub fn list_row_trailing_focused(
     };
     if icon_resp.hovered() {
         ui.painter()
-            .rect_filled(icon_rect, Rounding::same(6.0), palette.hover);
+            .rect_filled(icon_rect, Rounding::same(theme::radius::MD), palette.hover);
+    }
+    if icon_resp.has_focus() {
+        focus_ring(ui, icon_rect, palette);
     }
     icons::paint_at(ui.painter(), icon_rect.center(), 13.0, trailing, color);
     if icon_resp.hovered() {

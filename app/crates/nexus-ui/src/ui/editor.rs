@@ -395,6 +395,8 @@ fn tab_strip(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
                     if resp.clicked_by(egui::PointerButton::Middle) || close.clicked() {
                         app.close_tab(i);
                     }
+                    resp.on_hover_text(title.as_str());
+                    close.on_hover_text("Fechar aba");
                 }
                 if widgets::icon_button(ui, Icon::Plus, 14.0, p.muted, "Nova nota  Ctrl+N")
                     .clicked()
@@ -425,7 +427,7 @@ impl<'a> EditorBar<'a> {
             let full = ui.available_width();
             // In a narrow editor the two text actions become icons; the title
             // therefore keeps its space instead of being painted over them.
-            let compact = full < 700.0;
+            let compact = full < theme::COMPACT_BREAKPOINT;
             let nav_w = 60.0;
             let actions_w = if compact {
                 4.0 * 27.0 + 3.0 * 6.0
@@ -442,27 +444,25 @@ impl<'a> EditorBar<'a> {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let can_back = self.app.history_pos > 0;
                     let can_forward = self.app.history_pos + 1 < self.app.history.len();
-                    if widgets::icon_button(
+                    if widgets::icon_button_enabled(
                         ui,
                         Icon::ArrowLeft,
                         15.0,
-                        if can_back { self.p.muted } else { self.p.faint },
+                        self.p.muted,
                         "Voltar  Alt+←",
+                        can_back,
                     )
                     .clicked()
                     {
                         self.app.go_back();
                     }
-                    if widgets::icon_button(
+                    if widgets::icon_button_enabled(
                         ui,
                         Icon::ArrowRight,
                         15.0,
-                        if can_forward {
-                            self.p.muted
-                        } else {
-                            self.p.faint
-                        },
+                        self.p.muted,
                         "Avançar  Alt+→",
+                        can_forward,
                     )
                     .clicked()
                     {

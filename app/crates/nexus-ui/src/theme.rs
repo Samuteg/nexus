@@ -31,6 +31,64 @@ pub mod tokens {
     pub const SUCCESS: Color32 = Color32::from_rgb(0x26, 0x9b, 0x69);
     pub const WARNING: Color32 = Color32::from_rgb(0xd6, 0x9a, 0x39);
     pub const ERROR: Color32 = Color32::from_rgb(0xd8, 0x5d, 0x5d);
+
+    // Dark counterparts, so both themes come from the same token table.
+    pub const DARK_BG: Color32 = Color32::from_rgb(0x10, 0x10, 0x13);
+    pub const DARK_PANEL: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x23);
+    pub const DARK_RAIL: Color32 = Color32::from_rgb(0x0f, 0x0f, 0x17);
+    pub const DARK_CARD: Color32 = Color32::from_rgb(0x20, 0x20, 0x27);
+    pub const DARK_HOVER: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2f);
+    pub const DARK_ACTIVE: Color32 = Color32::from_rgb(0x34, 0x34, 0x40);
+    pub const DARK_BORDER: Color32 = Color32::from_rgb(0x2e, 0x2e, 0x38);
+    pub const DARK_BORDER_SOFT: Color32 = Color32::from_rgb(0x23, 0x23, 0x29);
+    pub const DARK_TEXT: Color32 = Color32::from_rgb(0xee, 0xee, 0xf2);
+    pub const DARK_TEXT_SECONDARY: Color32 = Color32::from_rgb(0x9c, 0x9c, 0xaa);
+    pub const DARK_TEXT_MUTED: Color32 = Color32::from_rgb(0x87, 0x87, 0x9a);
+    pub const DARK_CODE_BG: Color32 = Color32::from_rgb(0x0b, 0x0b, 0x0f);
+    pub const DARK_QUOTE_BG: Color32 = Color32::from_rgb(0x16, 0x16, 0x1f);
+    pub const DARK_SUCCESS: Color32 = Color32::from_rgb(0x4a, 0xde, 0x80);
+    pub const DARK_WARNING: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
+    pub const DARK_ERROR: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
+    pub const DARK_INFO: Color32 = Color32::from_rgb(0x60, 0xa5, 0xfa);
+}
+
+/// Spacing scale — every value is a multiple of 4 (ETAPA 11 design system).
+pub mod spacing {
+    pub const XXS: f32 = 4.0;
+    pub const XS: f32 = 8.0;
+    pub const SM: f32 = 12.0;
+    pub const MD: f32 = 16.0;
+    pub const LG: f32 = 20.0;
+    pub const XL: f32 = 24.0;
+    pub const XXL: f32 = 32.0;
+}
+
+/// Shared corner radii — used by both theme visuals and custom widgets.
+pub mod radius {
+    pub const SM: f32 = 4.0;
+    pub const MD: f32 = 6.0;
+    pub const LG: f32 = 8.0;
+    pub const XL: f32 = 12.0;
+    pub const PILL: f32 = 999.0;
+}
+
+/// Transition durations (seconds). Reduced motion sets the egui animation
+/// time to zero, which every micro-interaction in the app inherits.
+pub mod motion {
+    pub const NORMAL: f32 = 0.18;
+    pub const SLOW: f32 = 0.28;
+    pub const INDETERMINATE_PERIOD: f64 = 1.2;
+}
+
+/// Window widths at which the shell sheds its secondary panels / labels.
+pub const SIDEBAR_BREAKPOINT: f32 = 700.0;
+pub const RIGHT_BREAKPOINT: f32 = 900.0;
+pub const COMPACT_BREAKPOINT: f32 = 700.0;
+
+/// True when the window is too narrow to show both side panels comfortably.
+/// Compact mode is a presentation concern only: no command or data changes.
+pub fn compact_mode(ctx: &egui::Context) -> bool {
+    ctx.screen_rect().width() < RIGHT_BREAKPOINT
 }
 
 /// Minimum WCAG AA contrast for normal-size text.
@@ -148,19 +206,19 @@ impl Palette {
         let mut palette = match mode {
             ThemeMode::Dark => Self {
                 dark: true,
-                // Enhanced dark theme with better contrast and sophistication
-                bg: Color32::from_rgb(0x10, 0x10, 0x13),
-                panel: Color32::from_rgb(0x1a, 0x1a, 0x23),
-                rail: Color32::from_rgb(0x0f, 0x0f, 0x17),
-                card: Color32::from_rgb(0x20, 0x20, 0x27),
-                hover: Color32::from_rgb(0x2a, 0x2a, 0x2f),
-                active: Color32::from_rgb(0x34, 0x34, 0x40),
-                border: Color32::from_rgb(0x2e, 0x2e, 0x38),
-                border_soft: Color32::from_rgb(0x23, 0x23, 0x29),
-                text: Color32::from_rgb(0xee, 0xee, 0xf2),
-                strong: Color32::from_rgb(0xff, 0xff, 0xff),
-                muted: Color32::from_rgb(0x9c, 0x9c, 0xaa),
-                faint: Color32::from_rgb(0x87, 0x87, 0x9a),
+                // Same token table as light, dark column (no visual change).
+                bg: tokens::DARK_BG,
+                panel: tokens::DARK_PANEL,
+                rail: tokens::DARK_RAIL,
+                card: tokens::DARK_CARD,
+                hover: tokens::DARK_HOVER,
+                active: tokens::DARK_ACTIVE,
+                border: tokens::DARK_BORDER,
+                border_soft: tokens::DARK_BORDER_SOFT,
+                text: tokens::DARK_TEXT,
+                strong: Color32::WHITE,
+                muted: tokens::DARK_TEXT_SECONDARY,
+                faint: tokens::DARK_TEXT_MUTED,
                 accent,
                 on_accent,
                 on_danger: Color32::WHITE,
@@ -172,12 +230,12 @@ impl Palette {
                     26,
                 ),
                 selection: Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 62),
-                code_bg: Color32::from_rgb(0x0b, 0x0b, 0x0f),
-                quote_bg: Color32::from_rgb(0x16, 0x16, 0x1f),
-                positive: Color32::from_rgb(0x4a, 0xde, 0x80),
-                warning: Color32::from_rgb(0xfb, 0xbf, 0x24),
-                danger: Color32::from_rgb(0xf8, 0x71, 0x71),
-                info: Color32::from_rgb(0x60, 0xa5, 0xfa),
+                code_bg: tokens::DARK_CODE_BG,
+                quote_bg: tokens::DARK_QUOTE_BG,
+                positive: tokens::DARK_SUCCESS,
+                warning: tokens::DARK_WARNING,
+                danger: tokens::DARK_ERROR,
+                info: tokens::DARK_INFO,
             },
             ThemeMode::Light => Self {
                 dark: false,
@@ -526,17 +584,17 @@ pub fn build_style(palette: &Palette, font_size: f32) -> Style {
         visuals: visuals(palette),
         ..Style::default()
     };
-    style.spacing.item_spacing = Vec2::new(12.0, 8.0); // Enhanced spacing
-    style.spacing.button_padding = Vec2::new(12.0, 8.0);
-    style.spacing.interact_size = Vec2::new(32.0, 28.0);
-    style.spacing.slider_width = 160.0;
-    style.spacing.combo_width = 160.0;
-    style.spacing.indent = 20.0;
-    style.spacing.scroll.bar_width = 12.0;
+    style.spacing.item_spacing = Vec2::new(spacing::SM, spacing::XS);
+    style.spacing.button_padding = Vec2::new(spacing::SM, spacing::XS);
+    style.spacing.interact_size = Vec2::new(spacing::XXL, 28.0);
+    style.spacing.slider_width = 40.0 * spacing::XXS;
+    style.spacing.combo_width = 40.0 * spacing::XXS;
+    style.spacing.indent = spacing::LG;
+    style.spacing.scroll.bar_width = spacing::SM;
     style.spacing.scroll.floating = true;
-    style.spacing.window_margin = Margin::same(20.0);
-    style.spacing.menu_margin = Margin::same(8.0);
-    style.animation_time = 0.18; // Slightly slower for more deliberate animation
+    style.spacing.window_margin = Margin::same(spacing::LG);
+    style.spacing.menu_margin = Margin::same(spacing::XS);
+    style.animation_time = motion::NORMAL;
 
     // Enhanced typography hierarchy
     style
@@ -571,7 +629,7 @@ fn visuals(p: &Palette) -> Visuals {
     v.faint_bg_color = p.hover;
     v.code_bg_color = p.code_bg;
     v.window_stroke = Stroke::new(1.5_f32, p.border); // Thicker borders
-    v.window_rounding = Rounding::same(12.0);
+    v.window_rounding = Rounding::same(radius::XL);
     v.menu_rounding = Rounding::same(10.0);
     v.window_shadow = Shadow {
         offset: Vec2::new(0.0, 12.0), // More prominent shadow
@@ -591,13 +649,13 @@ fn visuals(p: &Palette) -> Visuals {
     v.widgets.noninteractive.weak_bg_fill = p.panel;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.5_f32, p.border);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.5_f32, p.text);
-    v.widgets.noninteractive.rounding = Rounding::same(8.0); // More rounded
+    v.widgets.noninteractive.rounding = Rounding::same(radius::LG); // More rounded
 
     v.widgets.inactive.bg_fill = p.hover;
     v.widgets.inactive.weak_bg_fill = p.hover;
     v.widgets.inactive.bg_stroke = Stroke::new(1.5_f32, p.border);
     v.widgets.inactive.fg_stroke = Stroke::new(1.5_f32, p.text);
-    v.widgets.inactive.rounding = Rounding::same(8.0);
+    v.widgets.inactive.rounding = Rounding::same(radius::LG);
 
     v.widgets.hovered.bg_fill = p.active;
     // Transparent-fill buttons (ghost buttons) use weak_bg_fill: keep it in
@@ -605,19 +663,19 @@ fn visuals(p: &Palette) -> Visuals {
     v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_stroke = Stroke::new(1.5_f32, p.border);
     v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, p.strong);
-    v.widgets.hovered.rounding = Rounding::same(8.0);
+    v.widgets.hovered.rounding = Rounding::same(radius::LG);
 
     v.widgets.active.bg_fill = p.active;
     v.widgets.active.weak_bg_fill = p.active;
     v.widgets.active.bg_stroke = Stroke::new(2.0_f32, p.accent); // More prominent active state
     v.widgets.active.fg_stroke = Stroke::new(1.5_f32, p.strong);
-    v.widgets.active.rounding = Rounding::same(8.0);
+    v.widgets.active.rounding = Rounding::same(radius::LG);
 
     v.widgets.open.bg_fill = p.active;
     v.widgets.open.weak_bg_fill = p.hover;
     v.widgets.open.bg_stroke = Stroke::new(1.5_f32, p.border);
     v.widgets.open.fg_stroke = Stroke::new(1.5_f32, p.strong);
-    v.widgets.open.rounding = Rounding::same(8.0);
+    v.widgets.open.rounding = Rounding::same(radius::LG);
 
     v
 }
@@ -635,7 +693,8 @@ pub fn apply(ctx: &egui::Context, settings: &Settings) {
 mod tests {
     use super::kde_globals_text_disables_animations;
     use super::{
-        contrast, env_override_says_reduced, font, font_scale, set_font_scale, Palette, ACCENTS,
+        contrast, env_override_says_reduced, font, font_scale, set_font_scale, spacing, tokens,
+        Palette, ACCENTS,
     };
     use egui::{Color32, FontFamily};
     use nexus_storage::settings::ThemeMode;
@@ -703,6 +762,47 @@ mod tests {
                 !env_override_says_reduced(value),
                 "{value:?} should not opt in"
             );
+        }
+    }
+
+    #[test]
+    fn spacing_tokens_are_multiples_of_four() {
+        for value in [
+            spacing::XXS,
+            spacing::XS,
+            spacing::SM,
+            spacing::MD,
+            spacing::LG,
+            spacing::XL,
+            spacing::XXL,
+        ] {
+            assert_eq!(value % 4.0, 0.0, "spacing {value} must be a multiple of 4");
+        }
+    }
+
+    #[test]
+    fn dark_tokens_are_used_by_the_dark_palette() {
+        let p = Palette::new(ThemeMode::Dark, 0);
+        for (label, actual, token) in [
+            ("bg", p.bg, tokens::DARK_BG),
+            ("panel", p.panel, tokens::DARK_PANEL),
+            ("rail", p.rail, tokens::DARK_RAIL),
+            ("card", p.card, tokens::DARK_CARD),
+            ("hover", p.hover, tokens::DARK_HOVER),
+            ("active", p.active, tokens::DARK_ACTIVE),
+            ("border", p.border, tokens::DARK_BORDER),
+            ("border_soft", p.border_soft, tokens::DARK_BORDER_SOFT),
+            ("text", p.text, tokens::DARK_TEXT),
+            ("muted", p.muted, tokens::DARK_TEXT_SECONDARY),
+            ("faint", p.faint, tokens::DARK_TEXT_MUTED),
+            ("code_bg", p.code_bg, tokens::DARK_CODE_BG),
+            ("quote_bg", p.quote_bg, tokens::DARK_QUOTE_BG),
+            ("positive", p.positive, tokens::DARK_SUCCESS),
+            ("warning", p.warning, tokens::DARK_WARNING),
+            ("danger", p.danger, tokens::DARK_ERROR),
+            ("info", p.info, tokens::DARK_INFO),
+        ] {
+            assert_eq!(actual, token, "{label} must come from the dark token table");
         }
     }
 
