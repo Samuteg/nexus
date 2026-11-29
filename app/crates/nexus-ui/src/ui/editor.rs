@@ -1334,7 +1334,7 @@ fn reader_view(
 
     if tag_action.is_some() {
         app.sidebar = Sidebar::Tags;
-        app.left_open = true;
+        app.right_open = true;
         app.remember_workspace();
     }
 

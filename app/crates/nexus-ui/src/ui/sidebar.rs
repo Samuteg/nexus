@@ -22,6 +22,7 @@ const FOOTER_HEIGHT: f32 = 132.0;
 
 pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     match app.sidebar {
+        Sidebar::Connections => {}
         Sidebar::Files => {
             let full = ui.max_rect();
             let tree_top =
@@ -363,7 +364,7 @@ fn sidebar_footer(app: &mut NexusApp, ui: &mut Ui) {
                 app.run_command(cmd);
             } else if label == "Tarefas" {
                 app.sidebar = Sidebar::Tasks;
-                app.left_open = true;
+                app.right_open = true;
             }
         }
     }

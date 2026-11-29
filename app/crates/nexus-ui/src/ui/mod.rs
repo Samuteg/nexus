@@ -25,10 +25,6 @@ const TOP_BAR_HEIGHT: f32 = 50.0;
 const BREADCRUMB_HEIGHT: f32 = 22.0;
 /// Icon rails (left ToolRail + far utility strip). Spec: 48–56 px.
 const RAIL_WIDTH: f32 = 52.0;
-/// Preferred sidebar width; hard floor applies only when the window is narrow.
-const SIDEBAR_PREF_MIN: f32 = 245.0;
-const SIDEBAR_PREF_MAX: f32 = 270.0;
-const SIDEBAR_HARD_FLOOR: f32 = 200.0;
 /// Preferred context/right panel width; hard floor when adapting.
 const CONTEXT_PREF_MIN: f32 = 285.0;
 const CONTEXT_PREF_MAX: f32 = 315.0;
@@ -160,54 +156,21 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
         );
     panel.show(ctx, |ui| rail(app, ui));
 
-    // Responsive budget: the editor keeps a usable width instead of collapsing to
-    // a few pixels when the window (or the screen) is narrow.
+    // Responsive budget: the workspace has one contextual panel on the right.
+    // File/search/task navigation is a mode of that panel; there is no second
+    // file-explorer column on the left.
     let screen_w = ctx.screen_rect().width();
-    let show_sidebar = app.left_open && screen_w >= theme::SIDEBAR_BREAKPOINT;
     let show_right = app.right_open && screen_w >= theme::RIGHT_BREAKPOINT;
     // Budget the two global rails first, then reserve a readable center region.
-    // The Graph inspector lives in the same right context panel as backlinks;
-    // it must not consume another slice of the central canvas.
     let horizontal = (screen_w - RAIL_WIDTH * 2.0).max(0.0);
     let center_min = if app.graph_open { 420.0 } else { 360.0 };
     let side_budget = (horizontal - center_min).max(0.0);
-    let (left_min, left_max) = panel_range(
-        (side_budget - CONTEXT_PREF_MIN).max(0.0),
-        SIDEBAR_PREF_MIN,
-        SIDEBAR_PREF_MAX,
-        SIDEBAR_HARD_FLOOR,
-    );
-    let left_for_right = app.left_width.clamp(left_min, left_max);
     let (right_min, right_max) = panel_range(
-        (side_budget - left_for_right).max(0.0),
+        side_budget,
         CONTEXT_PREF_MIN,
         CONTEXT_PREF_MAX,
         CONTEXT_HARD_FLOOR,
     );
-
-    if show_sidebar {
-        let default_left = app
-            .left_width
-            .clamp(SIDEBAR_PREF_MIN, SIDEBAR_PREF_MAX)
-            .clamp(left_min, left_max);
-        let sidebar = egui::SidePanel::left("sidebar")
-            .resizable(true)
-            .default_width(default_left)
-            .width_range(left_min..=left_max.max(left_min))
-            .frame(
-                Frame::none()
-                    .fill(panel_fill)
-                    .stroke(Stroke::new(1.0_f32, border_soft))
-                    .inner_margin(Margin::symmetric(10.0, 8.0)),
-            );
-        let response = sidebar.show(ctx, |ui| sidebar::show(app, ui));
-        let width = response.response.rect.width();
-        // Only remember widths the person actually chose; a clamped width would
-        // otherwise stick after the window grows again.
-        if width <= left_max {
-            app.left_width = width;
-        }
-    }
 
     if show_right {
         let default_right = app
@@ -227,8 +190,10 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
         let response = right.show(ctx, |ui| {
             if app.graph_open {
                 graph::show_inspector(app, ui);
-            } else {
+            } else if app.sidebar == Sidebar::Connections {
                 right::show(app, ui);
+            } else {
+                sidebar::show(app, ui);
             }
         });
         let width = response.response.rect.width();
@@ -726,13 +691,13 @@ fn breadcrumb_bar(app: &mut NexusApp, ctx: &egui::Context) {
         Some(CrumbAction::Root) => {
             app.selected_dir.clear();
             app.sidebar = Sidebar::Files;
-            app.left_open = true;
+            app.right_open = true;
             app.remember_workspace();
         }
         Some(CrumbAction::Dir(dir)) => {
             app.selected_dir = dir;
             app.sidebar = Sidebar::Files;
-            app.left_open = true;
+            app.right_open = true;
             app.remember_workspace();
         }
         None => {}
@@ -835,14 +800,14 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
             }
 
             ui.add_space(10.0);
-            // Ctrl+/ only toggles the panel; it does not select the Files view.
+            // Ctrl+/ toggles the single right contextual panel.
             rail_item(
                 ui,
                 p,
                 Icon::Files,
                 Sidebar::Files,
                 "Mostrar/ocultar painel  Ctrl+/",
-                app.sidebar == Sidebar::Files && app.left_open,
+                app.sidebar == Sidebar::Files && app.right_open,
                 &mut action,
             );
             rail_item(
@@ -851,7 +816,7 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
                 Icon::Search,
                 Sidebar::Search,
                 "Busca  Ctrl+F",
-                app.sidebar == Sidebar::Search && app.left_open,
+                app.sidebar == Sidebar::Search && app.right_open,
                 &mut action,
             );
             rail_item(
@@ -860,7 +825,7 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
                 Icon::Star,
                 Sidebar::Favorites,
                 "Favoritos",
-                app.sidebar == Sidebar::Favorites && app.left_open,
+                app.sidebar == Sidebar::Favorites && app.right_open,
                 &mut action,
             );
             rail_item(
@@ -869,7 +834,7 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
                 Icon::Hash,
                 Sidebar::Tags,
                 "Tags",
-                app.sidebar == Sidebar::Tags && app.left_open,
+                app.sidebar == Sidebar::Tags && app.right_open,
                 &mut action,
             );
             rail_item(
@@ -878,7 +843,7 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
                 Icon::Clock,
                 Sidebar::Today,
                 "Hoje  Ctrl+Shift+D",
-                app.sidebar == Sidebar::Today && app.left_open,
+                app.sidebar == Sidebar::Today && app.right_open,
                 &mut action,
             );
             rail_item(
@@ -887,7 +852,7 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
                 Icon::Check,
                 Sidebar::Tasks,
                 "Tarefas",
-                app.sidebar == Sidebar::Tasks && app.left_open,
+                app.sidebar == Sidebar::Tasks && app.right_open,
                 &mut action,
             );
 
@@ -937,11 +902,11 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
         Some(RailAction::ToggleTheme) => app.run_command(Command::ToggleTheme),
         Some(RailAction::Settings) => app.run_command(Command::Settings),
         Some(RailAction::Sidebar(target)) => {
-            if app.sidebar == target && app.left_open {
-                app.left_open = false;
+            if app.sidebar == target && app.right_open {
+                app.right_open = false;
             } else {
                 app.sidebar = target;
-                app.left_open = true;
+                app.right_open = true;
                 if target == Sidebar::Search {
                     app.search_focus = true;
                 }
@@ -1020,6 +985,7 @@ fn far_rail(app: &mut NexusApp, ui: &mut Ui) {
             if widgets::ghost_icon_button(ui, Icon::PanelRight, p, "Painel de conexões  Ctrl+\\")
                 .clicked()
             {
+                app.sidebar = Sidebar::Connections;
                 action = Some(Command::ToggleRight);
             }
             if widgets::ghost_icon_button(ui, Icon::Search, p, "Buscar no vault  Ctrl+K").clicked()

@@ -23,6 +23,7 @@ pub enum Screen {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sidebar {
+    Connections,
     Files,
     Search,
     Favorites,
@@ -34,6 +35,7 @@ pub enum Sidebar {
 impl Sidebar {
     pub fn key(self) -> &'static str {
         match self {
+            Sidebar::Connections => "connections",
             Sidebar::Files => "files",
             Sidebar::Search => "search",
             Sidebar::Favorites => "favorites",
@@ -44,12 +46,13 @@ impl Sidebar {
     }
     pub fn from_key(key: &str) -> Self {
         match key {
+            "connections" => Sidebar::Connections,
             "search" => Sidebar::Search,
             "favorites" => Sidebar::Favorites,
             "tags" => Sidebar::Tags,
             "today" => Sidebar::Today,
             "tasks" => Sidebar::Tasks,
-            _ => Sidebar::Files,
+            _ => Sidebar::Connections,
         }
     }
 }
@@ -362,7 +365,7 @@ pub struct NexusApp {
 impl NexusApp {
     pub fn new(settings: Settings, shot: Option<PathBuf>) -> Self {
         let palette = Palette::new(settings.theme, settings.accent);
-        let sidebar = Sidebar::Files;
+        let sidebar = Sidebar::Connections;
         let mut app = Self {
             settings,
             palette,
@@ -2219,7 +2222,7 @@ impl NexusApp {
                 }
                 self.screen = Screen::Workspace;
                 self.sidebar = Sidebar::Search;
-                self.left_open = true;
+                self.right_open = true;
                 self.search_focus = true;
             }
             Command::ToggleTheme => {
@@ -2265,7 +2268,7 @@ impl NexusApp {
                 }
             }
             Command::ToggleSidebar => {
-                self.left_open = !self.left_open;
+                self.right_open = !self.right_open;
                 self.remember_workspace();
             }
             Command::ToggleRight => {
