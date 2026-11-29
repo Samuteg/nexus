@@ -15,6 +15,24 @@ pub const ACCENTS: [(&str, Color32); 4] = [
     ("Rosa", Color32::from_rgb(0xf4, 0x72, 0xb6)),
 ];
 
+/// Design tokens (ETAPA 11) — paleta de referência do NEXUS.
+pub mod tokens {
+    use egui::Color32;
+    pub const PRIMARY: Color32 = Color32::from_rgb(0x79, 0x65, 0xf5);
+    pub const PRIMARY_LIGHT: Color32 = Color32::from_rgb(0xee, 0xe9, 0xff);
+    pub const PRIMARY_HOVER: Color32 = Color32::from_rgb(0x6b, 0x56, 0xe8);
+    pub const BACKGROUND: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+    pub const SURFACE: Color32 = Color32::from_rgb(0xf8, 0xf7, 0xf2);
+    pub const CANVAS: Color32 = Color32::from_rgb(0xfa, 0xf7, 0xef);
+    pub const BORDER: Color32 = Color32::from_rgb(0xe9, 0xe4, 0xd9);
+    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0x28, 0x25, 0x22);
+    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x6b, 0x66, 0x60);
+    pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x6e, 0x69, 0x64);
+    pub const SUCCESS: Color32 = Color32::from_rgb(0x26, 0x9b, 0x69);
+    pub const WARNING: Color32 = Color32::from_rgb(0xd6, 0x9a, 0x39);
+    pub const ERROR: Color32 = Color32::from_rgb(0xd8, 0x5d, 0x5d);
+}
+
 /// Minimum WCAG AA contrast for normal-size text.
 const AA_TEXT_CONTRAST: f32 = 4.5;
 
@@ -163,36 +181,41 @@ impl Palette {
             },
             ThemeMode::Light => Self {
                 dark: false,
-                // Enhanced light theme with better contrast
-                bg: Color32::from_rgb(0xff, 0xff, 0xf8),
-                panel: Color32::from_rgb(0xfc, 0xfc, 0xfd),
-                rail: Color32::from_rgb(0xee, 0xef, 0xf3),
-                card: Color32::from_rgb(0xff, 0xff, 0xff),
-                hover: Color32::from_rgb(0xee, 0xee, 0xf5),
-                active: Color32::from_rgb(0xe0, 0xe0, 0xe7),
-                border: Color32::from_rgb(0xde, 0xde, 0xe7),
-                border_soft: Color32::from_rgb(0xe9, 0xee, 0xf0),
-                text: Color32::from_rgb(0x26, 0x26, 0x2e),
-                strong: Color32::from_rgb(0x11, 0x11, 0x16),
-                muted: Color32::from_rgb(0x65, 0x65, 0x6f),
-                faint: Color32::from_rgb(0x70, 0x70, 0x7e),
+                // Tokens ETAPA 11 (paleta de referência)
+                bg: tokens::BACKGROUND,
+                panel: tokens::SURFACE,
+                rail: tokens::SURFACE,
+                card: tokens::BACKGROUND,
+                hover: tokens::PRIMARY_LIGHT,
+                active: tokens::PRIMARY_LIGHT,
+                border: tokens::BORDER,
+                border_soft: tokens::BORDER,
+                text: tokens::TEXT_PRIMARY,
+                strong: tokens::TEXT_PRIMARY,
+                muted: tokens::TEXT_SECONDARY,
+                faint: tokens::TEXT_MUTED,
                 accent,
                 on_accent,
                 on_danger: Color32::WHITE,
                 accent_text: accent,
                 accent_soft: Color32::from_rgba_unmultiplied(
-                    accent.r(),
-                    accent.g(),
-                    accent.b(),
+                    tokens::PRIMARY.r(),
+                    tokens::PRIMARY.g(),
+                    tokens::PRIMARY.b(),
                     20,
                 ),
-                selection: Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 40),
-                code_bg: Color32::from_rgb(0xf0, 0xf0, 0xf5),
-                quote_bg: Color32::from_rgb(0xf8, 0xf8, 0xfb),
-                positive: Color32::from_rgb(0x15, 0x9f, 0x5a),
-                warning: Color32::from_rgb(0xb4, 0x7c, 0x00),
-                danger: Color32::from_rgb(0xd6, 0x3b, 0x3b),
-                info: Color32::from_rgb(0x1d, 0x6f, 0xd0),
+                selection: Color32::from_rgba_unmultiplied(
+                    tokens::PRIMARY.r(),
+                    tokens::PRIMARY.g(),
+                    tokens::PRIMARY.b(),
+                    40,
+                ),
+                code_bg: tokens::SURFACE,
+                quote_bg: tokens::PRIMARY_LIGHT,
+                positive: tokens::SUCCESS,
+                warning: tokens::WARNING,
+                danger: tokens::ERROR,
+                info: tokens::PRIMARY,
             },
         };
         palette.on_danger = readable_on(palette.danger);
