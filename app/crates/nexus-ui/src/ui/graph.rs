@@ -8,8 +8,8 @@ use crate::icons::Icon;
 use crate::theme::{self, Palette};
 use crate::ui::widgets;
 use egui::{
-    pos2, vec2, Align, Align2, Color32, Frame, Layout, RichText, Rounding, ScrollArea, Sense,
-    Stroke, Ui, UiBuilder, Vec2,
+    pos2, vec2, Align2, Color32, Frame, Rect, RichText, Rounding, ScrollArea, Sense, Stroke, Ui,
+    Vec2,
 };
 use nexus_storage::repository::VaultRepository;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -45,6 +45,7 @@ pub struct GraphState {
     orphans_only: bool,
     local_focus: bool,
     global_scope: bool,
+    group_by_folder: bool,
     show_tags: bool,
     fit_requested: bool,
 }
@@ -65,8 +66,9 @@ impl Default for GraphState {
             orphans_only: false,
             local_focus: false,
             global_scope: true,
+            group_by_folder: false,
             show_tags: true,
-            fit_requested: false,
+            fit_requested: true,
         }
     }
 }
@@ -183,8 +185,8 @@ fn relax(count: usize, edges: &[Edge], nodes: &mut [Node]) {
             for j in (i + 1)..count {
                 let away = nodes[j].pos - nodes[i].pos;
                 let dist = away.length();
-                if dist > 0.01 && dist < 140.0 {
-                    let push = away / dist * (140.0 - dist) * 0.08;
+                if dist > 0.01 && dist < 190.0 {
+                    let push = away / dist * (190.0 - dist) * 0.08;
                     delta[i] -= push;
                     delta[j] += push;
                 }
@@ -195,8 +197,8 @@ fn relax(count: usize, edges: &[Edge], nodes: &mut [Node]) {
         for edge in edges {
             let along = nodes[edge.b].pos - nodes[edge.a].pos;
             let dist = along.length();
-            if dist > 170.0 {
-                let pull = along / dist * (dist - 170.0) * 0.025;
+            if dist > 210.0 {
+                let pull = along / dist * (dist - 210.0) * 0.025;
                 delta[edge.a] += pull;
                 delta[edge.b] -= pull;
             }
@@ -231,6 +233,47 @@ fn visible_nodes(state: &GraphState) -> Vec<usize> {
                 || node.tags.iter().any(|tag| state.filter_tags.contains(tag))
         })
         .map(|(i, _)| i)
+        .collect()
+}
+
+fn display_positions(state: &GraphState, visible: &[usize]) -> Vec<Vec2> {
+    let folders: BTreeSet<String> = visible
+        .iter()
+        .map(|idx| {
+            state.nodes[*idx]
+                .rel
+                .rsplit_once('/')
+                .map(|(folder, _)| folder.to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    if !state.group_by_folder || folders.len() < 2 {
+        return state.nodes.iter().map(|node| node.pos).collect();
+    }
+
+    let radius = (folders.len() as f32 * 52.0).clamp(150.0, 320.0);
+    let folder_angles: HashMap<String, f32> = folders
+        .iter()
+        .enumerate()
+        .map(|(index, folder)| {
+            (
+                folder.clone(),
+                index as f32 / folders.len() as f32 * std::f32::consts::TAU,
+            )
+        })
+        .collect();
+    state
+        .nodes
+        .iter()
+        .map(|node| {
+            let folder = node
+                .rel
+                .rsplit_once('/')
+                .map(|(folder, _)| folder)
+                .unwrap_or_default();
+            let angle = folder_angles.get(folder).copied().unwrap_or_default();
+            vec2(angle.cos() * radius, angle.sin() * radius) + node.pos * 0.2
+        })
         .collect()
 }
 
@@ -270,17 +313,33 @@ fn suggestions(app: &NexusApp, state: &GraphState) -> Vec<(String, String, usize
     out
 }
 
-/// Public entry point: the graph replaces the editor while it is open.
-pub fn show(app: &mut NexusApp, ui: &mut Ui) {
+fn current_state(app: &mut NexusApp) -> GraphState {
     let sig = signature(app);
     let mut state = std::mem::take(&mut app.graph);
     if state.signature != sig {
         rebuild(app, &mut state);
         state.signature = sig;
     }
+    state
+}
 
-    let p = app.palette.clone();
-    let tags_all: Vec<(String, usize)> = app
+/// Refresh graph data once before the split inspector/canvas render pass.
+pub fn prepare(app: &mut NexusApp) {
+    app.graph = current_state(app);
+}
+
+struct GraphData {
+    tags: Vec<(String, usize)>,
+    folders: BTreeSet<String>,
+    suggestions: Vec<(String, String, usize)>,
+    visible: Vec<usize>,
+    edges: usize,
+    orphans: usize,
+    density: f32,
+}
+
+fn graph_data(app: &NexusApp, state: &GraphState) -> GraphData {
+    let tags_all = app
         .index
         .as_ref()
         .map(|index| index.all_tags())
@@ -299,9 +358,8 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
         })
         .unwrap_or_default();
     folders.insert(String::new());
-    let suggestions = suggestions(app, &state);
-
-    let visible = visible_nodes(&state);
+    let suggestions = suggestions(app, state);
+    let visible = visible_nodes(state);
     let edge_count = state
         .edges
         .iter()
@@ -313,6 +371,43 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     } else {
         0.0
     };
+    GraphData {
+        tags: tags_all,
+        folders,
+        suggestions,
+        visible,
+        edges: edge_count,
+        orphans: orphan_count,
+        density,
+    }
+}
+
+/// Inspector for graph-specific metrics and filters, hosted by the global
+/// context panel so the graph canvas can use the full central workspace.
+pub fn show_inspector(app: &mut NexusApp, ui: &mut Ui) {
+    let mut state = std::mem::take(&mut app.graph);
+    let p = app.palette.clone();
+    let data = graph_data(app, &state);
+    sidebar(
+        ui,
+        &p,
+        &mut state,
+        &data.tags,
+        &data.folders,
+        &data.suggestions,
+        data.visible.len(),
+        data.edges,
+        data.orphans,
+        data.density,
+    );
+    app.graph = state;
+}
+
+/// Paints the graph toolbar and canvas in the full central workspace.
+pub fn show(app: &mut NexusApp, ui: &mut Ui) {
+    let mut state = std::mem::take(&mut app.graph);
+    let p = app.palette.clone();
+    let visible = visible_nodes(&state);
 
     let mut open_note: Option<String> = None;
     // Toolbar: Global | Local, Filtros and overflow (reference layout).
@@ -363,42 +458,7 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
         ui.add_space(6.0);
         widgets::icon_button(ui, Icon::More, 15.0, p.muted, "Mais opções do grafo");
     });
-    // Explicit rects: `available_height()` inside a horizontal layout is only
-    // the current row, so the canvas must be given the full panel area.
-    let area = ui.available_rect_before_wrap();
-    let side_w = 260.0_f32.min(area.width() * 0.42);
-    let side_rect = egui::Rect::from_min_size(area.min, vec2(side_w, area.height()));
-    let canvas_rect = egui::Rect::from_min_size(
-        pos2(area.min.x + side_w, area.min.y),
-        vec2(area.width() - side_w, area.height()),
-    );
-    ui.allocate_new_ui(
-        UiBuilder::new()
-            .max_rect(side_rect)
-            .layout(Layout::top_down(Align::Min)),
-        |ui| {
-            sidebar(
-                ui,
-                &p,
-                &mut state,
-                &tags_all,
-                &folders,
-                &suggestions,
-                visible.len(),
-                edge_count,
-                orphan_count,
-                density,
-            );
-        },
-    );
-    ui.allocate_new_ui(
-        UiBuilder::new()
-            .max_rect(canvas_rect)
-            .layout(Layout::top_down(Align::Min)),
-        |ui| {
-            canvas(ui, &p, &mut state, &visible, &mut open_note);
-        },
-    );
+    canvas(ui, &p, &mut state, &visible, &mut open_note);
 
     app.graph = state;
     if let Some(rel) = open_note {
@@ -433,9 +493,10 @@ fn sidebar(
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    stat_card(ui, p, "Notas", &notes.to_string());
-                    stat_card(ui, p, "Conexões", &edges.to_string());
-                    stat_card(ui, p, "Órfãs", &orphans.to_string());
+                    let card_width = ((ui.available_width() - 12.0) / 3.0).clamp(54.0, 82.0);
+                    stat_card(ui, p, "Notas", &notes.to_string(), card_width);
+                    stat_card(ui, p, "Conexões", &edges.to_string(), card_width);
+                    stat_card(ui, p, "Órfãs", &orphans.to_string(), card_width);
                 });
                 ui.add_space(6.0);
                 ui.label(
@@ -472,11 +533,41 @@ fn sidebar(
                 );
                 ui.add_space(12.0);
 
+                if state.selected.is_some() {
+                    if widgets::ghost_button(
+                        ui,
+                        if state.local_focus {
+                            "Sair do foco local"
+                        } else {
+                            "Foco local"
+                        },
+                        p,
+                        state.local_focus,
+                    )
+                    .on_hover_text("Realça a nota escolhida e suas conexões próximas")
+                    .clicked()
+                    {
+                        state.local_focus = !state.local_focus;
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Escolha uma sugestão para ativar o foco local.")
+                            .font(theme::font(
+                                theme::font_size::CAPTION,
+                                theme::proportional(),
+                            ))
+                            .color(p.faint),
+                    );
+                }
+                ui.add_space(12.0);
+
                 widgets::section_label(ui, "Filtros", p);
                 ui.add_space(4.0);
                 switch(ui, p, "Mostrar tags", &mut state.show_tags);
                 switch(ui, p, "Mostrar órfãs", &mut state.orphans_only);
-                switch(ui, p, "Agrupar por pasta", &mut state.global_scope);
+                if switch(ui, p, "Agrupar por pasta", &mut state.group_by_folder) {
+                    state.fit_requested = true;
+                }
 
                 let current = if state.filter_folder.is_empty() {
                     "Todas as pastas"
@@ -617,8 +708,8 @@ fn sidebar(
     });
 }
 
-fn stat_card(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(82.0, 62.0), Sense::hover());
+fn stat_card(ui: &mut Ui, p: &Palette, label: &str, value: &str, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 62.0), Sense::hover());
     ui.painter().rect_filled(rect, Rounding::same(8.0), p.hover);
     ui.painter().rect_stroke(
         rect,
@@ -641,7 +732,8 @@ fn stat_card(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
     );
 }
 
-fn switch(ui: &mut Ui, p: &Palette, label: &str, on: &mut bool) {
+fn switch(ui: &mut Ui, p: &Palette, label: &str, on: &mut bool) -> bool {
+    let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 16.0), Sense::click());
@@ -659,6 +751,7 @@ fn switch(ui: &mut Ui, p: &Palette, label: &str, on: &mut bool) {
             .circle_filled(pos2(knob, rect.center().y), 6.0, Color32::WHITE);
         if resp.clicked() {
             *on = !*on;
+            changed = true;
         }
         resp.on_hover_text(label);
         ui.label(
@@ -667,6 +760,7 @@ fn switch(ui: &mut Ui, p: &Palette, label: &str, on: &mut bool) {
                 .color(p.text),
         );
     });
+    changed
 }
 
 fn legend(ui: &mut Ui, p: &Palette, color: Color32, label: &str) {
@@ -693,13 +787,14 @@ fn canvas(
     open: &mut Option<String>,
 ) {
     let rect = ui.available_rect_before_wrap();
-    let response = ui.allocate_rect(rect, Sense::click_and_drag());
+    let mut response = ui.allocate_rect(rect, Sense::click_and_drag());
     let fill = if p.dark { p.bg } else { theme::tokens::CANVAS };
     ui.painter().rect_filled(rect, 0.0, fill);
 
+    let positions = display_positions(state, visible);
     if state.fit_requested {
         state.fit_requested = false;
-        fit(rect, state, visible);
+        fit(rect, state, visible, &positions);
     }
 
     // Dotted grid in graph space, so panning and zooming move it with the notes.
@@ -756,23 +851,25 @@ fn canvas(
             p.border
         };
         ui.painter().line_segment(
-            [to_screen(a.pos), to_screen(b.pos)],
+            [to_screen(positions[edge.a]), to_screen(positions[edge.b])],
             Stroke::new((1.2 * state.zoom).clamp(1.0, 2.5), color),
         );
     }
 
     let mouse = ui.input(|i| i.pointer.hover_pos());
     let mut hovered: Option<String> = None;
-    let radius = (18.0 * state.zoom).clamp(9.0, 32.0);
+    let card_size = vec2(
+        (152.0 * state.zoom).clamp(84.0, 184.0),
+        (48.0 * state.zoom).clamp(32.0, 60.0),
+    );
     for idx in visible {
         let node = &state.nodes[*idx];
-        let center = to_screen(node.pos);
-        if !rect.contains(center) {
+        let center = to_screen(positions[*idx]);
+        let card = Rect::from_center_size(center, card_size);
+        if !rect.intersects(card) {
             continue;
         }
-        let hit = mouse
-            .map(|m| (m - center).length() <= radius + 5.0)
-            .unwrap_or(false);
+        let hit = mouse.map(|m| card.expand(4.0).contains(m)).unwrap_or(false);
         if hit {
             hovered = Some(node.rel.clone());
         }
@@ -782,7 +879,7 @@ fn canvas(
         let fill = if selected {
             p.accent
         } else if node.orphan {
-            p.warning.gamma_multiply(0.30)
+            p.warning.gamma_multiply(if p.dark { 0.16 } else { 0.10 })
         } else {
             p.card
         };
@@ -798,36 +895,53 @@ fn canvas(
         };
         let alpha = if fade { 0.35 } else { 1.0 };
         ui.painter()
-            .circle_filled(center, radius, fill.gamma_multiply(alpha));
-        ui.painter().circle_stroke(
-            center,
-            radius,
+            .rect_filled(card, Rounding::same(9.0), fill.gamma_multiply(alpha));
+        ui.painter().rect_stroke(
+            card,
+            Rounding::same(9.0),
             Stroke::new(
-                if selected { 2.5 } else { 1.0_f32 },
+                if selected { 2.0 } else { 1.0_f32 },
                 stroke_color.gamma_multiply(alpha),
             ),
         );
         if selected {
-            ui.painter().circle_stroke(
-                center,
-                radius + 4.0,
+            ui.painter().rect_stroke(
+                card.expand(3.0),
+                Rounding::same(11.0),
                 Stroke::new(1.0_f32, p.accent.gamma_multiply(0.45)),
             );
         }
-        let label = if hovered.as_deref() == Some(node.rel.as_str()) {
-            format!("{} · {}", short(&node.title, 16), node.degree)
+        let dot_color = if selected {
+            p.on_accent
+        } else if node.orphan {
+            p.warning
         } else {
-            short(&node.title, 20)
+            p.accent
+        };
+        ui.painter().circle_filled(
+            pos2(card.left() + 15.0, card.center().y),
+            4.0,
+            dot_color.gamma_multiply(alpha),
+        );
+        let max_chars = ((card.width() - 42.0) / 7.0).floor().clamp(4.0, 19.0) as usize;
+        let title = short(&node.title, max_chars);
+        let label = if hovered.as_deref() == Some(node.rel.as_str()) {
+            format!("{title} · {}", node.degree)
+        } else {
+            title
         };
         ui.painter().text(
-            pos2(center.x, center.y + radius + 5.0),
-            Align2::CENTER_TOP,
+            pos2(card.left() + 26.0, card.center().y),
+            Align2::LEFT_CENTER,
             label,
             theme::font(theme::font_size::CAPTION, theme::medium()),
             if fade { p.faint } else { ink },
         );
     }
     state.hovered = hovered.clone();
+    if let Some(rel) = hovered.as_ref() {
+        response = response.on_hover_text(rel.clone());
+    }
 
     if response.clicked() {
         if let Some(rel) = hovered {
@@ -853,16 +967,17 @@ fn canvas(
     }
 }
 
-fn fit(rect: egui::Rect, state: &mut GraphState, visible: &[usize]) {
+fn fit(rect: egui::Rect, state: &mut GraphState, visible: &[usize], positions: &[Vec2]) {
     let Some(first) = visible.first() else { return };
-    let mut min = state.nodes[*first].pos;
+    let mut min = positions[*first];
     let mut max = min;
     for idx in visible {
-        let pos = state.nodes[*idx].pos;
+        let pos = positions[*idx];
         min = min.min(pos);
         max = max.max(pos);
     }
-    let span = (max - min) + vec2(140.0, 140.0);
+    // Leave room for the card footprint as well as the center-to-center span.
+    let span = (max - min) + vec2(220.0, 120.0);
     let zoom = (rect.width() / span.x)
         .min(rect.height() / span.y)
         .clamp(0.25, 1.6);

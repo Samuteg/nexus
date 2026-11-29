@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 pub use nexus_core::theme_types::{accent_count, ThemeMode};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceState {
     pub last_note: Option<String>,
@@ -17,6 +17,21 @@ pub struct WorkspaceState {
     pub left_open: bool,
     pub right_open: bool,
     pub read_mode: bool,
+}
+
+impl Default for WorkspaceState {
+    fn default() -> Self {
+        Self {
+            last_note: None,
+            expanded: Vec::new(),
+            favorites: Vec::new(),
+            recent_notes: Vec::new(),
+            sidebar: "files".to_string(),
+            left_open: true,
+            right_open: true,
+            read_mode: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -36,7 +51,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: ThemeMode::Dark,
+            theme: ThemeMode::Light,
             accent: 0,
             font_size: 15.0,
             reading_size: 16.5,
@@ -295,6 +310,19 @@ mod tests {
     fn trait_check_workspacestate_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<WorkspaceState>();
+    }
+
+    #[test]
+    fn new_workspaces_start_with_both_panels_open() {
+        let workspace = WorkspaceState::default();
+        assert!(workspace.left_open);
+        assert!(workspace.right_open);
+        assert_eq!(workspace.sidebar, "files");
+    }
+
+    #[test]
+    fn new_settings_use_the_light_theme() {
+        assert_eq!(Settings::default().theme, ThemeMode::Light);
     }
 
     #[test]

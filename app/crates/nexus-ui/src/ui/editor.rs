@@ -241,16 +241,22 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     let p = app.palette.clone();
 
     if app.tabs.is_empty() {
-        let clicked = widgets::empty_state(
-            ui,
-            Icon::File,
-            "Nenhuma nota aberta",
-            "Abra uma nota pela barra lateral, pela busca ou pela paleta de comandos.",
-            Some("Nova nota"),
-            &p,
-        )
-        .map(|r| r.clicked())
-        .unwrap_or(false);
+        let available = ui.available_size();
+        let mut clicked = false;
+        ui.allocate_ui_with_layout(available, Layout::top_down(Align::Center), |ui| {
+            // Center the invitation in the editor instead of leaving it at the
+            // top edge; keep a modest top allowance for the shared tab row.
+            ui.add_space(((available.y - 190.0) * 0.5 - 52.0).max(8.0));
+            clicked = widgets::empty_state(
+                ui,
+                Icon::File,
+                "Nenhuma nota aberta",
+                "Crie uma nota ou abra um documento pela barra lateral, busca ou paleta.",
+                Some("Nova nota"),
+                &p,
+            )
+            .is_some_and(|response| response.clicked());
+        });
         if clicked {
             app.run_command(Command::NewNote);
         }

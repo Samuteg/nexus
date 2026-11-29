@@ -362,10 +362,13 @@ pub fn empty_state(
                 .color(palette.strong),
         );
         ui.add_space(3.0);
-        ui.label(
-            RichText::new(body)
-                .font(theme::font(font_size::BUTTON, theme::proportional()))
-                .color(palette.muted),
+        ui.add(
+            egui::Label::new(
+                RichText::new(body)
+                    .font(theme::font(font_size::BUTTON, theme::proportional()))
+                    .color(palette.muted),
+            )
+            .wrap(),
         );
         if let Some(action) = action {
             ui.add_space(16.0);

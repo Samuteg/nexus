@@ -97,6 +97,9 @@ pub fn root(app: &mut NexusApp, ctx: &egui::Context) {
 fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
     top_bar(app, ctx);
     breadcrumb_bar(app, ctx);
+    if app.graph_open {
+        graph::prepare(app);
+    }
 
     // Colour32 is Copy: keep the values we need for the panel frames instead
     // of cloning the whole palette every frame (and holding a borrow of app
@@ -145,14 +148,18 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
     let screen_w = ctx.screen_rect().width();
     let show_sidebar = app.left_open && screen_w >= theme::SIDEBAR_BREAKPOINT;
     let show_right = app.right_open && screen_w >= theme::RIGHT_BREAKPOINT;
-    let budget = (screen_w - 50.0 - 420.0).max(0.0);
-    let left_max = budget.clamp(220.0, 430.0);
-    let right_max = (budget - app.left_width.min(left_max)).clamp(240.0, 430.0);
+    // Budget the two global rails first, then reserve a readable center region.
+    // The Graph inspector lives in the same right context panel as backlinks;
+    // it must not consume another slice of the central canvas.
+    let horizontal = (screen_w - 100.0).max(0.0);
+    let center_min = if app.graph_open { 420.0 } else { 360.0 };
+    let left_max = (horizontal - center_min - 240.0).clamp(220.0, 270.0);
+    let right_max = (horizontal - center_min - app.left_width.min(left_max)).clamp(240.0, 315.0);
 
     if show_sidebar {
         let sidebar = egui::SidePanel::left("sidebar")
             .resizable(true)
-            .default_width(220.0)
+            .default_width(app.left_width.clamp(245.0, 270.0).min(left_max))
             .width_range(220.0..=left_max.max(220.0))
             .frame(
                 Frame::none()
@@ -172,7 +179,11 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
     if show_right {
         let right = egui::SidePanel::right("right_panel")
             .resizable(true)
-            .default_width(app.right_width.min(right_max))
+            .default_width(if app.graph_open {
+                app.right_width.clamp(285.0, 315.0).min(right_max)
+            } else {
+                app.right_width.min(right_max)
+            })
             .width_range(240.0..=right_max)
             .frame(
                 Frame::none()
@@ -180,7 +191,13 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
                     .stroke(Stroke::new(1.0_f32, border_soft))
                     .inner_margin(Margin::symmetric(12.0, 8.0)),
             );
-        let response = right.show(ctx, |ui| right::show(app, ui));
+        let response = right.show(ctx, |ui| {
+            if app.graph_open {
+                graph::show_inspector(app, ui);
+            } else {
+                right::show(app, ui);
+            }
+        });
         let width = response.response.rect.width();
         if width <= right_max {
             app.right_width = width;

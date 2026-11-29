@@ -9,7 +9,7 @@ use std::sync::{
 };
 
 pub const ACCENTS: [(&str, Color32); 4] = [
-    ("Violeta", Color32::from_rgb(0x8b, 0x7c, 0xf6)),
+    ("Violeta", Color32::from_rgb(0x79, 0x65, 0xf5)),
     ("Azul", Color32::from_rgb(0x5b, 0x9d, 0xff)),
     ("Verde-água", Color32::from_rgb(0x2d, 0xd4, 0xbf)),
     ("Rosa", Color32::from_rgb(0xf4, 0x72, 0xb6)),
