@@ -19,7 +19,7 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
         // clone per frame. Clicks are queued and applied after the borrow ends.
         let view: &NexusApp = app;
         let p = &view.palette;
-        ui.set_min_width(ui.available_width().min(270.0));
+        ui.set_min_width(ui.available_width().min(285.0));
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.with_layout(Layout::top_down(Align::Min), |ui| {

@@ -23,7 +23,24 @@ use std::path::PathBuf;
 
 const TOP_BAR_HEIGHT: f32 = 50.0;
 const BREADCRUMB_HEIGHT: f32 = 22.0;
-const FAR_RAIL_WIDTH: f32 = 50.0;
+/// Icon rails (left ToolRail + far utility strip). Spec: 48–56 px.
+const RAIL_WIDTH: f32 = 52.0;
+/// Preferred sidebar width; hard floor applies only when the window is narrow.
+const SIDEBAR_PREF_MIN: f32 = 245.0;
+const SIDEBAR_PREF_MAX: f32 = 270.0;
+const SIDEBAR_HARD_FLOOR: f32 = 200.0;
+/// Preferred context/right panel width; hard floor when adapting.
+const CONTEXT_PREF_MIN: f32 = 285.0;
+const CONTEXT_PREF_MAX: f32 = 315.0;
+const CONTEXT_HARD_FLOOR: f32 = 220.0;
+
+/// Adaptive min/max for a side panel: prefer the design range, shrink the floor
+/// when the remaining budget cannot host both preferred minima and the center.
+fn panel_range(budget_max: f32, pref_min: f32, pref_max: f32, hard_floor: f32) -> (f32, f32) {
+    let max = budget_max.clamp(hard_floor, pref_max);
+    let min = pref_min.min(max).max(hard_floor.min(max));
+    (min, max)
+}
 
 /// Visible keyboard focus for hand-painted buttons. egui makes any
 /// `Sense::click()` widget focusable and activates it on Enter/Space, but only
@@ -112,7 +129,7 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
     // Far-right utility rail: present in every workspace view (editor, graph,
     // search), mirroring the reference shell.
     egui::SidePanel::right("far_rail")
-        .exact_width(FAR_RAIL_WIDTH)
+        .exact_width(RAIL_WIDTH)
         .resizable(false)
         .frame(
             Frame::none()
@@ -133,7 +150,7 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
         .show(ctx, |ui| status_bar(app, ui));
 
     let panel = egui::SidePanel::left("rail")
-        .exact_width(50.0)
+        .exact_width(RAIL_WIDTH)
         .resizable(false)
         .frame(
             Frame::none()
@@ -151,16 +168,32 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
     // Budget the two global rails first, then reserve a readable center region.
     // The Graph inspector lives in the same right context panel as backlinks;
     // it must not consume another slice of the central canvas.
-    let horizontal = (screen_w - 100.0).max(0.0);
+    let horizontal = (screen_w - RAIL_WIDTH * 2.0).max(0.0);
     let center_min = if app.graph_open { 420.0 } else { 360.0 };
-    let left_max = (horizontal - center_min - 240.0).clamp(220.0, 270.0);
-    let right_max = (horizontal - center_min - app.left_width.min(left_max)).clamp(240.0, 315.0);
+    let side_budget = (horizontal - center_min).max(0.0);
+    let (left_min, left_max) = panel_range(
+        (side_budget - CONTEXT_PREF_MIN).max(0.0),
+        SIDEBAR_PREF_MIN,
+        SIDEBAR_PREF_MAX,
+        SIDEBAR_HARD_FLOOR,
+    );
+    let left_for_right = app.left_width.clamp(left_min, left_max);
+    let (right_min, right_max) = panel_range(
+        (side_budget - left_for_right).max(0.0),
+        CONTEXT_PREF_MIN,
+        CONTEXT_PREF_MAX,
+        CONTEXT_HARD_FLOOR,
+    );
 
     if show_sidebar {
+        let default_left = app
+            .left_width
+            .clamp(SIDEBAR_PREF_MIN, SIDEBAR_PREF_MAX)
+            .clamp(left_min, left_max);
         let sidebar = egui::SidePanel::left("sidebar")
             .resizable(true)
-            .default_width(app.left_width.clamp(245.0, 270.0).min(left_max))
-            .width_range(220.0..=left_max.max(220.0))
+            .default_width(default_left)
+            .width_range(left_min..=left_max.max(left_min))
             .frame(
                 Frame::none()
                     .fill(panel_fill)
@@ -177,14 +210,14 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
     }
 
     if show_right {
+        let default_right = app
+            .right_width
+            .clamp(CONTEXT_PREF_MIN, CONTEXT_PREF_MAX)
+            .clamp(right_min, right_max);
         let right = egui::SidePanel::right("right_panel")
             .resizable(true)
-            .default_width(if app.graph_open {
-                app.right_width.clamp(285.0, 315.0).min(right_max)
-            } else {
-                app.right_width.min(right_max)
-            })
-            .width_range(240.0..=right_max)
+            .default_width(default_right)
+            .width_range(right_min..=right_max.max(right_min))
             .frame(
                 Frame::none()
                     .fill(panel_fill)
@@ -790,18 +823,18 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
         };
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
             ui.add_space(2.0);
-            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
             if resp.hovered() {
                 ui.painter().rect_filled(rect, Rounding::same(9.0), p.hover);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             focus_if(ui, &resp, rect, p);
-            icons::paint_at(ui.painter(), rect.center(), 27.0, Icon::Logo, p.accent);
+            icons::paint_at(ui.painter(), rect.center(), 22.0, Icon::Logo, p.accent);
             if resp.on_hover_text("NEXUS — início e vaults").clicked() {
                 action = Some(RailAction::Home);
             }
 
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             // Ctrl+/ only toggles the panel; it does not select the Files view.
             rail_item(
                 ui,
@@ -859,39 +892,22 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
             );
 
             // Graph is a central-panel view, not a sidebar tab.
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 36.0), Sense::click());
-            if app.graph_open {
-                ui.painter()
-                    .rect_filled(rect, Rounding::same(8.0), p.active);
-                let bar = egui::Rect::from_min_size(
-                    egui::pos2(rect.left() - 5.0, rect.top() + 8.0),
-                    Vec2::new(2.5, rect.height() - 16.0),
-                );
-                ui.painter().rect_filled(bar, Rounding::same(2.0), p.accent);
-            } else if resp.hovered() {
-                ui.painter().rect_filled(rect, Rounding::same(8.0), p.hover);
-            }
-            focus_if(ui, &resp, rect, p);
-            let color = if app.graph_open {
-                p.accent_text
-            } else {
-                p.muted
-            };
-            icons::paint_at(ui.painter(), rect.center(), 18.0, Icon::Network, color);
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if resp.on_hover_text("Grafo  Ctrl+G").clicked() {
-                action = Some(RailAction::Graph);
-            }
+            rail_toggle(
+                ui,
+                p,
+                Icon::Network,
+                "Grafo  Ctrl+G",
+                app.graph_open,
+                || action = Some(RailAction::Graph),
+            );
 
             ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                 ui.add_space(6.0);
-                if widgets::icon_button(ui, theme_icon, 17.0, p.muted, theme_tip).clicked() {
+                if widgets::icon_button(ui, theme_icon, 18.0, p.muted, theme_tip).clicked() {
                     action = Some(RailAction::ToggleTheme);
                 }
                 ui.add_space(4.0);
-                if widgets::icon_button(ui, Icon::Settings, 17.0, p.muted, "Configurações  Ctrl+,")
+                if widgets::icon_button(ui, Icon::Settings, 18.0, p.muted, "Configurações  Ctrl+,")
                     .clicked()
                 {
                     action = Some(RailAction::Settings);
@@ -905,8 +921,8 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
                 ui.add_space(4.0);
                 icons::paint_at(
                     ui.painter(),
-                    ui.cursor().min + Vec2::new(19.0, 6.0),
-                    10.0,
+                    ui.cursor().min + Vec2::new(RAIL_WIDTH * 0.5 - 6.0, 6.0),
+                    12.0,
                     Icon::CloudOff,
                     p.faint,
                 );
@@ -936,6 +952,9 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
     }
 }
 
+const RAIL_HIT: f32 = 40.0;
+const RAIL_ICON: f32 = 18.0;
+
 fn rail_item(
     ui: &mut Ui,
     p: &theme::Palette,
@@ -945,7 +964,20 @@ fn rail_item(
     active: bool,
     action: &mut Option<RailAction>,
 ) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 36.0), Sense::click());
+    rail_toggle(ui, p, icon, tip, active, || {
+        *action = Some(RailAction::Sidebar(target));
+    });
+}
+
+fn rail_toggle(
+    ui: &mut Ui,
+    p: &theme::Palette,
+    icon: Icon,
+    tip: &str,
+    active: bool,
+    on_click: impl FnOnce(),
+) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(RAIL_HIT), Sense::click());
     if active {
         ui.painter()
             .rect_filled(rect, Rounding::same(8.0), p.active);
@@ -963,12 +995,12 @@ fn rail_item(
     } else {
         p.muted
     };
-    icons::paint_at(ui.painter(), rect.center(), 18.0, icon, color);
+    icons::paint_at(ui.painter(), rect.center(), RAIL_ICON, icon, color);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if resp.on_hover_text(tip).clicked() {
-        *action = Some(RailAction::Sidebar(target));
+        on_click();
     }
 }
 
@@ -976,38 +1008,15 @@ fn rail_item(
 /// panels, search, filters, calendar, settings, apps and assistant.
 fn far_rail(app: &mut NexusApp, ui: &mut Ui) {
     let mut action: Option<Command> = None;
+    let mut open_palette = false;
     {
         let p = &app.palette;
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
             ui.add_space(4.0);
-            let (rect, doc) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-            if !app.graph_open {
-                ui.painter()
-                    .rect_filled(rect, Rounding::same(6.0), p.accent_soft);
-                let bar = Rect::from_min_size(
-                    egui::pos2(rect.left() - 5.0, rect.top() + 6.0),
-                    Vec2::new(2.5, rect.height() - 12.0),
-                );
-                ui.painter().rect_filled(bar, Rounding::same(2.0), p.accent);
-            } else if doc.hovered() {
-                ui.painter().rect_filled(rect, Rounding::same(6.0), p.hover);
-            }
-            focus_if(ui, &doc, rect, p);
-            icons::paint_at(
-                ui.painter(),
-                rect.center(),
-                15.0,
-                Icon::File,
-                if app.graph_open {
-                    p.muted
-                } else {
-                    p.accent_text
-                },
-            );
-            if doc.on_hover_text("Nota ativa").clicked() {
-                app.graph_open = false;
-            }
-            ui.add_space(4.0);
+            rail_toggle(ui, p, Icon::File, "Nota ativa", !app.graph_open, || {
+                app.graph_open = false
+            });
+            ui.add_space(2.0);
             if widgets::ghost_icon_button(ui, Icon::PanelRight, p, "Painel de conexões  Ctrl+\\")
                 .clicked()
             {
@@ -1031,10 +1040,19 @@ fn far_rail(app: &mut NexusApp, ui: &mut Ui) {
             ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                 ui.add_space(4.0);
                 widgets::ghost_icon_button(ui, Icon::Sparkle, p, "Assistente");
-                widgets::ghost_icon_button(ui, Icon::Command, p, "Abrir paleta  Ctrl+P").clicked();
+                if widgets::ghost_icon_button(ui, Icon::Command, p, "Abrir paleta  Ctrl+P")
+                    .clicked()
+                {
+                    open_palette = true;
+                }
                 ui.add_space(4.0);
             });
         });
+    }
+    if open_palette {
+        app.palette_open = true;
+        app.palette_query.clear();
+        app.palette_sel = 0;
     }
     if let Some(command) = action {
         app.run_command(command);
@@ -1047,12 +1065,10 @@ fn status_bar(app: &NexusApp, ui: &mut Ui) {
         .active_tab()
         .and_then(|t| t.counts_label().split(' ').next())
         .unwrap_or("0");
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let hh = (secs / 3600) % 24;
-    let mm = (secs / 60) % 60;
+    let now = nexus_core::clock::now_secs();
+    let local = nexus_core::clock::timestamp(now);
+    // `timestamp` is "DD/MM/YYYY HH:MM" — keep only the clock for the status strip.
+    let clock = local.rsplit(' ').next().unwrap_or("00:00");
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.add_space(2.0);
@@ -1078,21 +1094,11 @@ fn status_bar(app: &NexusApp, ui: &mut Ui) {
             save_resp.on_hover_text(tip);
             ui.add_space(6.0);
             ui.label(
-                RichText::new(format!("Autosave ativo · {hh:02}:{mm:02}"))
+                RichText::new(format!("Autosave ativo · {clock}"))
                     .font(theme::font(theme::font_size::SMALL, theme::proportional()))
                     .color(p.muted),
             )
             .on_hover_text(format!("Autosave: {label}"));
-            // Keep the indexing progress visible without changing its behaviour.
-            if let Some(index) = &app.index {
-                if app.index_rx.is_none() {
-                    ui.label(
-                        RichText::new(format!("· {} notas indexadas", index.entries.len()))
-                            .font(theme::font(theme::font_size::SMALL, theme::proportional()))
-                            .color(p.faint),
-                    );
-                }
-            }
         });
     });
 }

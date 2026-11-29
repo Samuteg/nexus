@@ -215,23 +215,29 @@ fn vault_header(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let name = app
+        // Shell chrome uses the product label; the on-disk vault name stays in
+        // the tooltip and in the TopBar selector.
+        let disk_name = app
             .vault
             .as_ref()
             .map(|v| v.name.clone())
-            .unwrap_or_else(|| "Vault".to_string());
+            .unwrap_or_else(|| "Vault pessoal".to_string());
+        let galley = ui.painter().layout_no_wrap(
+            "Vault pessoal".to_string(),
+            theme::font(theme::font_size::TITLE, theme::semibold()),
+            p.strong,
+        );
+        let text_w = galley.size().x;
         let (rect, resp) =
             ui.allocate_exact_size(Vec2::new(ui.available_width() - 30.0, 24.0), Sense::click());
-        ui.painter().text(
-            pos2(rect.left() + 2.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            name,
-            theme::font(theme::font_size::TITLE, theme::semibold()),
+        ui.painter().galley(
+            pos2(rect.left() + 2.0, rect.center().y - galley.size().y * 0.5),
+            galley,
             p.strong,
         );
         icons::paint_at(
             ui.painter(),
-            pos2(rect.left() + 2.0 + 92.0, rect.center().y),
+            pos2(rect.left() + 2.0 + text_w + 10.0, rect.center().y),
             10.0,
             Icon::ChevronDown,
             p.muted,
@@ -239,7 +245,7 @@ fn vault_header(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
         if resp.clicked() {
             app.open_browser(BrowserMode::Open);
         }
-        resp.on_hover_text("Trocar de vault");
+        resp.on_hover_text(format!("Vault atual: {disk_name}"));
         if widgets::icon_button(ui, Icon::More, 13.0, p.muted, "Mais opções do vault").clicked() {
             app.run_command(Command::Settings);
         }
@@ -248,7 +254,7 @@ fn vault_header(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
     ui.add_space(6.0);
 }
 
-fn sidebar_search(ui: &mut Ui, p: &Palette) {
+fn sidebar_search(ui: &mut Ui, p: &Palette) -> String {
     let id = Id::new("nexus.sidebar.query");
     let mut query = ui
         .ctx()
@@ -270,7 +276,7 @@ fn sidebar_search(ui: &mut Ui, p: &Palette) {
     let mut q = query.clone();
     let resp = ui
         .allocate_new_ui(
-            UiBuilder::new().max_rect(rect.shrink2(Vec2::new(30.0, 3.0))),
+            UiBuilder::new().max_rect(rect.shrink2(Vec2::new(36.0, 3.0))),
             |ui| {
                 ui.add(
                     TextEdit::singleline(&mut q)
@@ -286,7 +292,7 @@ fn sidebar_search(ui: &mut Ui, p: &Palette) {
         .response;
     if resp.changed() {
         query = q;
-        ui.ctx().data_mut(|d| d.insert_temp(id, query));
+        ui.ctx().data_mut(|d| d.insert_temp(id, query.clone()));
     }
     ui.painter().text(
         pos2(rect.right() - 9.0, rect.center().y),
@@ -295,16 +301,30 @@ fn sidebar_search(ui: &mut Ui, p: &Palette) {
         theme::font(theme::font_size::SMALL, theme::mono()),
         p.faint,
     );
+    query
+}
+
+fn open_task_count(app: &NexusApp) -> usize {
+    if let Some(index) = app.index.as_ref() {
+        return index
+            .entries
+            .values()
+            .flat_map(|entry| entry.tasks.iter())
+            .filter(|task| !task.done)
+            .count();
+    }
+    app.tasks.iter().filter(|task| !task.done).count()
 }
 
 fn sidebar_footer(app: &mut NexusApp, ui: &mut Ui) {
     let p = app.palette.clone();
+    let tasks_open = open_task_count(app);
     ui.add_space(6.0);
     widgets::divider(ui, &p);
     ui.add_space(4.0);
     for (icon, label, cmd, count) in [
         (Icon::Network, "Graph", Some(Command::ToggleGraph), 0),
-        (Icon::Check, "Tarefas", None, 4),
+        (Icon::Check, "Tarefas", None, tasks_open),
         (Icon::Sparkle, "Assistente", None, 0),
     ] {
         let row = ui
@@ -389,10 +409,36 @@ fn sidebar_footer(app: &mut NexusApp, ui: &mut Ui) {
 
 // ------------------------------------------------------------------ files
 
+/// Keeps matching notes and every ancestor folder so the filtered tree stays navigable.
+fn filter_tree_rows(rows: &[TreeRowData], query: &str) -> Vec<TreeRowData> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return rows.to_vec();
+    }
+    let mut keep: HashSet<String> = HashSet::new();
+    for row in rows {
+        if row.name.to_lowercase().contains(&q) {
+            keep.insert(row.rel.clone());
+            let mut path = row.rel.as_str();
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                if parent.is_empty() {
+                    break;
+                }
+                keep.insert(parent.to_string());
+                path = parent;
+            }
+        }
+    }
+    rows.iter()
+        .filter(|row| keep.contains(&row.rel))
+        .cloned()
+        .collect()
+}
+
 fn files_panel(app: &mut NexusApp, ui: &mut Ui) {
     let p = app.palette.clone();
     vault_header(app, ui, &p);
-    sidebar_search(ui, &p);
+    let query = sidebar_search(ui, &p);
     panel_header(app, ui, "ARQUIVOS", &p);
 
     ui.horizontal(|ui| {
@@ -418,8 +464,22 @@ fn files_panel(app: &mut NexusApp, ui: &mut Ui) {
     });
     ui.add_space(10.0);
 
-    let rows = tree_rows(app, ui);
+    let cached = tree_rows(app, ui);
+    let filtered = filter_tree_rows(&cached, &query);
+    let rows = Arc::new(filtered);
     if rows.is_empty() {
+        if !query.trim().is_empty() {
+            ui.add_space(16.0);
+            ui.label(
+                RichText::new("Nenhuma nota correspondente")
+                    .font(theme::font(
+                        theme::font_size::CAPTION,
+                        theme::proportional(),
+                    ))
+                    .color(p.muted),
+            );
+            return;
+        }
         if let Some(_action) = widgets::empty_state(
             ui,
             Icon::File,
