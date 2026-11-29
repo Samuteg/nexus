@@ -294,7 +294,6 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
         app,
         p: &p,
         title: &title,
-        mode,
         dirty,
     };
     bar.render(ui);
@@ -329,7 +328,11 @@ fn tab_strip(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
                 for i in 0..app.tabs.len() {
                     let (title, dirty, active) = {
                         let t = &app.tabs[i];
-                        (t.title(), t.dirty(), Some(i) == app.active)
+                        (
+                            t.rel.rsplit('/').next().unwrap_or(&t.rel).to_string(),
+                            t.dirty(),
+                            Some(i) == app.active,
+                        )
                     };
                     let font = theme::font(12.0, theme::medium());
                     let galley =
@@ -355,8 +358,13 @@ fn tab_strip(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
                         );
                         ui.painter().rect_filled(bar, Rounding::same(1.0), p.accent);
                     }
+                    ui.painter().circle_filled(
+                        pos2(rect.left() + 9.0, rect.center().y),
+                        3.0,
+                        p.accent,
+                    );
                     ui.painter().text(
-                        pos2(rect.left() + 10.0, rect.center().y),
+                        pos2(rect.left() + 18.0, rect.center().y),
                         Align2::LEFT_CENTER,
                         &title,
                         font,
@@ -415,7 +423,6 @@ struct EditorBar<'a> {
     app: &'a mut NexusApp,
     p: &'a Palette,
     title: &'a str,
-    mode: ViewMode,
     dirty: bool,
 }
 
@@ -499,76 +506,6 @@ impl<'a> EditorBar<'a> {
                         .on_hover_text(
                             "Alterações não salvas — o salvamento automático entra em instantes.",
                         );
-                    }
-                },
-            );
-
-            // ------------------------------------------------------- actions
-            ui.allocate_ui_with_layout(
-                Vec2::new(actions_w, height),
-                Layout::right_to_left(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (icon, tip) = if self.mode == ViewMode::Edit {
-                        (Icon::Book, "Modo leitura  Ctrl+E")
-                    } else {
-                        (Icon::Pencil, "Modo edição  Ctrl+E")
-                    };
-                    if widgets::icon_button(ui, icon, 15.0, self.p.muted, tip).clicked() {
-                        self.app.run_command(Command::ToggleMode);
-                    }
-                    let save_color = if self.dirty {
-                        self.p.accent
-                    } else {
-                        self.p.faint
-                    };
-                    if widgets::icon_button(
-                        ui,
-                        Icon::Save,
-                        15.0,
-                        save_color,
-                        "Salvar agora  Ctrl+S",
-                    )
-                    .clicked()
-                    {
-                        self.app.run_command(Command::Save);
-                    }
-                    if compact {
-                        if widgets::icon_button(
-                            ui,
-                            Icon::Search,
-                            15.0,
-                            self.p.muted,
-                            "Buscar na nota  Ctrl+F",
-                        )
-                        .clicked()
-                        {
-                            ui.ctx().data_mut(|d| {
-                                d.get_temp_mut_or_default::<FindState>(find_id()).open = true
-                            });
-                            ui.memory_mut(|m| m.request_focus(find_id()));
-                        }
-                        if widgets::icon_button(ui, Icon::Copy, 15.0, self.p.muted, "Copiar nota")
-                            .clicked()
-                        {
-                            if let Some(tab) = self.app.active.and_then(|i| self.app.tabs.get(i)) {
-                                let text = tab.session.working_text.clone();
-                                ui.output_mut(|o| o.copied_text = text);
-                            }
-                        }
-                    } else {
-                        if widgets::ghost_button(ui, "Buscar na nota", self.p, false).clicked() {
-                            ui.ctx().data_mut(|d| {
-                                d.get_temp_mut_or_default::<FindState>(find_id()).open = true
-                            });
-                            ui.memory_mut(|m| m.request_focus(find_id()));
-                        }
-                        if widgets::ghost_button(ui, "Copiar nota", self.p, false).clicked() {
-                            if let Some(tab) = self.app.active.and_then(|i| self.app.tabs.get(i)) {
-                                let text = tab.session.working_text.clone();
-                                ui.output_mut(|o| o.copied_text = text);
-                            }
-                        }
                     }
                 },
             );
@@ -1371,7 +1308,7 @@ fn reader_view(
             ui.add_space(6.0);
             if !tags.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.add_space(14.0);
+                    ui.add_space(76.0);
                     ui.spacing_mut().item_spacing.x = 8.0;
                     for tag in &tags {
                         if widgets::tag_chip(ui, tag, p)
@@ -1381,11 +1318,25 @@ fn reader_view(
                             tag_action = Some(tag.clone());
                         }
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("atualizado hoje")
+                                .font(theme::font(theme::font_size::SMALL, theme::proportional()))
+                                .color(p.muted),
+                        );
+                        icons::paint_at(
+                            ui.painter(),
+                            ui.cursor().min + Vec2::new(14.0, 8.0),
+                            11.0,
+                            Icon::Clock,
+                            p.faint,
+                        );
+                    });
                 });
                 ui.add_space(4.0);
             }
             ui.horizontal(|ui| {
-                ui.add_space(14.0);
+                ui.add_space(76.0);
                 ui.vertical(|ui| {
                     for (block_idx, (line_no, block)) in blocks.iter().enumerate() {
                         if jump_idx == Some(block_idx) && !scrolled {
@@ -1469,8 +1420,8 @@ fn render_block(
             // the body below stays sans so the hierarchy reads at a glance.
             let base = p_font(app);
             let size = match level {
-                1 => (base * 1.75).max(theme::font_size::DISPLAY),
-                2 => (base * 1.35).max(theme::font_size::HEADING),
+                1 => (base * 2.1).max(36.0),
+                2 => (base * 1.5).max(24.0),
                 3 => (base * 1.12).max(theme::font_size::TITLE),
                 4 => base.max(theme::font_size::BODY),
                 5 => base,
@@ -1574,70 +1525,81 @@ fn render_block(
             ui.add_space(4.0);
         }
         MdBlock::Quote { lines, .. } => {
-            // One frame per quote: the accent rule spans the whole block,
-            // including wrapped lines (a fixed-height bar used to clip).
             Frame::none()
                 .fill(p.quote_bg)
-                .rounding(Rounding::same(6.0))
-                .inner_margin(Margin::symmetric(12.0, 8.0))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(Margin::symmetric(16.0, 12.0))
                 .show(ui, |ui| {
-                    let left = ui.cursor().min.x;
-                    let top = ui.cursor().min.y;
-                    ui.add_space(12.0);
-                    for quote_line in lines {
-                        let spans = app.reader_cache.spans(quote_line);
-                        render_inline(
-                            app,
-                            ui,
-                            p,
-                            rel,
-                            &spans,
-                            TextStyle {
-                                size: p_font(app),
-                                family: theme::proportional(),
-                                heading: false,
-                            },
-                        );
-                        ui.add_space(2.0);
+                    for (i, quote_line) in lines.iter().enumerate() {
+                        let trimmed = quote_line.trim_start();
+                        if trimmed.starts_with('—') || trimmed.starts_with('-') {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(trimmed)
+                                    .font(theme::font(theme::font_size::CAPTION, theme::semibold()))
+                                    .color(p.accent_text),
+                            );
+                        } else {
+                            let text = if i == 0 && !trimmed.starts_with('“') {
+                                format!("“{}", trimmed)
+                            } else {
+                                trimmed.to_string()
+                            };
+                            ui.label(
+                                RichText::new(text)
+                                    .font(theme::font(p_font(app) * 1.22, theme::reading()))
+                                    .italics()
+                                    .color(p.text),
+                            );
+                        }
                     }
-                    let bottom = (ui.cursor().min.y - 2.0).max(top + 12.0);
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_max(pos2(left, top), pos2(left + 3.0, bottom)),
-                        Rounding::same(2.0),
-                        p.accent.gamma_multiply(0.7),
-                    );
                 });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
         }
         MdBlock::Bullet { indent, text, task } => {
             ui.horizontal(|ui| {
                 ui.add_space(*indent as f32 * 16.0 + 4.0);
                 match task {
                     Some(done) => {
-                        let mut checked = *done;
-                        let cb = {
-                            let old = ui.visuals().interact_cursor;
-                            ui.visuals_mut().interact_cursor = Some(egui::CursorIcon::PointingHand);
-                            let cb = ui.add(egui::Checkbox::new(&mut checked, ""));
-                            ui.visuals_mut().interact_cursor = old;
-                            cb
-                        };
-                        if cb.changed() && checked != *done {
-                            app.toggle_task_any(rel, line_no);
-                        }
-                        let spans = app.reader_cache.spans(text);
-                        render_inline(
-                            app,
-                            ui,
-                            p,
-                            rel,
-                            &spans,
-                            TextStyle {
-                                size: p_font(app),
-                                family: theme::proportional(),
-                                heading: false,
-                            },
-                        );
+                        let row = ui.horizontal(|ui| {
+                            let mut checked = *done;
+                            let cb = {
+                                let old = ui.visuals().interact_cursor;
+                                ui.visuals_mut().interact_cursor =
+                                    Some(egui::CursorIcon::PointingHand);
+                                let cb = ui.add(egui::Checkbox::new(&mut checked, ""));
+                                ui.visuals_mut().interact_cursor = old;
+                                cb
+                            };
+                            if cb.changed() && checked != *done {
+                                app.toggle_task_any(rel, line_no);
+                            }
+                            let spans = app.reader_cache.spans(text);
+                            render_inline(
+                                app,
+                                ui,
+                                p,
+                                rel,
+                                &spans,
+                                TextStyle {
+                                    size: p_font(app),
+                                    family: theme::proportional(),
+                                    heading: false,
+                                },
+                            );
+                            if *done {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("concluído")
+                                        .font(theme::font(
+                                            theme::font_size::SMALL,
+                                            theme::proportional(),
+                                        ))
+                                        .color(p.accent_text),
+                                );
+                            }
+                        });
+                        let _ = row;
                     }
                     None => {
                         ui.painter().circle_filled(
@@ -1747,32 +1709,8 @@ fn render_block(
                 .rect_filled(rect, Rounding::same(1.0), p.border_soft);
             ui.add_space(8.0);
         }
-        MdBlock::Frontmatter(props) => {
-            Frame::none()
-                .fill(p.quote_bg)
-                .stroke(Stroke::new(1.0_f32, p.border_soft))
-                .rounding(Rounding::same(7.0))
-                .inner_margin(Margin::same(12.0))
-                .show(ui, |ui| {
-                    egui::Grid::new(Id::new("nexus_frontmatter"))
-                        .spacing([16.0, 4.0])
-                        .show(ui, |ui| {
-                            for (key, value) in props {
-                                ui.label(
-                                    RichText::new(format!("{key}:"))
-                                        .font(theme::font(theme::font_size::CAPTION, theme::mono()))
-                                        .color(p.faint),
-                                );
-                                ui.label(
-                                    RichText::new(value.as_str())
-                                        .font(theme::font(theme::font_size::CAPTION, theme::mono()))
-                                        .color(p.muted),
-                                );
-                                ui.end_row();
-                            }
-                        });
-                });
-            ui.add_space(4.0);
+        MdBlock::Frontmatter(_) => {
+            // Tags are shown as chips above the reader; raw YAML stays hidden.
         }
     }
 }

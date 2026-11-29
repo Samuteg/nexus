@@ -1,7 +1,8 @@
 use crate::app::{Command, NexusApp};
+use crate::icons::{self, Icon};
 use crate::theme;
 use crate::ui::widgets;
-use egui::{Align2, Color32, Key, Rounding, Sense, Stroke, Vec2};
+use egui::{Align, Align2, Color32, Key, Layout, RichText, Rounding, Sense, Stroke, Vec2};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -17,10 +18,18 @@ enum Action {
     Open(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    Note,
+    Command,
+    Link,
+}
+
 struct Row {
     label: String,
     hint: String,
     action: Action,
+    kind: RowKind,
 }
 
 /// Command metadata is static; build the strings once and reuse them.
@@ -211,6 +220,7 @@ fn build_rows(app: &NexusApp, commands: &[CommandRow], notes: &[NoteRow]) -> Vec
             label: command.label.to_string(),
             hint: command.hint.clone(),
             action: Action::Command(command.command),
+            kind: RowKind::Command,
         });
     }
 
@@ -221,6 +231,7 @@ fn build_rows(app: &NexusApp, commands: &[CommandRow], notes: &[NoteRow]) -> Vec
                 label: widgets::note_title(rel),
                 hint: folder_hint(rel),
                 action: Action::Open(rel.clone()),
+                kind: RowKind::Note,
             });
         }
     } else {
@@ -229,6 +240,7 @@ fn build_rows(app: &NexusApp, commands: &[CommandRow], notes: &[NoteRow]) -> Vec
                 label: note.title.clone(),
                 hint: note.hint.clone(),
                 action: Action::Open(note.rel.clone()),
+                kind: RowKind::Note,
             });
         }
     }
@@ -249,6 +261,8 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
     let p = app.palette.clone();
     let (commands, notes) = palette_cache(app, ctx);
     let rows = build_rows(app, &commands, &notes);
+    let tab_id = egui::Id::new("nexus.palette.tab");
+    let mut tab = ctx.data(|d| d.get_temp::<u8>(tab_id).unwrap_or(0));
 
     // Backdrop: dims the workspace and closes the palette on click.
     let backdrop = egui::Area::new(egui::Id::new("paleta_fundo"))
@@ -282,26 +296,91 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                 })
                 .inner_margin(egui::Margin::symmetric(12.0, 12.0));
             frame.show(ui, |ui| {
-                let width = ui.available_width().min(540.0);
+                let mut sel = app.palette_sel;
+                let width = 680.0_f32.min(ctx.screen_rect().width() - 48.0);
                 ui.set_min_width(width);
                 ui.set_max_width(width);
 
-                let mut query = app.palette_query.clone();
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut query)
-                        .hint_text("Digite um comando ou o nome de uma nota…")
-                        .font(theme::font(14.0, theme::medium()))
-                        .desired_width(f32::INFINITY),
-                );
-                if app.palette_focus {
-                    resp.request_focus();
-                    app.palette_focus = false;
-                }
-                let mut sel = app.palette_sel;
-                if query != app.palette_query {
-                    app.palette_query = query;
-                    sel = 0;
-                }
+                // Search row: magnifier, query, result count and ESC badge.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    icons::paint_at(
+                        ui.painter(),
+                        ui.cursor().min + Vec2::new(9.0, 9.0),
+                        14.0,
+                        Icon::Search,
+                        p.muted,
+                    );
+                    ui.add_space(22.0);
+                    let mut query = app.palette_query.clone();
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut query)
+                            .hint_text("Buscar notas, comandos e links…")
+                            .font(theme::font(16.0, theme::proportional()))
+                            .desired_width(f32::INFINITY)
+                            .frame(false),
+                    );
+                    if app.palette_focus {
+                        resp.request_focus();
+                        app.palette_focus = false;
+                    }
+                    if query != app.palette_query {
+                        app.palette_query = query;
+                        sel = 0;
+                    }
+                    ui.label(
+                        RichText::new(format!("{} resultados", rows.len()))
+                            .font(theme::font(theme::font_size::SMALL, theme::proportional()))
+                            .color(p.muted),
+                    );
+                    widgets::kbd(ui, "ESC", &p);
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // Groups: Notas / Ações / Links (mirrors the reference tabs).
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for (idx, label, icon) in [
+                        (0u8, "Notas", Icon::File),
+                        (1, "Ações", Icon::Command),
+                        (2, "Links", Icon::Link),
+                    ] {
+                        let active = tab == idx;
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(96.0, 28.0), Sense::click());
+                        if active {
+                            ui.painter()
+                                .rect_filled(rect, Rounding::same(7.0), p.accent_soft);
+                            ui.painter().rect_stroke(
+                                rect,
+                                Rounding::same(7.0),
+                                Stroke::new(1.0_f32, p.border),
+                            );
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rect, Rounding::same(7.0), p.hover);
+                        }
+                        icons::paint_at(
+                            ui.painter(),
+                            egui::pos2(rect.left() + 16.0, rect.center().y),
+                            12.0,
+                            icon,
+                            if active { p.accent_text } else { p.muted },
+                        );
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 28.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            label,
+                            theme::font(theme::font_size::BUTTON, theme::medium()),
+                            if active { p.strong } else { p.muted },
+                        );
+                        if resp.clicked() {
+                            tab = idx;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
 
                 let (up, down, enter) = ui.input(|i| {
                     (
@@ -328,19 +407,97 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                     if down {
                         sel = (sel + 1).min(len - 1);
                     }
-                    ui.add_space(8.0);
+                    let mut last_kind: Option<RowKind> = None;
                     picked = egui::ScrollArea::vertical()
                         .max_height(360.0)
                         .show(ui, |ui| {
                             let mut chosen: Option<Action> = None;
                             for (i, row) in rows.iter().enumerate() {
+                                let wanted = match tab {
+                                    0 => RowKind::Note,
+                                    1 => RowKind::Command,
+                                    _ => RowKind::Link,
+                                };
+                                if row.kind != wanted {
+                                    continue;
+                                }
+                                if last_kind != Some(row.kind) {
+                                    let section = match row.kind {
+                                        RowKind::Note => "ABRIR NOTA",
+                                        RowKind::Command => "AÇÕES",
+                                        RowKind::Link => "LINKS",
+                                    };
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(section)
+                                            .font(theme::font(
+                                                theme::font_size::MICRO,
+                                                theme::semibold(),
+                                            ))
+                                            .color(p.faint),
+                                    );
+                                    last_kind = Some(row.kind);
+                                }
                                 let active = i == sel;
-                                let r =
-                                    widgets::list_row(ui, &row.label, Some(&row.hint), active, &p);
-                                if r.hovered() {
+                                let icon = match row.kind {
+                                    RowKind::Note => Icon::File,
+                                    RowKind::Command => Icon::Command,
+                                    RowKind::Link => Icon::Link,
+                                };
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 40.0),
+                                    Sense::click(),
+                                );
+                                if active {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        Rounding::same(8.0),
+                                        p.accent_soft,
+                                    );
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(rect, Rounding::same(8.0), p.hover);
                                     sel = i;
                                 }
-                                if r.clicked() {
+                                let icon_rect = egui::Rect::from_min_size(
+                                    egui::pos2(rect.left() + 8.0, rect.center().y - 12.0),
+                                    Vec2::splat(24.0),
+                                );
+                                ui.painter().rect_filled(
+                                    icon_rect,
+                                    Rounding::same(6.0),
+                                    if active { p.accent } else { p.hover },
+                                );
+                                icons::paint_at(
+                                    ui.painter(),
+                                    icon_rect.center(),
+                                    13.0,
+                                    icon,
+                                    if active { p.on_accent } else { p.muted },
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 42.0, rect.top() + 8.0),
+                                    Align2::LEFT_TOP,
+                                    &row.label,
+                                    theme::font(theme::font_size::BUTTON, theme::medium()),
+                                    if active { p.accent_text } else { p.text },
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 42.0, rect.top() + 23.0),
+                                    Align2::LEFT_TOP,
+                                    &row.hint,
+                                    theme::font(theme::font_size::SMALL, theme::proportional()),
+                                    p.muted,
+                                );
+                                if active {
+                                    ui.painter().text(
+                                        egui::pos2(rect.right() - 14.0, rect.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        "↩",
+                                        theme::font(theme::font_size::BUTTON, theme::mono()),
+                                        p.muted,
+                                    );
+                                }
+                                if resp.clicked() {
                                     chosen = Some(row.action.clone());
                                 }
                             }
@@ -348,6 +505,35 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                         })
                         .inner;
                 }
+                ctx.data_mut(|d| d.insert_temp(tab_id, tab));
+
+                // Footer with keyboard hints.
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    widgets::kbd(ui, "↑ ↓", &p);
+                    ui.label(
+                        RichText::new("navegar")
+                            .font(theme::font(theme::font_size::SMALL, theme::proportional()))
+                            .color(p.muted),
+                    );
+                    widgets::kbd(ui, "Tab", &p);
+                    ui.label(
+                        RichText::new("próximo grupo")
+                            .font(theme::font(theme::font_size::SMALL, theme::proportional()))
+                            .color(p.muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Abrir em nova aba: Ctrl+Enter")
+                                .font(theme::font(theme::font_size::SMALL, theme::proportional()))
+                                .color(p.faint),
+                        );
+                    });
+                });
+
                 app.palette_sel = sel;
 
                 // Mouse pick and Enter pick share one exit point.

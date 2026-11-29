@@ -55,6 +55,7 @@ pub enum Icon {
     Lock,
     CloudOff,
     Keyboard,
+    Calendar,
     // Reserved for later phases (workspace layout switcher, palette header).
     #[allow(dead_code)]
     Layout,
@@ -687,6 +688,17 @@ fn build_shapes(rect: Rect, icon: Icon, color: Color32) -> Vec<Shape> {
                 );
             }
             ln(&mut out, &[pt(rect, 0.30, 0.58), pt(rect, 0.70, 0.58)], st);
+        }
+        Icon::Calendar => {
+            rect_stroke(
+                &mut out,
+                Rect::from_min_max(pt(rect, 0.16, 0.26), pt(rect, 0.84, 0.86)),
+                Rounding::same(2.0),
+                st,
+            );
+            ln(&mut out, &[pt(rect, 0.16, 0.44), pt(rect, 0.84, 0.44)], st);
+            ln(&mut out, &[pt(rect, 0.34, 0.14), pt(rect, 0.34, 0.36)], st);
+            ln(&mut out, &[pt(rect, 0.66, 0.14), pt(rect, 0.66, 0.36)], st);
         }
         Icon::Layout => {
             rect_stroke(

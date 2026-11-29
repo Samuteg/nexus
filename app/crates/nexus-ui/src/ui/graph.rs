@@ -4,6 +4,7 @@
 //! are transient UI state: they are never written to the vault or settings.
 
 use crate::app::NexusApp;
+use crate::icons::Icon;
 use crate::theme::{self, Palette};
 use crate::ui::widgets;
 use egui::{
@@ -43,6 +44,8 @@ pub struct GraphState {
     filter_folder: String,
     orphans_only: bool,
     local_focus: bool,
+    global_scope: bool,
+    show_tags: bool,
     fit_requested: bool,
 }
 
@@ -61,6 +64,8 @@ impl Default for GraphState {
             filter_folder: String::new(),
             orphans_only: false,
             local_focus: false,
+            global_scope: true,
+            show_tags: true,
             fit_requested: false,
         }
     }
@@ -310,6 +315,54 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     };
 
     let mut open_note: Option<String> = None;
+    // Toolbar: Global | Local, Filtros and overflow (reference layout).
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(132.0, 26.0), Sense::click());
+        ui.painter().rect_filled(rect, Rounding::same(6.0), p.hover);
+        let half = rect.width() * 0.5;
+        for (label, active, left) in [
+            ("Global", state.global_scope, true),
+            ("Local", !state.global_scope, false),
+        ] {
+            let cell = egui::Rect::from_min_size(
+                pos2(
+                    if left {
+                        rect.left()
+                    } else {
+                        rect.left() + half
+                    },
+                    rect.top(),
+                ),
+                vec2(half, rect.height()),
+            );
+            if active {
+                ui.painter()
+                    .rect_filled(cell.shrink(1.0), Rounding::same(5.0), p.card);
+                ui.painter().rect_stroke(
+                    cell.shrink(1.0),
+                    Rounding::same(5.0),
+                    Stroke::new(1.0_f32, p.border),
+                );
+            }
+            ui.painter().text(
+                cell.center(),
+                Align2::CENTER_CENTER,
+                label,
+                theme::font(theme::font_size::BUTTON, theme::medium()),
+                if active { p.accent_text } else { p.muted },
+            );
+        }
+        if resp.clicked() {
+            state.global_scope = !state.global_scope;
+        }
+        ui.add_space(8.0);
+        if widgets::ghost_button(ui, "Filtros", &p, false).clicked() {
+            state.clear_filters();
+        }
+        ui.add_space(6.0);
+        widgets::icon_button(ui, Icon::More, 15.0, p.muted, "Mais opções do grafo");
+    });
     // Explicit rects: `available_height()` inside a horizontal layout is only
     // the current row, so the canvas must be given the full panel area.
     let area = ui.available_rect_before_wrap();
@@ -378,10 +431,34 @@ fn sidebar(
                 widgets::heading(ui, "Grafo", theme::font_size::HEADING, p);
                 ui.add_space(10.0);
 
-                stat(ui, p, "Notas visíveis", &notes.to_string());
-                stat(ui, p, "Conexões", &edges.to_string());
-                stat(ui, p, "Órfãs", &orphans.to_string());
-                stat(ui, p, "Densidade", &format!("{density:.1}%"));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    stat_card(ui, p, "Notas", &notes.to_string());
+                    stat_card(ui, p, "Conexões", &edges.to_string());
+                    stat_card(ui, p, "Órfãs", &orphans.to_string());
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Densidade média")
+                        .font(theme::font(
+                            theme::font_size::CAPTION,
+                            theme::proportional(),
+                        ))
+                        .color(p.muted),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{:.2} links / nota",
+                        if notes > 0 {
+                            edges as f32 * 2.0 / notes as f32
+                        } else {
+                            0.0
+                        }
+                    ))
+                    .font(theme::font(theme::font_size::BUTTON, theme::semibold()))
+                    .color(p.strong),
+                );
+                let _ = density;
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
@@ -397,8 +474,9 @@ fn sidebar(
 
                 widgets::section_label(ui, "Filtros", p);
                 ui.add_space(4.0);
-                ui.checkbox(&mut state.orphans_only, "Somente órfãs");
-                ui.checkbox(&mut state.local_focus, "Foco local");
+                switch(ui, p, "Mostrar tags", &mut state.show_tags);
+                switch(ui, p, "Mostrar órfãs", &mut state.orphans_only);
+                switch(ui, p, "Agrupar por pasta", &mut state.global_scope);
 
                 let current = if state.filter_folder.is_empty() {
                     "Todas as pastas"
@@ -539,23 +617,55 @@ fn sidebar(
     });
 }
 
-fn stat(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
+fn stat_card(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(82.0, 62.0), Sense::hover());
+    ui.painter().rect_filled(rect, Rounding::same(8.0), p.hover);
+    ui.painter().rect_stroke(
+        rect,
+        Rounding::same(8.0),
+        Stroke::new(1.0_f32, p.border_soft),
+    );
+    ui.painter().text(
+        pos2(rect.left() + 12.0, rect.center().y - 10.0),
+        Align2::LEFT_CENTER,
+        value,
+        theme::font(20.0, theme::semibold()),
+        p.strong,
+    );
+    ui.painter().text(
+        pos2(rect.left() + 12.0, rect.center().y + 12.0),
+        Align2::LEFT_CENTER,
+        label,
+        theme::font(theme::font_size::CAPTION, theme::proportional()),
+        p.muted,
+    );
+}
+
+fn switch(ui: &mut Ui, p: &Palette, label: &str, on: &mut bool) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 16.0), Sense::click());
+        ui.painter().rect_filled(
+            rect,
+            Rounding::same(8.0),
+            if *on { p.accent } else { p.border },
+        );
+        let knob = if *on {
+            rect.right() - 8.0
+        } else {
+            rect.left() + 8.0
+        };
+        ui.painter()
+            .circle_filled(pos2(knob, rect.center().y), 6.0, Color32::WHITE);
+        if resp.clicked() {
+            *on = !*on;
+        }
+        resp.on_hover_text(label);
         ui.label(
             RichText::new(label)
-                .font(theme::font(
-                    theme::font_size::CAPTION,
-                    theme::proportional(),
-                ))
-                .color(p.muted),
+                .font(theme::font(theme::font_size::BUTTON, theme::proportional()))
+                .color(p.text),
         );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(value)
-                    .font(theme::font(theme::font_size::LABEL, theme::mono()))
-                    .color(p.strong),
-            );
-        });
     });
 }
 

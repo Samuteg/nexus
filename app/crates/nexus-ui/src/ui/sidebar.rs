@@ -1,10 +1,10 @@
-use crate::app::{Command, Dialog, NexusApp, Sidebar};
+use crate::app::{BrowserMode, Command, Dialog, NexusApp, Sidebar};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::ui::{search, widgets};
 use egui::{
-    pos2, Align2, Color32, Context, Frame, Id, Key, Margin, Modifiers, Order, RichText, Rounding,
-    ScrollArea, Sense, Stroke, Ui, Vec2,
+    pos2, Align2, Color32, Context, Frame, Id, Key, Margin, Modifiers, Order, Rect, RichText,
+    Rounding, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, Vec2,
 };
 use nexus_storage::vault::TreeNode;
 use std::collections::HashSet;
@@ -18,9 +18,22 @@ const TASK_ROWS_ID: &str = "nexus.sidebar.task_rows.v1";
 /// vertical item spacing on top of this to get the row pitch.
 const TREE_ROW_HEIGHT: f32 = 32.0;
 
+const FOOTER_HEIGHT: f32 = 132.0;
+
 pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     match app.sidebar {
-        Sidebar::Files => files_panel(app, ui),
+        Sidebar::Files => {
+            let full = ui.max_rect();
+            let tree_top =
+                Rect::from_min_max(full.min, pos2(full.max.x, full.max.y - FOOTER_HEIGHT));
+            let foot = Rect::from_min_max(pos2(full.min.x, full.max.y - FOOTER_HEIGHT), full.max);
+            ui.allocate_new_ui(UiBuilder::new().max_rect(tree_top), |ui| {
+                files_panel(app, ui)
+            });
+            ui.allocate_new_ui(UiBuilder::new().max_rect(foot), |ui| {
+                sidebar_footer(app, ui)
+            });
+        }
         Sidebar::Search => search::show(app, ui),
         Sidebar::Favorites => favorites_panel(app, ui),
         Sidebar::Tags => tags_panel(app, ui),
@@ -55,6 +68,7 @@ struct TreeRowData {
     name: String,
     depth: usize,
     is_dir: bool,
+    count: usize,
 }
 
 /// A borrowed view of a tree node while flattening.
@@ -138,6 +152,11 @@ fn collect_tree_rows(app: &NexusApp) -> Vec<TreeRowData> {
             name: row.node.name.clone(),
             depth: row.depth,
             is_dir: row.node.is_dir,
+            count: if row.node.is_dir {
+                note_count(row.node)
+            } else {
+                0
+            },
         })
         .collect()
 }
@@ -185,10 +204,195 @@ fn panel_header(app: &mut NexusApp, ui: &mut Ui, title: &str, p: &Palette) {
     ui.add_space(6.0);
 }
 
+fn note_count(node: &TreeNode) -> usize {
+    if !node.is_dir {
+        return 1;
+    }
+    node.children.iter().map(note_count).sum()
+}
+
+fn vault_header(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let name = app
+            .vault
+            .as_ref()
+            .map(|v| v.name.clone())
+            .unwrap_or_else(|| "Vault".to_string());
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width() - 30.0, 24.0), Sense::click());
+        ui.painter().text(
+            pos2(rect.left() + 2.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            name,
+            theme::font(theme::font_size::TITLE, theme::semibold()),
+            p.strong,
+        );
+        icons::paint_at(
+            ui.painter(),
+            pos2(rect.left() + 2.0 + 92.0, rect.center().y),
+            10.0,
+            Icon::ChevronDown,
+            p.muted,
+        );
+        if resp.clicked() {
+            app.open_browser(BrowserMode::Open);
+        }
+        resp.on_hover_text("Trocar de vault");
+        if widgets::icon_button(ui, Icon::More, 13.0, p.muted, "Mais opções do vault").clicked() {
+            app.run_command(Command::Settings);
+        }
+    });
+    widgets::divider(ui, p);
+    ui.add_space(6.0);
+}
+
+fn sidebar_search(ui: &mut Ui, p: &Palette) {
+    let id = Id::new("nexus.sidebar.query");
+    let mut query = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(id).unwrap_or_default());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+    ui.painter().rect_filled(rect, Rounding::same(7.0), p.hover);
+    ui.painter().rect_stroke(
+        rect,
+        Rounding::same(7.0),
+        Stroke::new(1.0_f32, p.border_soft),
+    );
+    icons::paint_at(
+        ui.painter(),
+        pos2(rect.left() + 14.0, rect.center().y),
+        12.0,
+        Icon::Search,
+        p.muted,
+    );
+    let mut q = query.clone();
+    let resp = ui
+        .allocate_new_ui(
+            UiBuilder::new().max_rect(rect.shrink2(Vec2::new(30.0, 3.0))),
+            |ui| {
+                ui.add(
+                    TextEdit::singleline(&mut q)
+                        .hint_text("Buscar notas")
+                        .font(theme::font(
+                            theme::font_size::CAPTION,
+                            theme::proportional(),
+                        ))
+                        .desired_width(f32::INFINITY),
+                )
+            },
+        )
+        .response;
+    if resp.changed() {
+        query = q;
+        ui.ctx().data_mut(|d| d.insert_temp(id, query));
+    }
+    ui.painter().text(
+        pos2(rect.right() - 9.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        "Ctrl K",
+        theme::font(theme::font_size::SMALL, theme::mono()),
+        p.faint,
+    );
+}
+
+fn sidebar_footer(app: &mut NexusApp, ui: &mut Ui) {
+    let p = app.palette.clone();
+    ui.add_space(6.0);
+    widgets::divider(ui, &p);
+    ui.add_space(4.0);
+    for (icon, label, cmd, count) in [
+        (Icon::Network, "Graph", Some(Command::ToggleGraph), 0),
+        (Icon::Check, "Tarefas", None, 4),
+        (Icon::Sparkle, "Assistente", None, 0),
+    ] {
+        let row = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                icons::paint_at(
+                    ui.painter(),
+                    ui.cursor().min + Vec2::new(8.0, 9.0),
+                    13.0,
+                    icon,
+                    p.muted,
+                );
+                ui.add_space(20.0);
+                let r = ui.add(
+                    egui::Label::new(
+                        RichText::new(label)
+                            .font(theme::font(theme::font_size::BUTTON, theme::medium()))
+                            .color(p.text),
+                    )
+                    .sense(Sense::click()),
+                );
+                if count > 0 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(count.to_string())
+                                .font(theme::font(theme::font_size::CAPTION, theme::mono()))
+                                .color(p.faint),
+                        );
+                    });
+                }
+                r
+            })
+            .inner;
+        if row.clicked() {
+            if let Some(cmd) = cmd {
+                app.run_command(cmd);
+            } else if label == "Tarefas" {
+                app.sidebar = Sidebar::Tasks;
+                app.left_open = true;
+            }
+        }
+    }
+    ui.add_space(6.0);
+    widgets::divider(ui, &p);
+    ui.add_space(6.0);
+    let name = app
+        .vault
+        .as_ref()
+        .map(|v| v.name.clone())
+        .unwrap_or_else(|| "Vault pessoal".to_string());
+    let notes = app.vault.as_ref().map(|v| v.notes.len()).unwrap_or(0);
+    ui.label(
+        RichText::new(name)
+            .font(theme::font(theme::font_size::BUTTON, theme::semibold()))
+            .color(p.strong),
+    );
+    ui.label(
+        RichText::new(format!("{notes} notas · Armazenamento local"))
+            .font(theme::font(
+                theme::font_size::CAPTION,
+                theme::proportional(),
+            ))
+            .color(p.muted),
+    );
+    if ui
+        .add(
+            egui::Label::new(
+                RichText::new("Abrir outro Vault…")
+                    .font(theme::font(
+                        theme::font_size::CAPTION,
+                        theme::proportional(),
+                    ))
+                    .color(p.accent_text),
+            )
+            .sense(Sense::click()),
+        )
+        .clicked()
+    {
+        app.open_browser(BrowserMode::Open);
+    }
+}
+
 // ------------------------------------------------------------------ files
 
 fn files_panel(app: &mut NexusApp, ui: &mut Ui) {
     let p = app.palette.clone();
+    vault_header(app, ui, &p);
+    sidebar_search(ui, &p);
     panel_header(app, ui, "ARQUIVOS", &p);
 
     ui.horizontal(|ui| {
@@ -303,6 +507,7 @@ fn files_panel(app: &mut NexusApp, ui: &mut Ui) {
                     expanded,
                     active,
                     focused: focused && i == selected,
+                    count: row.count,
                     p: &p,
                 });
                 if row.is_dir {
@@ -342,6 +547,7 @@ struct TreeRowArgs<'a> {
     expanded: bool,
     active: bool,
     focused: bool,
+    count: usize,
     p: &'a Palette,
 }
 
@@ -354,6 +560,7 @@ fn tree_row(args: TreeRowArgs<'_>) -> egui::Response {
         expanded,
         active,
         focused,
+        count,
         p,
     } = args;
     let height = 32.0;
@@ -429,6 +636,22 @@ fn tree_row(args: TreeRowArgs<'_>) -> egui::Response {
         );
     }
 
+    if active {
+        let bar = Rect::from_min_size(
+            pos2(rect.left() + 4.0, rect.top() + 6.0),
+            Vec2::new(2.5, rect.height() - 12.0),
+        );
+        ui.painter().rect_filled(bar, Rounding::same(2.0), p.accent);
+    }
+    if count > 0 {
+        ui.painter().text(
+            pos2(rect.right() - 10.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            count.to_string(),
+            theme::font(theme::font_size::CAPTION, theme::mono()),
+            p.faint,
+        );
+    }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

@@ -1,11 +1,12 @@
-use crate::app::{Dialog, NexusApp};
-use crate::icons::Icon;
+use crate::app::{Command, Dialog, NexusApp};
+use crate::icons::{self, Icon};
 use crate::theme::{self, font_size};
 use crate::ui::widgets;
-use egui::{Align, Layout, RichText, Ui};
+use egui::{Align, Frame, Layout, Margin, RichText, Rounding, Stroke, Ui};
 
 enum Action {
     Open(String),
+    ToggleGraph,
     CreateLink { target: String, from: String },
 }
 
@@ -23,7 +24,37 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 ui.add_space(12.0);
-                widgets::heading(ui, "Conexões", theme::font_size::HEADING, p);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(
+                        RichText::new("Conexões")
+                            .font(theme::font(theme::font_size::SUBTITLE, theme::semibold()))
+                            .color(p.strong),
+                    );
+                    let badge = view
+                        .connections
+                        .as_ref()
+                        .filter(|c| {
+                            c.rel == view.active_tab().map(|t| t.rel.as_str()).unwrap_or("")
+                        })
+                        .map(|c| c.backlinks.len() + c.outgoing.len())
+                        .unwrap_or(0);
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::new(20.0, 16.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, Rounding::same(8.0), p.accent_soft);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        badge.to_string(),
+                        theme::font(theme::font_size::SMALL, theme::semibold()),
+                        p.accent_text,
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        widgets::ghost_icon_button(ui, Icon::More, p, "Mais opções");
+                        widgets::ghost_icon_button(ui, Icon::Plus, p, "Nova conexão");
+                    });
+                });
                 ui.add_space(10.0);
 
                 let Some(tab_idx) = view.active else {
@@ -102,28 +133,70 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                 let mut any = false;
 
                 if !conn.backlinks.is_empty() {
-                    widgets::section_label(ui, "Notas que apontam aqui", p);
+                    widgets::section_label(
+                        ui,
+                        &format!("BACKLINKS  ({} notas)", conn.backlinks.len()),
+                        p,
+                    );
                     ui.add_space(4.0);
                     let nav = widgets::ListNav::new("nexus.right.backlinks");
                     let (selected, activate) = nav.handle(ui, conn.backlinks.len());
                     let focused = nav.focused(ui);
                     for (i, backlink) in conn.backlinks.iter().enumerate() {
                         let is_focused = focused && i == selected;
-                        let btn = widgets::ghost_button(ui, &backlink.title, p, is_focused);
+                        let card = Frame::none()
+                            .fill(p.card)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(10.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.painter().circle_filled(
+                                        ui.cursor().min + egui::Vec2::new(3.0, 8.0),
+                                        3.0,
+                                        p.accent,
+                                    );
+                                    ui.add_space(8.0);
+                                    let btn =
+                                        widgets::ghost_button(ui, &backlink.title, p, is_focused);
+                                    if is_focused {
+                                        widgets::focus_ring(ui, btn.rect, p);
+                                    }
+                                    if btn.clicked() {
+                                        nav.select(ui, i);
+                                        action = Some(Action::Open(backlink.rel.clone()));
+                                    }
+                                });
+                                let dir = backlink
+                                    .rel
+                                    .rsplit_once('/')
+                                    .map(|(d, _)| d.replace('/', " / "))
+                                    .unwrap_or_default();
+                                if !dir.is_empty() {
+                                    ui.label(
+                                        RichText::new(dir)
+                                            .font(theme::font(
+                                                font_size::SMALL,
+                                                theme::proportional(),
+                                            ))
+                                            .color(p.muted),
+                                    );
+                                }
+                                if !backlink.context.is_empty() {
+                                    let quote = backlink.context.trim().trim_matches('"');
+                                    ui.label(
+                                        RichText::new(format!("“{quote}”"))
+                                            .font(theme::font(
+                                                font_size::SMALL,
+                                                theme::proportional(),
+                                            ))
+                                            .color(p.muted),
+                                    );
+                                }
+                            });
                         if is_focused {
-                            widgets::focus_ring(ui, btn.rect, p);
-                            ui.scroll_to_rect(btn.rect, None);
-                        }
-                        if btn.clicked() {
-                            nav.select(ui, i);
-                            action = Some(Action::Open(backlink.rel.clone()));
-                        }
-                        if !backlink.context.is_empty() {
-                            ui.label(
-                                RichText::new(backlink.context.as_str())
-                                    .font(theme::font(font_size::SMALL, theme::proportional()))
-                                    .color(p.muted),
-                            );
+                            ui.scroll_to_rect(card.response.rect, None);
                         }
                         ui.add_space(6.0);
                     }
@@ -137,7 +210,11 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                 }
 
                 if !conn.outgoing.is_empty() {
-                    widgets::section_label(ui, "Links desta nota", p);
+                    widgets::section_label(
+                        ui,
+                        &format!("LINKS DE SAÍDA  ({})", conn.outgoing.len()),
+                        p,
+                    );
                     ui.add_space(4.0);
                     let nav = widgets::ListNav::new("nexus.right.outgoing");
                     let (selected, activate) = nav.handle(ui, conn.outgoing.len());
@@ -147,15 +224,25 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                         let is_focused = focused && i == selected;
                         match resolved {
                             Some(dst) => {
-                                let btn = widgets::ghost_button(ui, &label, p, is_focused);
-                                if is_focused {
-                                    widgets::focus_ring(ui, btn.rect, p);
-                                    ui.scroll_to_rect(btn.rect, None);
-                                }
-                                if btn.clicked() {
-                                    nav.select(ui, i);
-                                    action = Some(Action::Open(dst.clone()));
-                                }
+                                ui.horizontal(|ui| {
+                                    icons::paint_at(
+                                        ui.painter(),
+                                        ui.cursor().min + egui::Vec2::new(7.0, 9.0),
+                                        11.0,
+                                        Icon::ArrowRight,
+                                        p.muted,
+                                    );
+                                    ui.add_space(16.0);
+                                    let btn = widgets::ghost_button(ui, &label, p, is_focused);
+                                    if is_focused {
+                                        widgets::focus_ring(ui, btn.rect, p);
+                                        ui.scroll_to_rect(btn.rect, None);
+                                    }
+                                    if btn.clicked() {
+                                        nav.select(ui, i);
+                                        action = Some(Action::Open(dst.clone()));
+                                    }
+                                });
                             }
                             None => {
                                 // Broken link: offer to create the note where the
@@ -250,6 +337,40 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                     any = true;
                 }
 
+                ui.add_space(8.0);
+                Frame::none()
+                    .fill(p.accent_soft)
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin::symmetric(12.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Explore as conexões")
+                                .font(theme::font(font_size::BUTTON, theme::semibold()))
+                                .color(p.strong),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Veja como esta nota se liga ao resto do Vault no Grafo.",
+                            )
+                            .font(theme::font(font_size::CAPTION, theme::proportional()))
+                            .color(p.muted),
+                        );
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new("Abrir no Graph →")
+                                        .font(theme::font(font_size::CAPTION, theme::medium()))
+                                        .color(p.accent_text),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Abrir o grafo  Ctrl+G")
+                            .clicked()
+                        {
+                            action = Some(Action::ToggleGraph);
+                        }
+                    });
+
                 if !any {
                     widgets::empty_state(
                         ui,
@@ -265,6 +386,7 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     }
 
     match action {
+        Some(Action::ToggleGraph) => app.run_command(Command::ToggleGraph),
         Some(Action::Open(rel)) => app.open_note(&rel),
         Some(Action::CreateLink { target, from }) => {
             app.dialog = Some(Dialog::Link { target, from });

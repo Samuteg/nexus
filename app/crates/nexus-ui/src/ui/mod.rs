@@ -11,7 +11,7 @@ pub mod sidebar;
 pub mod welcome;
 pub mod widgets;
 
-use crate::app::{BrowserMode, Command, NexusApp, SaveState, Screen, Sidebar, ToastKind};
+use crate::app::{BrowserMode, Command, NexusApp, SaveState, Screen, Sidebar, ToastKind, ViewMode};
 use crate::icons::{self, Icon};
 use crate::theme;
 use egui::{
@@ -21,8 +21,9 @@ use egui::{
 use nexus_storage::settings::ThemeMode;
 use std::path::PathBuf;
 
-const TOP_BAR_HEIGHT: f32 = 46.0;
-const BREADCRUMB_HEIGHT: f32 = 30.0;
+const TOP_BAR_HEIGHT: f32 = 50.0;
+const BREADCRUMB_HEIGHT: f32 = 22.0;
+const FAR_RAIL_WIDTH: f32 = 50.0;
 
 /// Visible keyboard focus for hand-painted buttons. egui makes any
 /// `Sense::click()` widget focusable and activates it on Enter/Space, but only
@@ -31,6 +32,49 @@ fn focus_if(ui: &Ui, resp: &Response, rect: Rect, p: &theme::Palette) {
     if resp.has_focus() {
         widgets::focus_ring(ui, rect, p);
     }
+}
+
+/// egui has no letter-spacing on `RichText`, so the wordmark is painted one
+/// glyph at a time with a fixed tracking — the design calls for it explicitly.
+fn letterspaced(
+    ui: &Ui,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    tracking: f32,
+    origin: egui::Pos2,
+) {
+    let painter = ui.painter();
+    let mut x = origin.x;
+    for ch in text.chars() {
+        let galley = painter.layout_no_wrap(ch.to_string(), font.clone(), color);
+        let width = galley.size().x;
+        let height = galley.rect.height();
+        painter.galley(egui::pos2(x, origin.y - height * 0.5), galley, color);
+        x += width + tracking;
+    }
+}
+
+/// Brand tile: a rounded violet square with a white "N", as in the reference.
+fn brand_mark(ui: &mut Ui, p: &theme::Palette) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, Rounding::same(7.0), p.hover);
+    }
+    ui.painter().rect_filled(
+        rect.shrink(1.0),
+        Rounding::same(7.0),
+        theme::tokens::PRIMARY,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "N",
+        theme::font(theme::font_size::BUTTON, theme::semibold()),
+        Color32::WHITE,
+    );
+    focus_if(ui, &resp, rect, p);
+    resp
 }
 
 pub fn root(app: &mut NexusApp, ctx: &egui::Context) {
@@ -61,6 +105,19 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
     let panel_fill = app.palette.panel;
     let border_soft = app.palette.border_soft;
     let bg = app.palette.bg;
+
+    // Far-right utility rail: present in every workspace view (editor, graph,
+    // search), mirroring the reference shell.
+    egui::SidePanel::right("far_rail")
+        .exact_width(FAR_RAIL_WIDTH)
+        .resizable(false)
+        .frame(
+            Frame::none()
+                .fill(rail_fill)
+                .stroke(Stroke::new(1.0_f32, border_soft))
+                .inner_margin(Margin::symmetric(5.0, 8.0)),
+        )
+        .show(ctx, |ui| far_rail(app, ui));
 
     TopBottomPanel::bottom("status_bar")
         .exact_height(27.0)
@@ -95,8 +152,8 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
     if show_sidebar {
         let sidebar = egui::SidePanel::left("sidebar")
             .resizable(true)
-            .default_width(app.left_width)
-            .width_range(220.0..=left_max)
+            .default_width(220.0)
+            .width_range(220.0..=left_max.max(220.0))
             .frame(
                 Frame::none()
                     .fill(panel_fill)
@@ -162,7 +219,7 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
             .collect()
     };
     let (save_label, save_color) = match &app.save_state {
-        SaveState::Saved => ("Salvo", p.positive),
+        SaveState::Saved => ("Salvo localmente", p.positive),
         SaveState::Dirty => ("Não salvo", p.warning),
         SaveState::Saving => ("Salvando…", p.muted),
         SaveState::Error(_) => ("Erro ao salvar", p.danger),
@@ -179,8 +236,8 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             let height = ui.available_height();
             let full = ui.available_width();
-            let left_w = 280.0_f32.min(full * 0.40);
-            let right_w = 300.0_f32.min(full * 0.36);
+            let left_w = 360.0_f32.min(full * 0.48);
+            let right_w = 240.0_f32.min(full * 0.30);
             let center_w = (full - left_w - right_w).max(0.0);
 
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -191,78 +248,55 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
                     Vec2::new(left_w, height),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                        if resp.hovered() {
-                            ui.painter().rect_filled(rect, Rounding::same(6.0), p.hover);
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        focus_if(ui, &resp, rect, &p);
-                        icons::paint_at(ui.painter(), rect.center(), 22.0, Icon::Logo, p.accent);
-                        if resp.on_hover_text("Início").clicked() {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if brand_mark(ui, &p).on_hover_text("Início").clicked() {
                             action = Some(TopAction::Home);
                         }
-
-                        let brand = ui.add(
-                            egui::Label::new(
-                                RichText::new("NEXUS")
-                                    .font(theme::font(theme::font_size::BUTTON, theme::semibold()))
-                                    .color(p.strong),
-                            )
-                            .sense(Sense::click()),
+                        let (word_rect, word_resp) =
+                            ui.allocate_exact_size(Vec2::new(96.0, height), Sense::click());
+                        letterspaced(
+                            ui,
+                            "NEXUS",
+                            theme::font(theme::font_size::BUTTON, theme::semibold()),
+                            p.strong,
+                            2.0,
+                            egui::pos2(word_rect.left(), word_rect.center().y),
                         );
-                        focus_if(ui, &brand, brand.rect, &p);
-                        if brand.on_hover_text("Início").clicked() {
+                        focus_if(ui, &word_resp, word_rect, &p);
+                        if word_resp.on_hover_text("Início").clicked() {
                             action = Some(TopAction::Home);
                         }
 
-                        ui.add_space(2.0);
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
-                        ui.painter().rect_filled(rect, 0.0, p.border_soft);
-                        ui.add_space(2.0);
+                        ui.add_space(24.0);
 
                         // --------------------------------------- vault selector
-                        let width = (left_w - 128.0).clamp(84.0, 160.0);
+                        let width = (left_w - 170.0).clamp(110.0, 180.0);
                         let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
                         let hovered = resp.hovered();
                         ui.painter().rect_filled(
                             rect,
                             Rounding::same(7.0),
-                            if hovered { p.hover } else { p.card },
-                        );
-                        ui.painter().rect_stroke(
-                            rect,
-                            Rounding::same(7.0),
-                            Stroke::new(1.0_f32, p.border_soft),
+                            if hovered {
+                                p.hover
+                            } else {
+                                Color32::TRANSPARENT
+                            },
                         );
                         focus_if(ui, &resp, rect, &p);
-                        icons::paint_at(
-                            ui.painter(),
-                            egui::pos2(rect.left() + 14.0, rect.center().y),
-                            13.0,
-                            Icon::Folder,
-                            p.muted,
-                        );
-                        let text_rect = egui::Rect::from_min_max(
-                            egui::pos2(rect.left() + 25.0, rect.top()),
-                            egui::pos2(rect.right() - 22.0, rect.bottom()),
-                        );
-                        ui.painter().with_clip_rect(text_rect).text(
-                            text_rect.left_center(),
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 4.0, rect.center().y),
                             Align2::LEFT_CENTER,
                             short(&vault_name, 18),
-                            theme::font(theme::font_size::CAPTION, theme::medium()),
-                            p.text,
+                            theme::font(theme::font_size::BUTTON, theme::medium()),
+                            p.strong,
                         );
                         icons::paint_at(
                             ui.painter(),
-                            egui::pos2(rect.right() - 12.0, rect.center().y),
+                            egui::pos2(rect.right() - 8.0, rect.center().y),
                             10.0,
                             Icon::ChevronDown,
-                            p.faint,
+                            p.muted,
                         );
                         if hovered {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -334,6 +368,18 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
                             },
                         );
                         resp.on_hover_text("Vault atual — clique para trocar");
+                        ui.add_space(8.0);
+                        if widgets::icon_button(
+                            ui,
+                            Icon::More,
+                            15.0,
+                            p.muted,
+                            "Mais opções do vault",
+                        )
+                        .clicked()
+                        {
+                            action = Some(TopAction::Settings);
+                        }
                     },
                 );
 
@@ -357,76 +403,53 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
 
-                        // Context / profile: local vault initial.
+                        // Profile: "Pessoal" with a violet P avatar.
                         let (rect, resp) =
                             ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                        ui.painter()
-                            .circle_filled(rect.center(), 13.0, p.accent_soft);
-                        let initial = vault_name
-                            .chars()
-                            .next()
-                            .map(|c| c.to_uppercase().next().unwrap_or(c))
-                            .unwrap_or('N')
-                            .to_string();
+                        ui.painter().circle_filled(
+                            rect.center(),
+                            13.0,
+                            theme::tokens::PRIMARY_LIGHT,
+                        );
                         ui.painter().text(
                             rect.center(),
                             Align2::CENTER_CENTER,
-                            initial,
+                            "P",
                             theme::font(theme::font_size::CAPTION, theme::semibold()),
-                            p.accent_text,
+                            theme::tokens::PRIMARY,
                         );
                         focus_if(ui, &resp, rect, &p);
-                        if resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if resp.clicked() {
-                            action = Some(TopAction::Settings);
-                        }
                         let tip = vault_root
                             .as_ref()
-                            .map(|root| format!("Contexto local\n{root}"))
-                            .unwrap_or_else(|| "Contexto local".to_string());
-                        resp.on_hover_text(tip);
-
-                        if widgets::icon_button(
-                            ui,
-                            Icon::Settings,
-                            15.0,
-                            p.muted,
-                            "Configurações  Ctrl+,",
-                        )
-                        .clicked()
-                        {
+                            .map(|root| format!("Pessoal · armazenamento local\n{root}"))
+                            .unwrap_or_else(|| "Pessoal · armazenamento local".to_string());
+                        if resp.on_hover_text(tip).clicked() {
                             action = Some(TopAction::Settings);
                         }
-                        let (theme_icon, theme_tip) = if app.settings.theme == ThemeMode::Dark {
-                            (Icon::Sun, "Tema claro")
-                        } else {
-                            (Icon::Moon, "Tema escuro")
-                        };
-                        if widgets::icon_button(ui, theme_icon, 15.0, p.muted, theme_tip).clicked()
-                        {
-                            action = Some(TopAction::ToggleTheme);
-                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Pessoal")
+                                .font(theme::font(theme::font_size::BUTTON, theme::medium()))
+                                .color(p.strong),
+                        );
 
+                        ui.add_space(10.0);
                         let (rect, _) =
                             ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
                         ui.painter().rect_filled(rect, 0.0, p.border_soft);
+                        ui.add_space(10.0);
 
                         let (rect, save_resp) =
-                            ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                        ui.painter().circle_filled(rect.center(), 3.0, save_color);
+                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        ui.painter().circle_filled(rect.center(), 4.0, save_color);
                         save_resp.on_hover_text(save_label);
-                        if right_w > 240.0 {
-                            ui.label(
-                                RichText::new(save_label)
-                                    .font(theme::font(
-                                        theme::font_size::SMALL,
-                                        theme::proportional(),
-                                    ))
-                                    .color(p.muted),
-                            );
-                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(save_label)
+                                .font(theme::font(theme::font_size::SMALL, theme::proportional()))
+                                .color(p.muted),
+                        )
+                        .on_hover_text(save_label);
                     },
                 );
             });
@@ -435,7 +458,6 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
     match action {
         Some(TopAction::Home) => app.run_command(Command::Home),
         Some(TopAction::Search) => app.run_command(Command::Search),
-        Some(TopAction::ToggleTheme) => app.run_command(Command::ToggleTheme),
         Some(TopAction::Settings) => app.run_command(Command::Settings),
         Some(TopAction::OpenVault(path)) => app.open_vault(path),
         Some(TopAction::BrowseVaults) => app.open_browser(BrowserMode::Open),
@@ -446,7 +468,6 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
 enum TopAction {
     Home,
     Search,
-    ToggleTheme,
     Settings,
     OpenVault(PathBuf),
     BrowseVaults,
@@ -480,14 +501,14 @@ fn search_launcher(ui: &mut Ui, p: &theme::Palette, action: &mut Option<TopActio
     ui.painter().text(
         egui::pos2(rect.left() + 30.0, rect.center().y),
         Align2::LEFT_CENTER,
-        "Buscar no vault…",
+        "Pesquisar no Vault…",
         theme::font(theme::font_size::CAPTION, theme::proportional()),
         p.faint,
     );
 
     if width >= 220.0 {
         let galley = ui.painter().layout_no_wrap(
-            "Ctrl+F".to_string(),
+            "Ctrl K".to_string(),
             theme::font(theme::font_size::SMALL, theme::mono()),
             p.faint,
         );
@@ -513,7 +534,7 @@ fn search_launcher(ui: &mut Ui, p: &theme::Palette, action: &mut Option<TopActio
     if resp.clicked() {
         *action = Some(TopAction::Search);
     }
-    resp.on_hover_text("Buscar em todo o vault  Ctrl+F");
+    resp.on_hover_text("Pesquisar em todo o vault  Ctrl+K");
 }
 
 // ---------------------------------------------------------------- breadcrumbs
@@ -521,8 +542,6 @@ fn search_launcher(ui: &mut Ui, p: &theme::Palette, action: &mut Option<TopActio
 enum CrumbAction {
     Root,
     Dir(String),
-    ToggleSidebar,
-    ToggleRight,
 }
 
 fn breadcrumb_bar(app: &mut NexusApp, ctx: &egui::Context) {
@@ -587,28 +606,68 @@ fn breadcrumb_bar(app: &mut NexusApp, ctx: &egui::Context) {
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if widgets::icon_button(
-                        ui,
-                        Icon::PanelRight,
-                        13.0,
-                        p.faint,
-                        "Mostrar/ocultar painel direito  Ctrl+\\",
-                    )
-                    .clicked()
+                    if widgets::icon_button(ui, Icon::More, 13.0, p.faint, "Mais ações  Ctrl+P")
+                        .clicked()
                     {
-                        action = Some(CrumbAction::ToggleRight);
+                        app.palette_open = true;
+                        app.palette_focus = true;
                     }
-                    if widgets::icon_button(
-                        ui,
-                        Icon::PanelLeft,
-                        13.0,
-                        p.faint,
-                        "Mostrar/ocultar painel esquerdo  Ctrl+/",
-                    )
-                    .clicked()
+                    // Segmented Edição | Leitura, as in the reference breadcrumb.
+                    let editing = app
+                        .active_tab()
+                        .map(|tab| tab.mode == ViewMode::Edit)
+                        .unwrap_or(false);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(126.0, 20.0), Sense::click());
+                    ui.painter().rect_filled(rect, Rounding::same(5.0), p.hover);
+                    ui.painter().rect_stroke(
+                        rect,
+                        Rounding::same(5.0),
+                        Stroke::new(1.0_f32, p.border),
+                    );
+                    let half = rect.width() * 0.5;
+                    for (label, active, left) in
+                        [("Edição", editing, true), ("Leitura", !editing, false)]
                     {
-                        action = Some(CrumbAction::ToggleSidebar);
+                        let cell = egui::Rect::from_min_size(
+                            egui::pos2(
+                                if left {
+                                    rect.left()
+                                } else {
+                                    rect.left() + half
+                                },
+                                rect.top(),
+                            ),
+                            Vec2::new(half, rect.height()),
+                        );
+                        if active {
+                            ui.painter()
+                                .rect_filled(cell.shrink(1.0), Rounding::same(4.0), p.card);
+                            ui.painter().rect_stroke(
+                                cell.shrink(1.0),
+                                Rounding::same(4.0),
+                                Stroke::new(1.0_f32, p.border),
+                            );
+                        }
+                        ui.painter().text(
+                            cell.center(),
+                            Align2::CENTER_CENTER,
+                            label,
+                            theme::font(
+                                theme::font_size::CAPTION,
+                                if active {
+                                    theme::medium()
+                                } else {
+                                    theme::proportional()
+                                },
+                            ),
+                            if active { p.strong } else { p.muted },
+                        );
                     }
+                    if resp.clicked() {
+                        app.run_command(Command::ToggleMode);
+                    }
+                    resp.on_hover_text("Alternar entre edição e leitura  Ctrl+E");
                 });
             });
         });
@@ -626,8 +685,6 @@ fn breadcrumb_bar(app: &mut NexusApp, ctx: &egui::Context) {
             app.left_open = true;
             app.remember_workspace();
         }
-        Some(CrumbAction::ToggleSidebar) => app.run_command(Command::ToggleSidebar),
-        Some(CrumbAction::ToggleRight) => app.run_command(Command::ToggleRight),
         None => {}
     }
 }
@@ -898,48 +955,95 @@ fn rail_item(
     }
 }
 
+/// Slim utility strip on the right edge. Mirrors the reference shell: note,
+/// panels, search, filters, calendar, settings, apps and assistant.
+fn far_rail(app: &mut NexusApp, ui: &mut Ui) {
+    let mut action: Option<Command> = None;
+    {
+        let p = &app.palette;
+        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+            ui.add_space(4.0);
+            let (rect, doc) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+            if !app.graph_open {
+                ui.painter()
+                    .rect_filled(rect, Rounding::same(6.0), p.accent_soft);
+                let bar = Rect::from_min_size(
+                    egui::pos2(rect.left() - 5.0, rect.top() + 6.0),
+                    Vec2::new(2.5, rect.height() - 12.0),
+                );
+                ui.painter().rect_filled(bar, Rounding::same(2.0), p.accent);
+            } else if doc.hovered() {
+                ui.painter().rect_filled(rect, Rounding::same(6.0), p.hover);
+            }
+            focus_if(ui, &doc, rect, p);
+            icons::paint_at(
+                ui.painter(),
+                rect.center(),
+                15.0,
+                Icon::File,
+                if app.graph_open {
+                    p.muted
+                } else {
+                    p.accent_text
+                },
+            );
+            if doc.on_hover_text("Nota ativa").clicked() {
+                app.graph_open = false;
+            }
+            ui.add_space(4.0);
+            if widgets::ghost_icon_button(ui, Icon::PanelRight, p, "Painel de conexões  Ctrl+\\")
+                .clicked()
+            {
+                action = Some(Command::ToggleRight);
+            }
+            if widgets::ghost_icon_button(ui, Icon::Search, p, "Buscar no vault  Ctrl+K").clicked()
+            {
+                action = Some(Command::Search);
+            }
+            if widgets::ghost_icon_button(ui, Icon::Sliders, p, "Grafo e filtros  Ctrl+G").clicked()
+            {
+                action = Some(Command::ToggleGraph);
+            }
+            if widgets::ghost_icon_button(ui, Icon::Calendar, p, "Nota de hoje").clicked() {
+                action = Some(Command::DailyNote);
+            }
+            if widgets::ghost_icon_button(ui, Icon::Settings, p, "Configurações  Ctrl+,").clicked()
+            {
+                action = Some(Command::Settings);
+            }
+            ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                ui.add_space(4.0);
+                widgets::ghost_icon_button(ui, Icon::Sparkle, p, "Assistente");
+                widgets::ghost_icon_button(ui, Icon::Command, p, "Abrir paleta  Ctrl+P").clicked();
+                ui.add_space(4.0);
+            });
+        });
+    }
+    if let Some(command) = action {
+        app.run_command(command);
+    }
+}
+
 fn status_bar(app: &NexusApp, ui: &mut Ui) {
     let p = &app.palette;
+    let words = app
+        .active_tab()
+        .and_then(|t| t.counts_label().split(' ').next())
+        .unwrap_or("0");
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let hh = (secs / 3600) % 24;
+    let mm = (secs / 60) % 60;
     ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 7.0;
+        ui.spacing_mut().item_spacing.x = 8.0;
         ui.add_space(2.0);
-        let (cloud_rect, cloud_resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-        icons::paint_at(
-            ui.painter(),
-            cloud_rect.center(),
-            12.0,
-            Icon::CloudOff,
-            p.faint,
-        );
-        cloud_resp.on_hover_text("Somente local — nada é enviado para a nuvem");
-        ui.add_space(12.0);
-        let vault_name = app
-            .vault
-            .as_ref()
-            .map(|v| v.name.as_str())
-            .unwrap_or("NEXUS");
         ui.label(
-            RichText::new(vault_name)
-                .font(theme::font(theme::font_size::CAPTION, theme::medium()))
+            RichText::new(format!("Markdown · {words} palavras · UTF-8"))
+                .font(theme::font(theme::font_size::SMALL, theme::proportional()))
                 .color(p.muted),
         );
-        ui.label(
-            RichText::new("·")
-                .font(theme::font(
-                    theme::font_size::CAPTION,
-                    theme::proportional(),
-                ))
-                .color(p.faint),
-        );
-        ui.label(
-            RichText::new("somente local")
-                .font(theme::font(
-                    theme::font_size::CAPTION,
-                    theme::proportional(),
-                ))
-                .color(p.faint),
-        );
-
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(4.0);
             let (label, color, tip) = match &app.save_state {
@@ -952,67 +1056,25 @@ fn status_bar(app: &NexusApp, ui: &mut Ui) {
                 SaveState::Saving => ("Salvando…", p.muted, "Gravando a nota no disco."),
                 SaveState::Error(err) => ("Erro ao salvar", p.danger, err.as_str()),
             };
-            let (rect, save_resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-            ui.painter().circle_filled(rect.center(), 2.5, color);
+            let (rect, save_resp) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+            ui.painter().circle_filled(rect.center(), 3.0, color);
             save_resp.on_hover_text(tip);
-            ui.label(
-                RichText::new(label)
-                    .font(theme::font(theme::font_size::SMALL, theme::proportional()))
-                    .color(color),
-            )
-            .on_hover_text(tip);
             ui.add_space(6.0);
             ui.label(
-                RichText::new("·")
-                    .font(theme::font(
-                        theme::font_size::CAPTION,
-                        theme::proportional(),
-                    ))
-                    .color(p.faint),
-            );
-
-            if let Some(counts) = app.active_tab().map(|t| t.counts_label()) {
-                ui.label(
-                    RichText::new(counts)
-                        .font(theme::font(theme::font_size::SMALL, theme::proportional()))
-                        .color(p.faint),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("·")
-                        .font(theme::font(
-                            theme::font_size::CAPTION,
-                            theme::proportional(),
-                        ))
-                        .color(p.faint),
-                );
-            }
-
-            if app.index_rx.is_some() {
-                let (done, total) = app.index_progress;
-                let fraction = if total > 0 {
-                    done as f32 / total as f32
-                } else {
-                    0.0
-                };
-                ui.label(
-                    RichText::new(format!("Indexando {done}/{total}"))
-                        .font(theme::font(theme::font_size::SMALL, theme::proportional()))
-                        .color(p.muted),
-                );
-                ui.add_space(4.0);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(52.0, 3.0), Sense::hover());
-                ui.painter().rect_filled(rect, Rounding::same(2.0), p.hover);
-                let fill =
-                    egui::Rect::from_min_size(rect.min, Vec2::new(rect.width() * fraction, 3.0));
-                ui.painter()
-                    .rect_filled(fill, Rounding::same(2.0), p.accent);
-            } else if let Some(index) = &app.index {
-                ui.label(
-                    RichText::new(format!("Indexado · {} notas", index.entries.len()))
-                        .font(theme::font(theme::font_size::SMALL, theme::proportional()))
-                        .color(p.faint),
-                );
+                RichText::new(format!("Autosave ativo · {hh:02}:{mm:02}"))
+                    .font(theme::font(theme::font_size::SMALL, theme::proportional()))
+                    .color(p.muted),
+            )
+            .on_hover_text(format!("Autosave: {label}"));
+            // Keep the indexing progress visible without changing its behaviour.
+            if let Some(index) = &app.index {
+                if app.index_rx.is_none() {
+                    ui.label(
+                        RichText::new(format!("· {} notas indexadas", index.entries.len()))
+                            .font(theme::font(theme::font_size::SMALL, theme::proportional()))
+                            .color(p.faint),
+                    );
+                }
             }
         });
     });

@@ -2424,7 +2424,12 @@ impl NexusApp {
             if !editor_focused && i.consume_key(Modifiers::CTRL, Key::F) {
                 commands.push(Command::Search);
             }
-            if i.consume_key(Modifiers::CTRL, Key::K) || i.consume_key(Modifiers::CTRL, Key::P) {
+            // Ctrl+K searches the vault (the design's shortcut); Ctrl+P keeps
+            // the command palette. The editor consumes Ctrl+K for wiki links.
+            if !editor_focused && i.consume_key(Modifiers::CTRL, Key::K) {
+                commands.push(Command::Search);
+            }
+            if i.consume_key(Modifiers::CTRL, Key::P) {
                 self.palette_open = true;
                 self.palette_query.clear();
                 self.palette_sel = 0;
