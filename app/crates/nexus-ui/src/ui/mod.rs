@@ -2,6 +2,7 @@ pub mod browser;
 pub mod completion;
 pub mod dialogs;
 pub mod editor;
+pub mod graph;
 pub mod palette;
 pub mod right;
 pub mod search;
@@ -123,7 +124,11 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
     egui::CentralPanel::default()
         .frame(Frame::none().fill(bg))
         .show(ctx, |ui| {
-            editor::show(app, ui);
+            if app.graph_open {
+                graph::show(app, ui);
+            } else {
+                editor::show(app, ui);
+            }
         });
 }
 
@@ -675,6 +680,7 @@ fn short(text: &str, max: usize) -> String {
 enum RailAction {
     Home,
     Sidebar(Sidebar),
+    Graph,
     ToggleTheme,
     Settings,
 }
@@ -760,6 +766,32 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
                 &mut action,
             );
 
+            // Graph is a central-panel view, not a sidebar tab.
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 36.0), Sense::click());
+            if app.graph_open {
+                ui.painter()
+                    .rect_filled(rect, Rounding::same(8.0), p.active);
+                let bar = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() - 5.0, rect.top() + 8.0),
+                    Vec2::new(2.5, rect.height() - 16.0),
+                );
+                ui.painter().rect_filled(bar, Rounding::same(2.0), p.accent);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(rect, Rounding::same(8.0), p.hover);
+            }
+            let color = if app.graph_open {
+                p.accent_text
+            } else {
+                p.muted
+            };
+            icons::paint_at(ui.painter(), rect.center(), 18.0, Icon::Network, color);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.on_hover_text("Grafo  Ctrl+G").clicked() {
+                action = Some(RailAction::Graph);
+            }
+
             ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                 ui.add_space(6.0);
                 if widgets::icon_button(ui, theme_icon, 17.0, p.muted, theme_tip).clicked() {
@@ -792,6 +824,7 @@ fn rail(app: &mut NexusApp, ui: &mut Ui) {
 
     match action {
         Some(RailAction::Home) => app.run_command(Command::Home),
+        Some(RailAction::Graph) => app.run_command(Command::ToggleGraph),
         Some(RailAction::ToggleTheme) => app.run_command(Command::ToggleTheme),
         Some(RailAction::Settings) => app.run_command(Command::Settings),
         Some(RailAction::Sidebar(target)) => {

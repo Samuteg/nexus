@@ -280,6 +280,7 @@ pub enum Command {
     Reindex,
     ToggleSidebar,
     ToggleRight,
+    ToggleGraph,
     NextTab,
     PrevTab,
 }
@@ -308,6 +309,9 @@ pub struct NexusApp {
     pub right_open: bool,
     pub left_width: f32,
     pub right_width: f32,
+    /// Graph workspace is a transient view; never written to workspace state.
+    pub graph_open: bool,
+    pub graph: crate::ui::graph::GraphState,
     pub expanded: HashSet<String>,
     pub selected_dir: String,
     pub favorites: Vec<String>,
@@ -371,6 +375,8 @@ impl NexusApp {
             right_open: true,
             left_width: 272.0,
             right_width: 288.0,
+            graph_open: false,
+            graph: crate::ui::graph::GraphState::default(),
             expanded: HashSet::new(),
             selected_dir: String::new(),
             favorites: Vec::new(),
@@ -2266,6 +2272,9 @@ impl NexusApp {
                 self.right_open = !self.right_open;
                 self.remember_workspace();
             }
+            Command::ToggleGraph => {
+                self.graph_open = !self.graph_open;
+            }
             Command::NextTab => {
                 if !self.tabs.is_empty() {
                     let i = self.active.unwrap_or(0);
@@ -2447,6 +2456,9 @@ impl NexusApp {
             }
             if i.consume_key(Modifiers::CTRL, Key::Backslash) {
                 commands.push(Command::ToggleRight);
+            }
+            if i.consume_key(Modifiers::CTRL, Key::G) {
+                commands.push(Command::ToggleGraph);
             }
             for n in 1..=9 {
                 let key = match n {
