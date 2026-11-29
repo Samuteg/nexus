@@ -23,6 +23,8 @@ const COMPLETION_CACHE_ID: &str = "nexus_editor_completion";
 const SYNC_CACHE_ID: &str = "nexus_editor_sync";
 /// Reserved space to the left of the editor where line numbers are painted.
 const GUTTER_WIDTH: f32 = 44.0;
+/// Left inset of the reading page, so the note sits as a page and not a panel.
+const PAGE_INSET: f32 = 88.0;
 
 fn editor_id(rel: &str) -> Id {
     Id::new(("nexus_editor", rel.to_string()))
@@ -247,11 +249,12 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
             // Center the invitation in the editor instead of leaving it at the
             // top edge; keep a modest top allowance for the shared tab row.
             ui.add_space(((available.y - 190.0) * 0.5 - 52.0).max(8.0));
+            ui.set_max_width(420.0);
             clicked = widgets::empty_state(
                 ui,
                 Icon::File,
                 "Nenhuma nota aberta",
-                "Crie uma nota ou abra um documento pela barra lateral, busca ou paleta.",
+                "Crie uma nota ou abra um documento pela barra lateral ou pela busca.",
                 Some("Nova nota"),
                 &p,
             )
@@ -296,13 +299,7 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
         ui.memory_mut(|m| m.request_focus(find_id()));
     }
 
-    let mut bar = EditorBar {
-        app,
-        p: &p,
-        title: &title,
-        dirty,
-    };
-    bar.render(ui);
+    let _ = (title, dirty);
     banners(
         app,
         ui,
@@ -325,221 +322,139 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
 // ------------------------------------------------------------------ tabs
 
 fn tab_strip(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
-    ScrollArea::horizontal()
-        .id_salt(Id::new("nexus_tab_strip"))
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for i in 0..app.tabs.len() {
-                    let (title, dirty, active) = {
-                        let t = &app.tabs[i];
-                        (
-                            t.rel.rsplit('/').next().unwrap_or(&t.rel).to_string(),
-                            t.dirty(),
-                            Some(i) == app.active,
-                        )
-                    };
-                    let font = theme::font(12.0, theme::medium());
-                    let galley =
-                        ui.painter()
-                            .layout_no_wrap(title.clone(), font.clone(), Color32::WHITE);
-                    let width = (galley.size().x + 50.0).clamp(110.0, 220.0);
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
-                    let fill = if active {
-                        p.active
-                    } else if resp.hovered() {
-                        p.hover
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    if fill != Color32::TRANSPARENT {
-                        ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
-                    }
-                    if active {
-                        let bar = egui::Rect::from_min_size(
-                            pos2(rect.left() + 8.0, rect.bottom() - 2.0),
-                            Vec2::new(rect.width() - 16.0, 2.0),
-                        );
-                        ui.painter().rect_filled(bar, Rounding::same(1.0), p.accent);
-                    }
-                    ui.painter().circle_filled(
-                        pos2(rect.left() + 9.0, rect.center().y),
-                        3.0,
-                        p.accent,
-                    );
-                    ui.painter().text(
-                        pos2(rect.left() + 18.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        &title,
-                        font,
-                        if active { p.strong } else { p.muted },
-                    );
-                    if dirty {
-                        ui.painter().circle_filled(
-                            pos2(rect.right() - 24.0, rect.center().y),
-                            3.0,
-                            p.warning,
-                        );
-                    }
-                    let close_rect = egui::Rect::from_min_size(
-                        pos2(rect.right() - 21.0, rect.center().y - 7.0),
-                        Vec2::splat(14.0),
-                    );
-                    let close = ui.allocate_rect(close_rect, Sense::click());
-                    if close.hovered() {
-                        ui.painter()
-                            .circle_filled(close_rect.center(), 7.0, p.hover);
-                    }
-                    icons::paint_at(
-                        ui.painter(),
-                        close_rect.center(),
-                        9.0,
-                        Icon::Close,
-                        if close.hovered() { p.strong } else { p.faint },
-                    );
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        app.active = Some(i);
-                        app.refresh_connections(true);
-                    }
-                    if resp.clicked_by(egui::PointerButton::Middle) || close.clicked() {
-                        app.close_tab(i);
-                    }
-                    resp.on_hover_text(title.as_str());
-                    close.on_hover_text("Fechar aba");
-                }
-                if widgets::icon_button(ui, Icon::Plus, 14.0, p.muted, "Nova nota  Ctrl+N")
-                    .clicked()
-                {
-                    app.run_command(Command::NewNote);
-                }
-            });
-        });
-}
-
-// ------------------------------------------------------------------ top bar
-
-/// Bundled context for the editor header so the render helper stays under
-/// clippy's `too_many_arguments` limit.
-struct EditorBar<'a> {
-    app: &'a mut NexusApp,
-    p: &'a Palette,
-    title: &'a str,
-    dirty: bool,
-}
-
-impl<'a> EditorBar<'a> {
-    fn render(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let height = ui.available_height().max(28.0);
-            let full = ui.available_width();
-            // In a narrow editor the two text actions become icons; the title
-            // therefore keeps its space instead of being painted over them.
-            let compact = full < theme::COMPACT_BREAKPOINT;
-            let nav_w = 60.0;
-            let actions_w = if compact {
-                4.0 * 27.0 + 3.0 * 6.0
-            } else {
-                2.0 * 27.0 + 112.0 + 96.0 + 5.0 * 6.0
-            };
-            let title_w = (full - nav_w - actions_w).max(24.0);
-
-            // ---------------------------------------------------- navigation
-            ui.allocate_ui_with_layout(
-                Vec2::new(nav_w, height),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let can_back = self.app.history_pos > 0;
-                    let can_forward = self.app.history_pos + 1 < self.app.history.len();
-                    if widgets::icon_button_enabled(
-                        ui,
-                        Icon::ArrowLeft,
-                        15.0,
-                        self.p.muted,
-                        "Voltar  Alt+←",
-                        can_back,
-                    )
-                    .clicked()
-                    {
-                        self.app.go_back();
-                    }
-                    if widgets::icon_button_enabled(
-                        ui,
-                        Icon::ArrowRight,
-                        15.0,
-                        self.p.muted,
-                        "Avançar  Alt+→",
-                        can_forward,
-                    )
-                    .clicked()
-                    {
-                        self.app.go_forward();
-                    }
-                },
-            );
-
-            // --------------------------------------------------------- title
-            ui.allocate_ui_with_layout(
-                Vec2::new(title_w, height),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    let font = theme::font(theme::font_size::SUBTITLE, theme::semibold());
-                    let text_w = (title_w - if self.dirty { 18.0 } else { 4.0 }).max(8.0);
-                    let label = elided(ui, self.title, text_w, &font, self.p.strong);
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(text_w, height), Sense::hover());
-                    ui.painter().text(
-                        rect.left_center(),
-                        Align2::LEFT_CENTER,
-                        label,
-                        font,
-                        self.p.strong,
-                    );
-                    resp.on_hover_text(self.title);
-                    if self.dirty {
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new("●")
-                                .font(theme::font(9.0, theme::proportional()))
-                                .color(self.p.warning),
-                        )
-                        .on_hover_text(
-                            "Alterações não salvas — o salvamento automático entra em instantes.",
-                        );
-                    }
-                },
-            );
-        });
-    }
-}
-
-/// Fits a title into `max_width`, adding an ellipsis when it is clipped.
-fn elided(ui: &Ui, text: &str, max_width: f32, font: &FontId, color: Color32) -> String {
-    let painter = ui.painter();
-    let galley = painter.layout_no_wrap(text.to_string(), font.clone(), color);
-    if galley.size().x <= max_width {
-        return text.to_string();
-    }
-    let mut chars: Vec<char> = text.chars().collect();
-    while !chars.is_empty() {
-        chars.pop();
-        let candidate: String = chars.iter().collect::<String>() + "…";
-        if painter
-            .layout_no_wrap(candidate.clone(), font.clone(), color)
-            .size()
-            .x
-            <= max_width
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let can_back = app.history_pos > 0;
+        let can_forward = app.history_pos + 1 < app.history.len();
+        if widgets::icon_button_enabled(
+            ui,
+            Icon::ArrowLeft,
+            14.0,
+            p.muted,
+            "Voltar  Alt+←",
+            can_back,
+        )
+        .clicked()
         {
-            return candidate;
+            app.go_back();
         }
-    }
-    "…".to_string()
+        if widgets::icon_button_enabled(
+            ui,
+            Icon::ArrowRight,
+            14.0,
+            p.muted,
+            "Avançar  Alt+→",
+            can_forward,
+        )
+        .clicked()
+        {
+            app.go_forward();
+        }
+        ui.add_space(4.0);
+        ScrollArea::horizontal()
+            .id_salt(Id::new("nexus_tab_strip"))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for i in 0..app.tabs.len() {
+                        let (title, dirty, active) = {
+                            let t = &app.tabs[i];
+                            let file = t.rel.rsplit('/').next().unwrap_or(&t.rel);
+                            let titled = if file.ends_with(".md") {
+                                file.to_string()
+                            } else {
+                                format!("{file}.md")
+                            };
+                            (titled, t.dirty(), Some(i) == app.active)
+                        };
+                        let font = theme::font(12.0, theme::medium());
+                        let galley = ui.painter().layout_no_wrap(
+                            title.clone(),
+                            font.clone(),
+                            Color32::WHITE,
+                        );
+                        let width = (galley.size().x + 50.0).clamp(110.0, 220.0);
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+                        let fill = if active {
+                            p.active
+                        } else if resp.hovered() {
+                            p.hover
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if fill != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
+                        }
+                        if active {
+                            let bar = egui::Rect::from_min_size(
+                                pos2(rect.left() + 8.0, rect.bottom() - 2.0),
+                                Vec2::new(rect.width() - 16.0, 2.0),
+                            );
+                            ui.painter().rect_filled(bar, Rounding::same(1.0), p.accent);
+                        }
+                        if active {
+                            ui.painter().circle_filled(
+                                pos2(rect.left() + 9.0, rect.center().y),
+                                3.0,
+                                p.accent,
+                            );
+                        }
+                        ui.painter().text(
+                            pos2(
+                                rect.left() + if active { 18.0 } else { 10.0 },
+                                rect.center().y,
+                            ),
+                            Align2::LEFT_CENTER,
+                            &title,
+                            font,
+                            if active { p.strong } else { p.muted },
+                        );
+                        if dirty {
+                            ui.painter().circle_filled(
+                                pos2(rect.right() - 24.0, rect.center().y),
+                                3.0,
+                                p.warning,
+                            );
+                        }
+                        let close_rect = egui::Rect::from_min_size(
+                            pos2(rect.right() - 21.0, rect.center().y - 7.0),
+                            Vec2::splat(14.0),
+                        );
+                        let close = ui.allocate_rect(close_rect, Sense::click());
+                        if close.hovered() {
+                            ui.painter()
+                                .circle_filled(close_rect.center(), 7.0, p.hover);
+                        }
+                        icons::paint_at(
+                            ui.painter(),
+                            close_rect.center(),
+                            9.0,
+                            Icon::Close,
+                            if close.hovered() { p.strong } else { p.faint },
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            app.active = Some(i);
+                            app.refresh_connections(true);
+                        }
+                        if resp.clicked_by(egui::PointerButton::Middle) || close.clicked() {
+                            app.close_tab(i);
+                        }
+                        resp.on_hover_text(title.as_str());
+                        close.on_hover_text("Fechar aba");
+                    }
+                    if widgets::icon_button(ui, Icon::Plus, 14.0, p.muted, "Nova nota  Ctrl+N")
+                        .clicked()
+                    {
+                        app.run_command(Command::NewNote);
+                    }
+                });
+            });
+    });
 }
 
 // ------------------------------------------------------------------ banners
@@ -1046,6 +961,7 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
                 };
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space((PAGE_INSET - GUTTER_WIDTH).max(0.0));
                     let (gutter_rect, _) =
                         ui.allocate_exact_size(Vec2::new(GUTTER_WIDTH, 0.0), Sense::hover());
                     let mut resp = egui::TextEdit::multiline(&mut tab.session.working_text)
@@ -1314,7 +1230,7 @@ fn reader_view(
             ui.add_space(6.0);
             if !tags.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.add_space(76.0);
+                    ui.add_space(PAGE_INSET);
                     ui.spacing_mut().item_spacing.x = 8.0;
                     for tag in &tags {
                         if widgets::tag_chip(ui, tag, p)
@@ -1342,33 +1258,74 @@ fn reader_view(
                 ui.add_space(4.0);
             }
             ui.horizontal(|ui| {
-                ui.add_space(76.0);
+                ui.add_space(PAGE_INSET);
                 ui.vertical(|ui| {
-                    for (block_idx, (line_no, block)) in blocks.iter().enumerate() {
+                    let mut block_idx = 0;
+                    let mut want_intro = false;
+                    while block_idx < blocks.len() {
+                        if task_run_at(&blocks, block_idx) {
+                            want_intro = false;
+                            let start = block_idx;
+                            let mut end = start + 1;
+                            while end < blocks.len() && is_task_block(&blocks[end].1) {
+                                end += 1;
+                            }
+                            if jump_idx.is_some_and(|jump| (start..end).contains(&jump))
+                                && !scrolled
+                            {
+                                ui.scroll_to_cursor(Some(Align::Min));
+                                scrolled = true;
+                            }
+                            Frame::none()
+                                .fill(p.card)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .rounding(Rounding::same(10.0))
+                                .inner_margin(Margin::symmetric(12.0, 8.0))
+                                .show(ui, |ui| {
+                                    for idx in start..end {
+                                        paint_reader_block(
+                                            app,
+                                            ui,
+                                            p,
+                                            &rel,
+                                            &blocks,
+                                            &alignments,
+                                            idx,
+                                            highlight_line,
+                                            false,
+                                            &mut block_positions,
+                                        );
+                                    }
+                                });
+                            ui.add_space(8.0);
+                            block_idx = end;
+                            continue;
+                        }
+
+                        let intro =
+                            want_intro && matches!(blocks[block_idx].1, MdBlock::Paragraph(_));
                         if jump_idx == Some(block_idx) && !scrolled {
                             ui.scroll_to_cursor(Some(Align::Min));
                             scrolled = true;
                         }
-                        let y_start = ui.cursor().min.y;
-                        let next_line = blocks
-                            .get(block_idx + 1)
-                            .map(|(line, _)| *line)
-                            .unwrap_or(usize::MAX);
-                        let highlighted = highlight_line
-                            .map(|line| *line_no <= line && line < next_line)
-                            .unwrap_or(false);
-                        let mut render = |ui: &mut Ui| {
-                            render_block(app, ui, p, &rel, *line_no, block_idx, block, &alignments);
-                        };
-                        if highlighted {
-                            Frame::none()
-                                .fill(p.accent_soft.gamma_multiply(0.35))
-                                .rounding(Rounding::same(4.0))
-                                .show(ui, render);
-                        } else {
-                            render(ui);
+                        paint_reader_block(
+                            app,
+                            ui,
+                            p,
+                            &rel,
+                            &blocks,
+                            &alignments,
+                            block_idx,
+                            highlight_line,
+                            intro,
+                            &mut block_positions,
+                        );
+                        match &blocks[block_idx].1 {
+                            MdBlock::Heading { level: 1, .. } => want_intro = true,
+                            MdBlock::Blank | MdBlock::Frontmatter(_) => {}
+                            _ => want_intro = false,
                         }
-                        block_positions.push((*line_no, y_start, ui.cursor().min.y));
+                        block_idx += 1;
                     }
                 });
             });
@@ -1404,6 +1361,66 @@ fn reader_view(
             tab.scroll_to_line = None;
         }
     }
+}
+
+fn is_task_block(block: &MdBlock) -> bool {
+    matches!(block, MdBlock::Bullet { task: Some(_), .. })
+}
+
+fn task_run_at(blocks: &[(usize, MdBlock)], index: usize) -> bool {
+    blocks
+        .get(index)
+        .is_some_and(|(_, block)| is_task_block(block))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_reader_block(
+    app: &mut NexusApp,
+    ui: &mut Ui,
+    p: &Palette,
+    rel: &str,
+    blocks: &[(usize, MdBlock)],
+    alignments: &[Vec<TableAlignment>],
+    block_idx: usize,
+    highlight_line: Option<usize>,
+    intro: bool,
+    block_positions: &mut Vec<(usize, f32, f32)>,
+) {
+    let Some((line_no, block)) = blocks.get(block_idx) else {
+        return;
+    };
+    let y_start = ui.cursor().min.y;
+    let next_line = blocks
+        .get(block_idx + 1)
+        .map(|(line, _)| *line)
+        .unwrap_or(usize::MAX);
+    let highlighted = highlight_line
+        .map(|line| *line_no <= line && line < next_line)
+        .unwrap_or(false);
+
+    let mut render = |ui: &mut Ui| {
+        if intro {
+            ui.label(
+                RichText::new("Uma visão rápida para manter o trabalho em movimento.")
+                    .font(theme::font(
+                        theme::font_size::SUBTITLE,
+                        theme::proportional(),
+                    ))
+                    .color(p.muted),
+            );
+            ui.add_space(4.0);
+        }
+        render_block(app, ui, p, rel, *line_no, block_idx, block, alignments);
+    };
+    if highlighted {
+        Frame::none()
+            .fill(p.accent_soft.gamma_multiply(0.35))
+            .rounding(Rounding::same(4.0))
+            .show(ui, &mut render);
+    } else {
+        render(ui);
+    }
+    block_positions.push((*line_no, y_start, ui.cursor().min.y));
 }
 
 #[allow(clippy::too_many_arguments)]
