@@ -27,8 +27,10 @@ pub mod tokens {
     pub const BORDER: Color32 = Color32::from_rgb(0xe9, 0xe4, 0xd9);
     pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0x28, 0x25, 0x22);
     pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x6b, 0x66, 0x60);
+    /// Reference muted is `#77736D`; darkened two steps so fine print still
+    /// clears 4.5:1 on both `SURFACE` and `CANVAS`.
     pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x6e, 0x69, 0x64);
-    pub const SUCCESS: Color32 = Color32::from_rgb(0x26, 0x9b, 0x69);
+    pub const SUCCESS: Color32 = Color32::from_rgb(0x24, 0x9b, 0x67);
     pub const WARNING: Color32 = Color32::from_rgb(0xd6, 0x9a, 0x39);
     pub const ERROR: Color32 = Color32::from_rgb(0xd8, 0x5d, 0x5d);
 
@@ -256,12 +258,9 @@ impl Palette {
                 on_accent,
                 on_danger: Color32::WHITE,
                 accent_text: accent,
-                accent_soft: Color32::from_rgba_unmultiplied(
-                    tokens::PRIMARY.r(),
-                    tokens::PRIMARY.g(),
-                    tokens::PRIMARY.b(),
-                    20,
-                ),
+                // Reference primary-soft is the solid `#EEE9FF` tile used by
+                // the palette selection and tag chips.
+                accent_soft: tokens::PRIMARY_LIGHT,
                 selection: Color32::from_rgba_unmultiplied(
                     tokens::PRIMARY.r(),
                     tokens::PRIMARY.g(),
@@ -277,11 +276,14 @@ impl Palette {
             },
         };
         palette.on_danger = readable_on(palette.danger);
-        palette.accent_text = readable_text(
-            accent,
-            &[palette.bg, palette.panel, palette.card, palette.rail],
-            palette.dark,
-        );
+        let mut accent_surfaces = vec![palette.bg, palette.panel, palette.card, palette.rail];
+        // Light accent chips and selected rows paint accent text on the solid
+        // `primary-soft` tile; dark mode keeps a translucent accent_soft, so
+        // its base surface is the dark background already in the list.
+        if !palette.dark {
+            accent_surfaces.push(palette.accent_soft);
+        }
+        palette.accent_text = readable_text(accent, &accent_surfaces, palette.dark);
         palette
     }
 }
@@ -308,19 +310,21 @@ pub fn reading() -> FontFamily {
 
 /// Named font sizes, expressed in unscaled points. Every size ends up in
 /// [`font`], so [`set_font_scale`] scales headings, reader text and labels alike.
+/// Scale from the visual report: micro 10–11, caption 11–12, body 14–15,
+/// subtitle 16–18, H2 22–24, H1 36–40 (the reader heading owns H1/H2).
 pub mod font_size {
-    pub const TINY: f32 = 9.0;
-    pub const MICRO: f32 = 10.0;
-    pub const SMALL: f32 = 10.5;
-    pub const CAPTION: f32 = 11.0;
+    pub const TINY: f32 = 10.0;
+    pub const MICRO: f32 = 11.0;
+    pub const SMALL: f32 = 11.0;
+    pub const CAPTION: f32 = 12.0;
     pub const LABEL: f32 = 12.0;
-    pub const BUTTON: f32 = 12.5;
-    pub const BODY: f32 = 13.0;
-    pub const SUBTITLE: f32 = 15.0;
-    pub const TITLE: f32 = 17.0;
-    pub const HEADING: f32 = 20.0;
-    pub const DISPLAY: f32 = 28.0;
-    pub const HERO: f32 = 32.0;
+    pub const BUTTON: f32 = 13.0;
+    pub const BODY: f32 = 14.0;
+    pub const SUBTITLE: f32 = 17.0;
+    pub const TITLE: f32 = 18.0;
+    pub const HEADING: f32 = 22.0;
+    pub const DISPLAY: f32 = 30.0;
+    pub const HERO: f32 = 40.0;
 }
 
 static FONT_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
@@ -720,6 +724,13 @@ mod tests {
                     &format!("{theme}/{name} accent_text"),
                     p.accent_text,
                     surface,
+                );
+            }
+            if !p.dark {
+                assert_aa(
+                    &format!("{theme}/{name} accent_text on soft"),
+                    p.accent_text,
+                    p.accent_soft,
                 );
             }
             assert_aa(&format!("{theme}/{name} muted"), p.muted, p.panel);

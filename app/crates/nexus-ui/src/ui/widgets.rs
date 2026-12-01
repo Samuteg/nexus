@@ -35,8 +35,8 @@ pub fn primary_button_enabled(
     )
     .fill(fill)
     .stroke(stroke)
-    .rounding(Rounding::same(7.0))
-    .min_size(Vec2::new(0.0, 30.0));
+    .rounding(Rounding::same(theme::radius::LG))
+    .min_size(Vec2::new(0.0, 32.0));
     let resp = ui.add_enabled(enabled, button);
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -79,8 +79,8 @@ pub fn ghost_button(ui: &mut Ui, label: &str, palette: &Palette, active: bool) -
     )
     .fill(fill)
     .stroke(Stroke::NONE)
-    .rounding(Rounding::same(6.0))
-    .min_size(Vec2::new(0.0, 26.0));
+    .rounding(Rounding::same(theme::radius::MD))
+    .min_size(Vec2::new(0.0, 32.0));
     let resp = ui.add(button);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -89,7 +89,7 @@ pub fn ghost_button(ui: &mut Ui, label: &str, palette: &Palette, active: bool) -
 }
 
 pub fn ghost_icon_button(ui: &mut Ui, icon: Icon, palette: &Palette, tooltip: &str) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
     if resp.hovered() {
         ui.painter()
             .rect_filled(rect, Rounding::same(theme::radius::MD), palette.hover);
@@ -187,8 +187,8 @@ pub fn subtle_button(ui: &mut Ui, label: &str, palette: &Palette) -> Response {
     )
     .fill(palette.hover)
     .stroke(Stroke::new(1.0_f32, palette.border))
-    .rounding(Rounding::same(6.0))
-    .min_size(Vec2::new(0.0, 28.0));
+    .rounding(Rounding::same(theme::radius::MD))
+    .min_size(Vec2::new(0.0, 32.0));
     let resp = ui.add(button);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -204,8 +204,8 @@ pub fn danger_button(ui: &mut Ui, label: &str, palette: &Palette) -> Response {
     )
     .fill(palette.danger)
     .stroke(Stroke::NONE)
-    .rounding(Rounding::same(7.0))
-    .min_size(Vec2::new(0.0, 30.0));
+    .rounding(Rounding::same(theme::radius::LG))
+    .min_size(Vec2::new(0.0, 32.0));
     let resp = ui.add(button);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -229,7 +229,7 @@ pub fn icon_button_enabled(
     tip: &str,
     enabled: bool,
 ) -> Response {
-    let hit = (size + 12.0).max(24.0);
+    let hit = (size + 12.0).max(32.0);
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::splat(hit),
         if enabled {
@@ -325,8 +325,14 @@ pub fn tag_chip(ui: &mut Ui, tag: &str, palette: &Palette) -> Response {
                     .color(palette.accent_text),
             );
         })
-        .response
-        .interact(Sense::click());
+        .response;
+    // The pill stays visually compact; the hit area is padded to the 32 px
+    // minimum without changing the row rhythm.
+    let resp = ui.interact(
+        resp.rect.expand2(Vec2::new(2.0, 4.0)),
+        resp.id.with("hit"),
+        Sense::click(),
+    );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -661,7 +667,7 @@ pub fn list_row_focused(
     focused: bool,
     palette: &Palette,
 ) -> Response {
-    let height = if subtitle.is_some() { 44.0 } else { 30.0 };
+    let height = if subtitle.is_some() { 48.0 } else { 32.0 };
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let fill = if active {
@@ -689,14 +695,14 @@ pub fn list_row_focused(
     }
     if subtitle.is_some() {
         ui.painter().text(
-            pos2(rect.left() + 8.0, rect.top() + 7.0),
+            pos2(rect.left() + 8.0, rect.top() + 8.0),
             Align2::LEFT_TOP,
             title,
             theme::font(font_size::BUTTON, theme::medium()),
             if active { palette.strong } else { palette.text },
         );
         ui.painter().text(
-            pos2(rect.left() + 8.0, rect.top() + 25.0),
+            pos2(rect.left() + 8.0, rect.top() + 27.0),
             Align2::LEFT_TOP,
             subtitle.unwrap_or_default(),
             theme::font(font_size::SMALL, theme::proportional()),

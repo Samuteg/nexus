@@ -413,8 +413,8 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     // Toolbar: Global | Local, Filtros and overflow (reference layout).
     ui.horizontal(|ui| {
         ui.add_space(12.0);
-        let (rect, resp) = ui.allocate_exact_size(vec2(132.0, 26.0), Sense::click());
-        ui.painter().rect_filled(rect, Rounding::same(6.0), p.hover);
+        let (rect, resp) = ui.allocate_exact_size(vec2(132.0, 32.0), Sense::click());
+        ui.painter().rect_filled(rect, Rounding::same(8.0), p.hover);
         let half = rect.width() * 0.5;
         for (label, active, left) in [
             ("Global", state.global_scope, true),
@@ -433,10 +433,10 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
             );
             if active {
                 ui.painter()
-                    .rect_filled(cell.shrink(1.0), Rounding::same(5.0), p.card);
+                    .rect_filled(cell.shrink(1.0), Rounding::same(7.0), p.card);
                 ui.painter().rect_stroke(
                     cell.shrink(1.0),
-                    Rounding::same(5.0),
+                    Rounding::same(7.0),
                     Stroke::new(1.0_f32, p.border),
                 );
             }
@@ -447,6 +447,9 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                 theme::font(theme::font_size::BUTTON, theme::medium()),
                 if active { p.accent_text } else { p.muted },
             );
+        }
+        if resp.has_focus() {
+            widgets::focus_ring(ui, rect, &p);
         }
         if resp.clicked() {
             state.global_scope = !state.global_scope;
@@ -623,7 +626,8 @@ fn sidebar(
                         )
                         .fill(fill)
                         .stroke(Stroke::new(1.0_f32, p.border_soft))
-                        .rounding(Rounding::same(999.0));
+                        .rounding(Rounding::same(999.0))
+                        .min_size(vec2(0.0, 32.0));
                         if ui.add(button).clicked() {
                             if active {
                                 state.filter_tags.remove(tag);
@@ -736,19 +740,23 @@ fn switch(ui: &mut Ui, p: &Palette, label: &str, on: &mut bool) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 16.0), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(vec2(38.0, 32.0), Sense::click());
+        let track = Rect::from_center_size(rect.center(), vec2(30.0, 16.0));
         ui.painter().rect_filled(
-            rect,
+            track,
             Rounding::same(8.0),
             if *on { p.accent } else { p.border },
         );
         let knob = if *on {
-            rect.right() - 8.0
+            track.right() - 8.0
         } else {
-            rect.left() + 8.0
+            track.left() + 8.0
         };
         ui.painter()
-            .circle_filled(pos2(knob, rect.center().y), 6.0, Color32::WHITE);
+            .circle_filled(pos2(knob, track.center().y), 6.0, Color32::WHITE);
+        if resp.has_focus() {
+            widgets::focus_ring(ui, rect, p);
+        }
         if resp.clicked() {
             *on = !*on;
             changed = true;
@@ -788,6 +796,16 @@ fn canvas(
 ) {
     let rect = ui.available_rect_before_wrap();
     let mut response = ui.allocate_rect(rect, Sense::click_and_drag());
+    // Compact zoom pill, bottom-left of the canvas. Pointer input inside it
+    // must not pan the graph underneath.
+    let zoom_rect = Rect::from_min_size(
+        pos2(rect.left() + 12.0, rect.bottom() - 52.0),
+        vec2(178.0, 40.0),
+    );
+    let over_zoom = ui
+        .ctx()
+        .pointer_interact_pos()
+        .is_some_and(|pos| zoom_rect.contains(pos));
     let fill = if p.dark { p.bg } else { theme::tokens::CANVAS };
     ui.painter().rect_filled(rect, 0.0, fill);
 
@@ -943,7 +961,7 @@ fn canvas(
         response = response.on_hover_text(rel.clone());
     }
 
-    if response.clicked() {
+    if response.clicked() && !over_zoom {
         if let Some(rel) = hovered {
             state.selected = Some(rel.clone());
             *open = Some(rel);
@@ -951,7 +969,7 @@ fn canvas(
             state.selected = None;
         }
     }
-    if response.dragged() {
+    if response.dragged() && !over_zoom {
         state.camera -= response.drag_delta() / state.zoom;
     }
     if rect.contains(mouse.unwrap_or_default()) {
@@ -965,6 +983,73 @@ fn canvas(
             state.camera = before - (pointer - rect.center()) / state.zoom;
         }
     }
+
+    zoom_overlay(ui, p, state, zoom_rect);
+}
+
+/// Floating zoom control. Kept on the canvas so the inspector can devote its
+/// column to connections, filters and tags.
+fn zoom_overlay(ui: &Ui, p: &Palette, state: &mut GraphState, rect: Rect) {
+    egui::Area::new(egui::Id::new("nexus.graph.zoom"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .show(ui.ctx(), |ui| {
+            Frame::none()
+                .fill(p.card)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(egui::Margin::same(4.0))
+                .shadow(egui::epaint::Shadow {
+                    offset: Vec2::new(0.0, 4.0),
+                    blur: 16.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(if p.dark { 90 } else { 26 }),
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if zoom_chip(ui, p, "−", 32.0, "Diminuir zoom").clicked() {
+                            state.zoom = (state.zoom / 1.12).clamp(0.25, 3.0);
+                        }
+                        ui.allocate_ui_with_layout(
+                            vec2(44.0, 32.0),
+                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(format!("{:.0}%", state.zoom * 100.0))
+                                        .font(theme::font(theme::font_size::CAPTION, theme::mono()))
+                                        .color(p.muted),
+                                );
+                            },
+                        );
+                        if zoom_chip(ui, p, "+", 32.0, "Aumentar zoom").clicked() {
+                            state.zoom = (state.zoom * 1.12).clamp(0.25, 3.0);
+                        }
+                        if zoom_chip(ui, p, "Ajustar", 56.0, "Enquadrar o grafo").clicked() {
+                            state.fit_requested = true;
+                        }
+                    });
+                });
+        });
+}
+
+fn zoom_chip(ui: &mut Ui, p: &Palette, label: &str, width: f32, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, Rounding::same(6.0), p.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.has_focus() {
+        widgets::focus_ring(ui, rect, p);
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        theme::font(theme::font_size::BUTTON, theme::semibold()),
+        p.text,
+    );
+    resp.on_hover_text(tip)
 }
 
 fn fit(rect: egui::Rect, state: &mut GraphState, visible: &[usize], positions: &[Vec2]) {

@@ -72,13 +72,7 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                     return;
                 };
 
-                let title = widgets::note_title(tab_rel);
-                ui.label(
-                    RichText::new(&title)
-                        .font(theme::font(font_size::SUBTITLE, theme::semibold()))
-                        .color(p.strong),
-                );
-                ui.add_space(12.0);
+                ui.add_space(8.0);
 
                 // ------------------------------------------------------------
                 // Properties from the index (frontmatter + counters), borrowed.
@@ -147,8 +141,8 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                         let card = Frame::none()
                             .fill(p.card)
                             .stroke(Stroke::new(1.0_f32, p.border))
-                            .rounding(Rounding::same(8.0))
-                            .inner_margin(Margin::symmetric(10.0, 8.0))
+                            .rounding(Rounding::same(theme::radius::LG + 2.0))
+                            .inner_margin(Margin::symmetric(12.0, 8.0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -205,7 +199,13 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                             action = Some(Action::Open(backlink.rel.clone()));
                         }
                     }
-                    ui.add_space(10.0);
+                    if !conn.outgoing.is_empty() || !conn.related.is_empty() {
+                        ui.add_space(8.0);
+                        widgets::divider(ui, p);
+                        ui.add_space(10.0);
+                    } else {
+                        ui.add_space(10.0);
+                    }
                     any = true;
                 }
 

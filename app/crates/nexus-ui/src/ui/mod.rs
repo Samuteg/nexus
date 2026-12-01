@@ -21,8 +21,8 @@ use egui::{
 use nexus_storage::settings::ThemeMode;
 use std::path::PathBuf;
 
-const TOP_BAR_HEIGHT: f32 = 50.0;
-const BREADCRUMB_HEIGHT: f32 = 22.0;
+const TOP_BAR_HEIGHT: f32 = 52.0;
+const BREADCRUMB_HEIGHT: f32 = 40.0;
 /// Icon rails (left ToolRail + far utility strip). Spec: 48–56 px.
 const RAIL_WIDTH: f32 = 52.0;
 /// Preferred context/right panel width; hard floor when adapting.
@@ -70,7 +70,7 @@ fn letterspaced(
 
 /// Brand tile: a rounded violet square with a white "N", as in the reference.
 fn brand_mark(ui: &mut Ui, p: &theme::Palette) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(rect, Rounding::same(7.0), p.hover);
     }
@@ -136,12 +136,12 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
         .show(ctx, |ui| far_rail(app, ui));
 
     TopBottomPanel::bottom("status_bar")
-        .exact_height(27.0)
+        .exact_height(28.0)
         .frame(
             Frame::none()
                 .fill(rail_fill)
                 .stroke(Stroke::new(1.0_f32, border_soft))
-                .inner_margin(Margin::symmetric(10.0, 0.0)),
+                .inner_margin(Margin::symmetric(12.0, 0.0)),
         )
         .show(ctx, |ui| status_bar(app, ui));
 
@@ -171,7 +171,7 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
                 Frame::none()
                     .fill(panel_fill)
                     .stroke(Stroke::new(1.0_f32, border_soft))
-                    .inner_margin(Margin::symmetric(10.0, 8.0)),
+                    .inner_margin(Margin::symmetric(12.0, 8.0)),
             );
         let response = left.show(ctx, |ui| sidebar::show_files(app, ui));
         app.left_width = response.response.rect.width().clamp(245.0, 270.0);
@@ -264,7 +264,7 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
             Frame::none()
                 .fill(p.panel)
                 .stroke(Stroke::new(1.0_f32, p.border_soft))
-                .inner_margin(Margin::symmetric(14.0, 0.0)),
+                .inner_margin(Margin::symmetric(16.0, 0.0)),
         )
         .show(ctx, |ui| {
             let height = ui.available_height();
@@ -305,7 +305,7 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
                         // --------------------------------------- vault selector
                         let width = (left_w - 170.0).clamp(110.0, 180.0);
                         let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
                         let hovered = resp.hovered();
                         ui.painter().rect_filled(
                             rect,
@@ -422,7 +422,7 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         if center_w >= 140.0 {
-                            let width = (center_w - 24.0).min(420.0);
+                            let width = (center_w - 24.0).min(460.0);
                             ui.add_space((center_w - width) * 0.5);
                             search_launcher(ui, &p, &mut action, width);
                         }
@@ -438,10 +438,10 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
 
                         // Profile: "Pessoal" with a violet P avatar.
                         let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
                         ui.painter().circle_filled(
                             rect.center(),
-                            13.0,
+                            16.0,
                             theme::tokens::PRIMARY_LIGHT,
                         );
                         ui.painter().text(
@@ -511,7 +511,7 @@ fn vault_popup_id() -> egui::Id {
 }
 
 fn search_launcher(ui: &mut Ui, p: &theme::Palette, action: &mut Option<TopAction>, width: f32) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
     let hovered = resp.hovered();
     ui.painter().rect_filled(
         rect,
@@ -541,7 +541,7 @@ fn search_launcher(ui: &mut Ui, p: &theme::Palette, action: &mut Option<TopActio
 
     if width >= 220.0 {
         let galley = ui.painter().layout_no_wrap(
-            "Ctrl K".to_string(),
+            "Ctrl F".to_string(),
             theme::font(theme::font_size::SMALL, theme::mono()),
             p.faint,
         );
@@ -567,7 +567,7 @@ fn search_launcher(ui: &mut Ui, p: &theme::Palette, action: &mut Option<TopActio
     if resp.clicked() {
         *action = Some(TopAction::Search);
     }
-    resp.on_hover_text("Pesquisar em todo o vault  Ctrl+K");
+    resp.on_hover_text("Pesquisar em todo o vault  Ctrl+F");
 }
 
 // ---------------------------------------------------------------- breadcrumbs
@@ -587,6 +587,16 @@ fn breadcrumb_bar(app: &mut NexusApp, ctx: &egui::Context) {
         .unwrap_or_else(|| "NEXUS".to_string());
     let active = app.active_tab().map(|t| t.rel.clone());
     let selected = app.selected_dir.clone();
+    // The breadcrumb bar is a full-width panel, but its trailing controls belong
+    // to the editor column. Reserve the right shell columns so the mode toggle
+    // never paints under the context panel or the utility rail.
+    let right_reserve = RAIL_WIDTH
+        + if app.right_open && ctx.screen_rect().width() >= theme::RIGHT_BREAKPOINT {
+            app.right_width
+        } else {
+            0.0
+        }
+        + 8.0;
 
     TopBottomPanel::top("breadcrumb_bar")
         .exact_height(BREADCRUMB_HEIGHT)
@@ -594,7 +604,7 @@ fn breadcrumb_bar(app: &mut NexusApp, ctx: &egui::Context) {
             Frame::none()
                 .fill(p.bg)
                 .stroke(Stroke::new(1.0_f32, p.border_soft))
-                .inner_margin(Margin::symmetric(14.0, 0.0)),
+                .inner_margin(Margin::symmetric(16.0, 0.0)),
         )
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
@@ -638,6 +648,7 @@ fn breadcrumb_bar(app: &mut NexusApp, ctx: &egui::Context) {
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(right_reserve);
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if widgets::icon_button(ui, Icon::More, 13.0, p.faint, "Mais ações  Ctrl+P")
                         .clicked()
@@ -651,11 +662,11 @@ fn breadcrumb_bar(app: &mut NexusApp, ctx: &egui::Context) {
                         .map(|tab| tab.mode == ViewMode::Edit)
                         .unwrap_or(false);
                     let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(126.0, 20.0), Sense::click());
-                    ui.painter().rect_filled(rect, Rounding::same(5.0), p.hover);
+                        ui.allocate_exact_size(Vec2::new(128.0, 32.0), Sense::click());
+                    ui.painter().rect_filled(rect, Rounding::same(8.0), p.hover);
                     ui.painter().rect_stroke(
                         rect,
-                        Rounding::same(5.0),
+                        Rounding::same(8.0),
                         Stroke::new(1.0_f32, p.border),
                     );
                     let half = rect.width() * 0.5;
@@ -675,10 +686,10 @@ fn breadcrumb_bar(app: &mut NexusApp, ctx: &egui::Context) {
                         );
                         if active {
                             ui.painter()
-                                .rect_filled(cell.shrink(1.0), Rounding::same(4.0), p.card);
+                                .rect_filled(cell.shrink(1.0), Rounding::same(7.0), p.card);
                             ui.painter().rect_stroke(
                                 cell.shrink(1.0),
-                                Rounding::same(4.0),
+                                Rounding::same(7.0),
                                 Stroke::new(1.0_f32, p.border),
                             );
                         }
@@ -697,6 +708,7 @@ fn breadcrumb_bar(app: &mut NexusApp, ctx: &egui::Context) {
                             if active { p.strong } else { p.muted },
                         );
                     }
+                    focus_if(ui, &resp, rect, &p);
                     if resp.clicked() {
                         app.run_command(Command::ToggleMode);
                     }
@@ -740,21 +752,24 @@ fn crumb(
     let color = if current { p.strong } else { p.muted };
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
     let pad = Vec2::new(6.0, 3.0);
-    let (rect, resp) = ui.allocate_exact_size(
-        galley.size() + pad * 2.0,
-        if clickable {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    if clickable && resp.hovered() {
-        ui.painter().rect_filled(rect, Rounding::same(4.0), p.hover);
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if clickable {
-        focus_if(ui, &resp, rect, p);
-    }
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::hover());
+    // Keep the crumb visually small but give it a 32 px tall hit area inside
+    // the 40 px breadcrumb bar.
+    let resp = if clickable {
+        let hit = ui.interact(
+            rect.expand2(Vec2::new(2.0, 6.0)),
+            resp.id.with("hit"),
+            Sense::click(),
+        );
+        if hit.hovered() {
+            ui.painter().rect_filled(rect, Rounding::same(4.0), p.hover);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        focus_if(ui, &hit, rect, p);
+        hit
+    } else {
+        resp
+    };
     ui.painter().galley(rect.min + pad, galley, color);
     resp
 }
@@ -1010,7 +1025,7 @@ fn far_rail(app: &mut NexusApp, ui: &mut Ui) {
                 app.sidebar = Sidebar::Connections;
                 action = Some(Command::ToggleRight);
             }
-            if widgets::ghost_icon_button(ui, Icon::Search, p, "Buscar no vault  Ctrl+K").clicked()
+            if widgets::ghost_icon_button(ui, Icon::Search, p, "Buscar no vault  Ctrl+F").clicked()
             {
                 action = Some(Command::Search);
             }
@@ -1067,22 +1082,38 @@ fn status_bar(app: &NexusApp, ui: &mut Ui) {
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(4.0);
-            let (label, color, tip) = match &app.save_state {
-                SaveState::Saved => ("Salvo", p.positive, "Todas as alterações foram salvas."),
+            let (label, color, tip, status) = match &app.save_state {
+                SaveState::Saved => (
+                    "Salvo",
+                    p.positive,
+                    "Todas as alterações foram salvas.",
+                    format!("Autosave ativo · {clock}"),
+                ),
                 SaveState::Dirty => (
                     "Não salvo",
                     p.warning,
                     "Alterações não salvas — o autosave entra em instantes.",
+                    format!("Autosave pendente · {clock}"),
                 ),
-                SaveState::Saving => ("Salvando…", p.muted, "Gravando a nota no disco."),
-                SaveState::Error(err) => ("Erro ao salvar", p.danger, err.as_str()),
+                SaveState::Saving => (
+                    "Salvando…",
+                    p.muted,
+                    "Gravando a nota no disco.",
+                    "Salvando agora…".to_string(),
+                ),
+                SaveState::Error(err) => (
+                    "Erro ao salvar",
+                    p.danger,
+                    err.as_str(),
+                    "Erro ao salvar".to_string(),
+                ),
             };
             let (rect, save_resp) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
             ui.painter().circle_filled(rect.center(), 3.0, color);
             save_resp.on_hover_text(tip);
             ui.add_space(6.0);
             ui.label(
-                RichText::new(format!("Autosave ativo · {clock}"))
+                RichText::new(status)
                     .font(theme::font(theme::font_size::SMALL, theme::proportional()))
                     .color(p.muted),
             )

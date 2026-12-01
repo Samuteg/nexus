@@ -18,7 +18,7 @@ const TASK_ROWS_ID: &str = "nexus.sidebar.task_rows.v1";
 /// vertical item spacing on top of this to get the row pitch.
 const TREE_ROW_HEIGHT: f32 = 32.0;
 
-const FOOTER_HEIGHT: f32 = 132.0;
+const FOOTER_HEIGHT: f32 = 184.0;
 
 pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     match app.sidebar {
@@ -201,7 +201,7 @@ fn panel_header(app: &mut NexusApp, ui: &mut Ui, title: &str, p: &Palette) {
         ui.add_space(4.0);
         ui.label(
             RichText::new(format!("{} NOTAS", vault.notes.len()))
-                .font(theme::font(10.0, theme::medium()))
+                .font(theme::font(theme::font_size::MICRO, theme::medium()))
                 .color(p.muted),
         );
     }
@@ -232,8 +232,11 @@ fn vault_header(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
             p.strong,
         );
         let text_w = galley.size().x;
+        // Title slot keeps room for the 32 px overflow button plus the row's
+        // 6 px spacing; short-changing it made the whole panel overflow its
+        // width and left an unpainted gutter.
         let (rect, resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width() - 30.0, 24.0), Sense::click());
+            ui.allocate_exact_size(Vec2::new(ui.available_width() - 38.0, 24.0), Sense::click());
         ui.painter().galley(
             pos2(rect.left() + 2.0, rect.center().y - galley.size().y * 0.5),
             galley,
@@ -263,11 +266,11 @@ fn sidebar_search(ui: &mut Ui, p: &Palette) -> String {
     let mut query = ui
         .ctx()
         .data(|d| d.get_temp::<String>(id).unwrap_or_default());
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
-    ui.painter().rect_filled(rect, Rounding::same(7.0), p.hover);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
+    ui.painter().rect_filled(rect, Rounding::same(8.0), p.hover);
     ui.painter().rect_stroke(
         rect,
-        Rounding::same(7.0),
+        Rounding::same(8.0),
         Stroke::new(1.0_f32, p.border_soft),
     );
     icons::paint_at(
@@ -298,13 +301,6 @@ fn sidebar_search(ui: &mut Ui, p: &Palette) -> String {
         query = q;
         ui.ctx().data_mut(|d| d.insert_temp(id, query.clone()));
     }
-    ui.painter().text(
-        pos2(rect.right() - 9.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        "Ctrl K",
-        theme::font(theme::font_size::SMALL, theme::mono()),
-        p.faint,
-    );
     query
 }
 
@@ -323,6 +319,7 @@ fn open_task_count(app: &NexusApp) -> usize {
 fn sidebar_footer(app: &mut NexusApp, ui: &mut Ui) {
     let p = app.palette.clone();
     let tasks_open = open_task_count(app);
+    ui.spacing_mut().item_spacing.y = 0.0;
     ui.add_space(6.0);
     widgets::divider(ui, &p);
     ui.add_space(4.0);
@@ -331,37 +328,39 @@ fn sidebar_footer(app: &mut NexusApp, ui: &mut Ui) {
         (Icon::Check, "Tarefas", None, tasks_open),
         (Icon::Sparkle, "Assistente", None, 0),
     ] {
-        let row = ui
-            .horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                icons::paint_at(
-                    ui.painter(),
-                    ui.cursor().min + Vec2::new(8.0, 9.0),
-                    13.0,
-                    icon,
-                    p.muted,
-                );
-                ui.add_space(20.0);
-                let r = ui.add(
-                    egui::Label::new(
-                        RichText::new(label)
-                            .font(theme::font(theme::font_size::BUTTON, theme::medium()))
-                            .color(p.text),
-                    )
-                    .sense(Sense::click()),
-                );
-                if count > 0 {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(count.to_string())
-                                .font(theme::font(theme::font_size::CAPTION, theme::mono()))
-                                .color(p.faint),
-                        );
-                    });
-                }
-                r
-            })
-            .inner;
+        let (rect, row) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
+        if row.hovered() {
+            ui.painter()
+                .rect_filled(rect, Rounding::same(theme::radius::MD), p.hover);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if row.has_focus() {
+            widgets::focus_ring(ui, rect, &p);
+        }
+        icons::paint_at(
+            ui.painter(),
+            pos2(rect.left() + 14.0, rect.center().y),
+            13.0,
+            icon,
+            p.muted,
+        );
+        ui.painter().text(
+            pos2(rect.left() + 32.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            theme::font(theme::font_size::BUTTON, theme::medium()),
+            p.text,
+        );
+        if count > 0 {
+            ui.painter().text(
+                pos2(rect.right() - 10.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                count.to_string(),
+                theme::font(theme::font_size::CAPTION, theme::mono()),
+                p.faint,
+            );
+        }
         if row.clicked() {
             if let Some(cmd) = cmd {
                 app.run_command(cmd);
@@ -615,6 +614,18 @@ struct TreeRowArgs<'a> {
     p: &'a Palette,
 }
 
+/// Mid-truncation is not needed for tree rows: keep the start of the name and
+/// append an ellipsis so deep folders never paint over the count column.
+fn short_to_fit(text: &str, available: f32) -> String {
+    let max = ((available / 7.0).floor() as usize).max(4);
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let head: String = text.chars().take(max.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
 fn tree_row(args: TreeRowArgs<'_>) -> egui::Response {
     let TreeRowArgs {
         ui,
@@ -676,11 +687,12 @@ fn tree_row(args: TreeRowArgs<'_>) -> egui::Response {
             Icon::Folder,
             icon_color,
         );
+        let label = short_to_fit(name, rect.right() - 30.0 - (x0 + 32.0));
         ui.painter().text(
             pos2(x0 + 32.0, rect.center().y),
             Align2::LEFT_CENTER,
-            name,
-            theme::font(13.0, theme::medium()),
+            label,
+            theme::font(theme::font_size::BODY, theme::medium()),
             text_color,
         );
     } else {
@@ -691,11 +703,12 @@ fn tree_row(args: TreeRowArgs<'_>) -> egui::Response {
             Icon::File,
             icon_color,
         );
+        let label = short_to_fit(name, rect.right() - 30.0 - (x0 + 26.0));
         ui.painter().text(
             pos2(x0 + 26.0, rect.center().y),
             Align2::LEFT_CENTER,
-            name,
-            theme::font(13.0, theme::medium()),
+            label,
+            theme::font(theme::font_size::BODY, theme::medium()),
             text_color,
         );
     }

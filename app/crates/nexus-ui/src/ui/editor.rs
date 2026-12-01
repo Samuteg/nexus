@@ -376,7 +376,7 @@ fn tab_strip(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
                         );
                         let width = (galley.size().x + 50.0).clamp(110.0, 220.0);
                         let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
                         let fill = if active {
                             p.active
                         } else if resp.hovered() {
@@ -400,6 +400,9 @@ fn tab_strip(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
                                 3.0,
                                 p.accent,
                             );
+                        }
+                        if resp.has_focus() {
+                            widgets::focus_ring(ui, rect, p);
                         }
                         ui.painter().text(
                             pos2(
@@ -1227,10 +1230,17 @@ fn reader_view(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_max_width(ui.available_width().min(820.0));
+            // Editorial margin: 88 px on a full page, shrinking on narrow
+            // windows so the body never collapses into a thin column.
+            let inset = PAGE_INSET.min((ui.available_width() * 0.11).max(24.0));
             ui.add_space(6.0);
             if !tags.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.add_space(PAGE_INSET);
+                    ui.add_space(inset);
+                    // End the metadata row before the right margin; without
+                    // this the date label can run into the context panel when
+                    // the window is near 1024 px.
+                    ui.set_max_width((ui.available_width() - inset).max(120.0));
                     ui.spacing_mut().item_spacing.x = 8.0;
                     for tag in &tags {
                         if widgets::tag_chip(ui, tag, p)
@@ -1246,20 +1256,21 @@ fn reader_view(
                                 .font(theme::font(theme::font_size::SMALL, theme::proportional()))
                                 .color(p.muted),
                         );
-                        icons::paint_at(
-                            ui.painter(),
-                            ui.cursor().min + Vec2::new(14.0, 8.0),
-                            11.0,
-                            Icon::Clock,
-                            p.faint,
-                        );
+                        ui.add_space(4.0);
+                        let (clock, clock_resp) =
+                            ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                        icons::paint_at(ui.painter(), clock.center(), 11.0, Icon::Clock, p.faint);
+                        clock_resp.on_hover_text("Data da última alteração no disco");
                     });
                 });
                 ui.add_space(4.0);
             }
             ui.horizontal(|ui| {
-                ui.add_space(PAGE_INSET);
+                ui.add_space(inset);
                 ui.vertical(|ui| {
+                    // Reserve the same margin on the right; without it a long
+                    // H1 can run into the context panel at 1024 px.
+                    ui.set_max_width((ui.available_width() - inset).max(200.0));
                     let mut block_idx = 0;
                     let mut want_intro = false;
                     while block_idx < blocks.len() {
@@ -1443,8 +1454,8 @@ fn render_block(
             // the body below stays sans so the hierarchy reads at a glance.
             let base = p_font(app);
             let size = match level {
-                1 => (base * 2.1).max(36.0),
-                2 => (base * 1.5).max(24.0),
+                1 => (base * 2.1).clamp(36.0, 40.0),
+                2 => (base * 1.5).clamp(22.0, 24.0),
                 3 => (base * 1.12).max(theme::font_size::TITLE),
                 4 => base.max(theme::font_size::BODY),
                 5 => base,

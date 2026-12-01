@@ -2,7 +2,9 @@ use crate::app::{Command, NexusApp};
 use crate::icons::{self, Icon};
 use crate::theme;
 use crate::ui::widgets;
-use egui::{Align, Align2, Color32, Key, Layout, RichText, Rounding, Sense, Stroke, Vec2};
+use egui::{
+    Align, Align2, Color32, Key, Layout, Modifiers, RichText, Rounding, Sense, Stroke, Vec2,
+};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -245,7 +247,61 @@ fn build_rows(app: &NexusApp, commands: &[CommandRow], notes: &[NoteRow]) -> Vec
         }
     }
 
+    // Links of the active note, resolved outgoing links first, then backlinks.
+    if let Some(tab) = app.active.and_then(|idx| app.tabs.get(idx)) {
+        if let Some(conn) = app.connections.as_ref().filter(|c| c.rel == tab.rel) {
+            for (_, resolved) in &conn.outgoing {
+                let Some(dst) = resolved else { continue };
+                let row = Row {
+                    label: widgets::note_title(dst),
+                    hint: format!("Link de saída · {}", folder_hint(dst)),
+                    action: Action::Open(dst.clone()),
+                    kind: RowKind::Link,
+                };
+                if query.is_empty() || row.label.to_lowercase().contains(&query) {
+                    rows.push(row);
+                }
+            }
+            for backlink in &conn.backlinks {
+                if conn
+                    .outgoing
+                    .iter()
+                    .any(|(_, resolved)| resolved.as_deref() == Some(backlink.rel.as_str()))
+                {
+                    continue;
+                }
+                let row = Row {
+                    label: backlink.title.clone(),
+                    hint: format!("Backlink · {}", folder_hint(&backlink.rel)),
+                    action: Action::Open(backlink.rel.clone()),
+                    kind: RowKind::Link,
+                };
+                if query.is_empty() || row.label.to_lowercase().contains(&query) {
+                    rows.push(row);
+                }
+            }
+        }
+    }
+
     rows
+}
+
+fn tab_kind(tab: u8) -> RowKind {
+    match tab {
+        0 => RowKind::Note,
+        1 => RowKind::Command,
+        _ => RowKind::Link,
+    }
+}
+
+/// Indices of the rows visible in one palette tab, in display order.
+fn rows_for_tab(rows: &[Row], tab: u8) -> Vec<usize> {
+    let wanted = tab_kind(tab);
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| row.kind == wanted)
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// Ctrl+K / Ctrl+P palette: fuzzy-ish filter over commands and note titles,
@@ -280,6 +336,26 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
         return;
     }
 
+    let (up, down, enter) = ctx.input_mut(|i| {
+        (
+            i.consume_key(Modifiers::NONE, Key::ArrowUp),
+            i.consume_key(Modifiers::NONE, Key::ArrowDown),
+            i.consume_key(Modifiers::NONE, Key::Enter),
+        )
+    });
+    // Shift+Tab must win over Tab: `consume_key` ignores extra Shift/Alt.
+    let prev_tab = ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab));
+    let next_tab = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab));
+    if prev_tab || next_tab {
+        tab = if prev_tab {
+            (tab + 2) % 3
+        } else {
+            (tab + 1) % 3
+        };
+        app.palette_sel = 0;
+        app.palette_focus = true;
+    }
+
     egui::Area::new(egui::Id::new("paleta_comandos"))
         .order(egui::Order::Tooltip)
         .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 64.0))
@@ -302,6 +378,7 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                 ui.set_max_width(width);
 
                 // Search row: magnifier, query, result count and ESC badge.
+                let visible_count = rows_for_tab(&rows, tab).len();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     icons::paint_at(
@@ -328,8 +405,13 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                         app.palette_query = query;
                         sel = 0;
                     }
+                    let count = if visible_count == 1 {
+                        "1 resultado".to_string()
+                    } else {
+                        format!("{visible_count} resultados")
+                    };
                     ui.label(
-                        RichText::new(format!("{} resultados", rows.len()))
+                        RichText::new(count)
                             .font(theme::font(theme::font_size::SMALL, theme::proportional()))
                             .color(p.muted),
                     );
@@ -349,17 +431,20 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                     ] {
                         let active = tab == idx;
                         let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(96.0, 28.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(96.0, 32.0), Sense::click());
                         if active {
                             ui.painter()
-                                .rect_filled(rect, Rounding::same(7.0), p.accent_soft);
+                                .rect_filled(rect, Rounding::same(8.0), p.accent_soft);
                             ui.painter().rect_stroke(
                                 rect,
-                                Rounding::same(7.0),
+                                Rounding::same(8.0),
                                 Stroke::new(1.0_f32, p.border),
                             );
                         } else if resp.hovered() {
-                            ui.painter().rect_filled(rect, Rounding::same(7.0), p.hover);
+                            ui.painter().rect_filled(rect, Rounding::same(8.0), p.hover);
+                        }
+                        if resp.has_focus() {
+                            widgets::focus_ring(ui, rect, &p);
                         }
                         icons::paint_at(
                             ui.painter(),
@@ -375,27 +460,32 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                             theme::font(theme::font_size::BUTTON, theme::medium()),
                             if active { p.strong } else { p.muted },
                         );
-                        if resp.clicked() {
+                        if resp.clicked() && tab != idx {
                             tab = idx;
+                            sel = 0;
                         }
                     }
                 });
                 ui.add_space(8.0);
 
-                let (up, down, enter) = ui.input(|i| {
-                    (
-                        i.key_pressed(Key::ArrowUp),
-                        i.key_pressed(Key::ArrowDown),
-                        i.key_pressed(Key::Enter),
-                    )
-                });
-                let len = rows.len();
+                let visible = rows_for_tab(&rows, tab);
+                let len = visible.len();
+                let moved = up || down || next_tab || prev_tab;
                 let mut picked: Option<Action> = None;
                 if len == 0 {
                     ui.add_space(6.0);
+                    let message = if app.palette_query.trim().is_empty() {
+                        match tab {
+                            0 => "Nenhuma nota recente — digite para buscar no vault.",
+                            1 => "Nenhuma ação disponível.",
+                            _ => "Abra uma nota para ver seus links aqui.",
+                        }
+                    } else {
+                        "Nada encontrado para essa busca."
+                    };
                     ui.label(
-                        egui::RichText::new("Nada encontrado para essa busca")
-                            .font(theme::font(12.5, theme::proportional()))
+                        egui::RichText::new(message)
+                            .font(theme::font(theme::font_size::BODY, theme::proportional()))
                             .color(p.muted),
                     );
                     sel = 0;
@@ -407,38 +497,25 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                     if down {
                         sel = (sel + 1).min(len - 1);
                     }
-                    let mut last_kind: Option<RowKind> = None;
+                    let section = match tab_kind(tab) {
+                        RowKind::Note => "ABRIR NOTA",
+                        RowKind::Command => "AÇÕES",
+                        RowKind::Link => "LINKS",
+                    };
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(section)
+                            .font(theme::font(theme::font_size::MICRO, theme::semibold()))
+                            .color(p.faint),
+                    );
+                    ui.add_space(2.0);
                     picked = egui::ScrollArea::vertical()
                         .max_height(360.0)
                         .show(ui, |ui| {
                             let mut chosen: Option<Action> = None;
-                            for (i, row) in rows.iter().enumerate() {
-                                let wanted = match tab {
-                                    0 => RowKind::Note,
-                                    1 => RowKind::Command,
-                                    _ => RowKind::Link,
-                                };
-                                if row.kind != wanted {
-                                    continue;
-                                }
-                                if last_kind != Some(row.kind) {
-                                    let section = match row.kind {
-                                        RowKind::Note => "ABRIR NOTA",
-                                        RowKind::Command => "AÇÕES",
-                                        RowKind::Link => "LINKS",
-                                    };
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(section)
-                                            .font(theme::font(
-                                                theme::font_size::MICRO,
-                                                theme::semibold(),
-                                            ))
-                                            .color(p.faint),
-                                    );
-                                    last_kind = Some(row.kind);
-                                }
-                                let active = i == sel;
+                            for (vi, &i) in visible.iter().enumerate() {
+                                let row = &rows[i];
+                                let active = vi == sel;
                                 let icon = match row.kind {
                                     RowKind::Note => Icon::File,
                                     RowKind::Command => Icon::Command,
@@ -456,7 +533,13 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                                     );
                                 } else if resp.hovered() {
                                     ui.painter().rect_filled(rect, Rounding::same(8.0), p.hover);
-                                    sel = i;
+                                    sel = vi;
+                                }
+                                if resp.has_focus() {
+                                    widgets::focus_ring(ui, rect, &p);
+                                }
+                                if active && moved {
+                                    ui.scroll_to_rect(rect, None);
                                 }
                                 let icon_rect = egui::Rect::from_min_size(
                                     egui::pos2(rect.left() + 8.0, rect.center().y - 12.0),
@@ -475,14 +558,14 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                                     if active { p.on_accent } else { p.muted },
                                 );
                                 ui.painter().text(
-                                    egui::pos2(rect.left() + 42.0, rect.top() + 8.0),
+                                    egui::pos2(rect.left() + 42.0, rect.top() + 7.0),
                                     Align2::LEFT_TOP,
                                     &row.label,
-                                    theme::font(theme::font_size::BUTTON, theme::medium()),
+                                    theme::font(theme::font_size::BODY, theme::medium()),
                                     if active { p.accent_text } else { p.text },
                                 );
                                 ui.painter().text(
-                                    egui::pos2(rect.left() + 42.0, rect.top() + 23.0),
+                                    egui::pos2(rect.left() + 42.0, rect.top() + 24.0),
                                     Align2::LEFT_TOP,
                                     &row.hint,
                                     theme::font(theme::font_size::SMALL, theme::proportional()),
@@ -527,7 +610,7 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new("Abrir em nova aba: Ctrl+Enter")
+                            RichText::new("Abrir: Enter · Fechar: Esc")
                                 .font(theme::font(theme::font_size::SMALL, theme::proportional()))
                                 .color(p.faint),
                         );
@@ -538,8 +621,8 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
 
                 // Mouse pick and Enter pick share one exit point.
                 let picked = picked.or_else(|| {
-                    if enter && len > 0 {
-                        Some(rows[sel].action.clone())
+                    if enter {
+                        visible.get(sel).map(|i| rows[*i].action.clone())
                     } else {
                         None
                     }
@@ -608,5 +691,93 @@ mod tests {
         let picked = select_notes(&notes, "same");
         let rels: Vec<&str> = picked.iter().map(|n| n.rel.as_str()).collect();
         assert_eq!(rels, vec!["a/same.md", "b/same.md", "c/same.md"]);
+    }
+
+    #[test]
+    fn link_rows_cover_outgoing_and_backlinks_without_duplicates() {
+        use crate::app::{Connections, Tab};
+        use nexus_storage::index::Backlink;
+        use nexus_storage::settings::Settings;
+        use std::time::Instant;
+
+        let mut app = NexusApp::new(Settings::default(), None);
+        app.tabs.push(Tab::new(
+            "notes/a.md",
+            "# A\n\n[[c]] e [[missing]]".to_string(),
+            false,
+        ));
+        app.active = Some(0);
+        app.palette_query = String::new();
+        app.connections = Some(Connections {
+            rel: "notes/a.md".to_string(),
+            backlinks: vec![
+                Backlink {
+                    rel: "notes/b.md".to_string(),
+                    title: "B".to_string(),
+                    context: String::new(),
+                },
+                Backlink {
+                    rel: "notes/c.md".to_string(),
+                    title: "C".to_string(),
+                    context: String::new(),
+                },
+            ],
+            outgoing: vec![
+                ("C".to_string(), Some("notes/c.md".to_string())),
+                ("missing".to_string(), None),
+            ],
+            related: Vec::new(),
+            built_at: Instant::now(),
+        });
+
+        let rows = build_rows(&app, &[], &[]);
+        let links: Vec<&Row> = rows.iter().filter(|r| r.kind == RowKind::Link).collect();
+        assert_eq!(links.len(), 2, "c aparece uma vez; link não resolvido sai");
+        assert_eq!(links[0].label, "c");
+        assert_eq!(links[1].label, "B");
+        assert!(links[0].hint.contains("Link de saída"));
+        assert!(links[1].hint.contains("Backlink"));
+
+        app.palette_query = "b".to_string();
+        let filtered = build_rows(&app, &[], &[]);
+        let links: Vec<&Row> = filtered
+            .iter()
+            .filter(|r| r.kind == RowKind::Link)
+            .collect();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].label, "B");
+    }
+
+    #[test]
+    fn tabs_keep_only_their_own_kind_and_reset_indices() {
+        let rows = vec![
+            Row {
+                label: "Nota".to_string(),
+                hint: String::new(),
+                action: Action::Open("a.md".to_string()),
+                kind: RowKind::Note,
+            },
+            Row {
+                label: "Ação".to_string(),
+                hint: String::new(),
+                action: Action::Command(Command::Save),
+                kind: RowKind::Command,
+            },
+            Row {
+                label: "Link".to_string(),
+                hint: String::new(),
+                action: Action::Open("b.md".to_string()),
+                kind: RowKind::Link,
+            },
+            Row {
+                label: "Outra nota".to_string(),
+                hint: String::new(),
+                action: Action::Open("c.md".to_string()),
+                kind: RowKind::Note,
+            },
+        ];
+        assert_eq!(rows_for_tab(&rows, 0), vec![0, 3]);
+        assert_eq!(rows_for_tab(&rows, 1), vec![1]);
+        assert_eq!(rows_for_tab(&rows, 2), vec![2]);
     }
 }
