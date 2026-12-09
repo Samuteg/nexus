@@ -18,7 +18,7 @@ const TASK_ROWS_ID: &str = "nexus.sidebar.task_rows.v1";
 /// vertical item spacing on top of this to get the row pitch.
 const TREE_ROW_HEIGHT: f32 = 32.0;
 
-const FOOTER_HEIGHT: f32 = 184.0;
+const FOOTER_HEIGHT: f32 = 80.0;
 
 pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     match app.sidebar {
@@ -266,37 +266,50 @@ fn sidebar_search(ui: &mut Ui, p: &Palette) -> String {
     let mut query = ui
         .ctx()
         .data(|d| d.get_temp::<String>(id).unwrap_or_default());
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
-    ui.painter().rect_filled(rect, Rounding::same(8.0), p.hover);
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
+    let hovered = resp.hovered();
+    ui.painter().rect_filled(
+        rect,
+        Rounding::same(8.0),
+        if hovered { p.hover } else { p.bg },
+    );
     ui.painter().rect_stroke(
         rect,
         Rounding::same(8.0),
-        Stroke::new(1.0_f32, p.border_soft),
+        Stroke::new(1.0_f32, if hovered { p.border } else { p.border_soft }),
     );
     icons::paint_at(
         ui.painter(),
-        pos2(rect.left() + 14.0, rect.center().y),
-        12.0,
+        pos2(rect.left() + 16.0, rect.center().y),
+        14.0,
         Icon::Search,
         p.muted,
     );
     let mut q = query.clone();
+    // TextEdit adds a 4 px left margin; 26 + 4 aligns the text at +30, same as
+    // the top-bar launcher, and keeps it clear of the 14 px icon. `add_sized`
+    // centres the ~row-height widget in the 32 px field so the text sits on the
+    // same baseline as the top-bar launcher.
+    let field = Rect::from_min_max(
+        pos2(rect.left() + 26.0, rect.top()),
+        pos2(rect.right() - 10.0, rect.bottom()),
+    );
     let resp = ui
-        .allocate_new_ui(
-            UiBuilder::new().max_rect(rect.shrink2(Vec2::new(36.0, 3.0))),
-            |ui| {
-                ui.add(
-                    TextEdit::singleline(&mut q)
-                        .hint_text("Buscar notas")
-                        .font(theme::font(
-                            theme::font_size::CAPTION,
-                            theme::proportional(),
-                        ))
-                        .desired_width(f32::INFINITY),
-                )
-            },
-        )
-        .response;
+        .allocate_new_ui(UiBuilder::new().max_rect(field), |ui| {
+            ui.add_sized(
+                Vec2::new(field.width(), rect.height()),
+                TextEdit::singleline(&mut q)
+                    .frame(false)
+                    .hint_text("Buscar notas")
+                    .font(theme::font(
+                        theme::font_size::CAPTION,
+                        theme::proportional(),
+                    ))
+                    .desired_width(f32::INFINITY),
+            )
+        })
+        .inner;
     if resp.changed() {
         query = q;
         ui.ctx().data_mut(|d| d.insert_temp(id, query.clone()));
@@ -304,75 +317,12 @@ fn sidebar_search(ui: &mut Ui, p: &Palette) -> String {
     query
 }
 
-fn open_task_count(app: &NexusApp) -> usize {
-    if let Some(index) = app.index.as_ref() {
-        return index
-            .entries
-            .values()
-            .flat_map(|entry| entry.tasks.iter())
-            .filter(|task| !task.done)
-            .count();
-    }
-    app.tasks.iter().filter(|task| !task.done).count()
-}
-
 fn sidebar_footer(app: &mut NexusApp, ui: &mut Ui) {
     let p = app.palette.clone();
-    let tasks_open = open_task_count(app);
     ui.spacing_mut().item_spacing.y = 0.0;
     ui.add_space(6.0);
     widgets::divider(ui, &p);
-    ui.add_space(4.0);
-    for (icon, label, cmd, count) in [
-        (Icon::Network, "Graph", Some(Command::ToggleGraph), 0),
-        (Icon::Check, "Tarefas", None, tasks_open),
-        (Icon::Sparkle, "Assistente", None, 0),
-    ] {
-        let (rect, row) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
-        if row.hovered() {
-            ui.painter()
-                .rect_filled(rect, Rounding::same(theme::radius::MD), p.hover);
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if row.has_focus() {
-            widgets::focus_ring(ui, rect, &p);
-        }
-        icons::paint_at(
-            ui.painter(),
-            pos2(rect.left() + 14.0, rect.center().y),
-            13.0,
-            icon,
-            p.muted,
-        );
-        ui.painter().text(
-            pos2(rect.left() + 32.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            theme::font(theme::font_size::BUTTON, theme::medium()),
-            p.text,
-        );
-        if count > 0 {
-            ui.painter().text(
-                pos2(rect.right() - 10.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                count.to_string(),
-                theme::font(theme::font_size::CAPTION, theme::mono()),
-                p.faint,
-            );
-        }
-        if row.clicked() {
-            if let Some(cmd) = cmd {
-                app.run_command(cmd);
-            } else if label == "Tarefas" {
-                app.sidebar = Sidebar::Tasks;
-                app.right_open = true;
-            }
-        }
-    }
-    ui.add_space(6.0);
-    widgets::divider(ui, &p);
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     let name = app
         .vault
         .as_ref()

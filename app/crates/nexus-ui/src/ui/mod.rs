@@ -11,15 +11,13 @@ pub mod sidebar;
 pub mod welcome;
 pub mod widgets;
 
-use crate::app::{BrowserMode, Command, NexusApp, SaveState, Screen, Sidebar, ToastKind, ViewMode};
+use crate::app::{Command, NexusApp, SaveState, Screen, Sidebar, ToastKind, ViewMode};
 use crate::icons::{self, Icon};
 use crate::theme;
 use egui::{
     Align, Align2, Color32, Frame, Layout, Margin, Rect, Response, RichText, Rounding, Sense,
     Stroke, TopBottomPanel, Ui, Vec2,
 };
-use nexus_storage::settings::ThemeMode;
-use std::path::PathBuf;
 
 const TOP_BAR_HEIGHT: f32 = 52.0;
 const BREADCRUMB_HEIGHT: f32 = 40.0;
@@ -145,20 +143,9 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
         )
         .show(ctx, |ui| status_bar(app, ui));
 
-    let panel = egui::SidePanel::left("tool_rail")
-        .exact_width(RAIL_WIDTH)
-        .resizable(false)
-        .frame(
-            Frame::none()
-                .fill(rail_fill)
-                .stroke(Stroke::new(1.0_f32, border_soft))
-                .inner_margin(Margin::symmetric(5.0, 8.0)),
-        );
-    panel.show(ctx, |ui| rail(app, ui));
-
-    // The file explorer is a real shell column, separate from the narrow tool
-    // rail and from the contextual panel on the right. Search, favourites and
-    // tasks remain modes of the right panel; the tree stays available here.
+    // The file explorer is the first shell column, flush against the left edge.
+    // Search, favourites and tasks remain modes of the right panel; the tree
+    // stays available here.
     let screen_w = ctx.screen_rect().width();
     let show_files = app.left_open && screen_w >= theme::SIDEBAR_BREAKPOINT;
     let show_right = app.right_open && screen_w >= theme::RIGHT_BREAKPOINT;
@@ -180,7 +167,7 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
     // Budget the global rails and the optional file sidebar first, then reserve
     // a readable center region for the document or graph canvas.
     let horizontal =
-        (screen_w - RAIL_WIDTH * 2.0 - if show_files { app.left_width } else { 0.0 }).max(0.0);
+        (screen_w - RAIL_WIDTH - if show_files { app.left_width } else { 0.0 }).max(0.0);
     let center_min = if app.graph_open { 420.0 } else { 360.0 };
     let side_budget = (horizontal - center_min).max(0.0);
     let (right_min, right_max) = panel_range(
@@ -234,23 +221,7 @@ fn workspace(app: &mut NexusApp, ctx: &egui::Context) {
 fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
     let p = app.palette.clone();
     let mut action: Option<TopAction> = None;
-    let vault_name = app
-        .vault
-        .as_ref()
-        .map(|v| v.name.clone())
-        .unwrap_or_else(|| "Sem vault".to_string());
     let vault_root = app.vault.as_ref().map(|v| v.root.display().to_string());
-    let current_root = app.vault.as_ref().map(|v| v.root.clone());
-    let recent: Vec<PathBuf> = {
-        let mut seen = std::collections::HashSet::new();
-        app.settings
-            .recent_vaults
-            .iter()
-            .map(PathBuf::from)
-            .filter(|path| seen.insert(path.clone()))
-            .take(6)
-            .collect()
-    };
     let (save_label, save_color) = match &app.save_state {
         SaveState::Saved => ("Salvo localmente", p.positive),
         SaveState::Dirty => ("Não salvo", p.warning),
@@ -269,19 +240,25 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             let height = ui.available_height();
             let full = ui.available_width();
-            let left_w = 360.0_f32.min(full * 0.48);
-            let right_w = 240.0_f32.min(full * 0.30);
-            let center_w = (full - left_w - right_w).max(0.0);
+            // Equal side budgets keep the search centred in the bar. The vault
+            // selector used to inflate the left side; without it the brand only
+            // needs the same room as the status cluster on the right.
+            let side_w = 240.0_f32.min(full * 0.30);
+            let center_w = (full - side_w * 2.0).max(0.0);
 
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
 
                 // ------------------------------------------------- brand
                 ui.allocate_ui_with_layout(
-                    Vec2::new(left_w, height),
+                    Vec2::new(side_w, height),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
+                        // `allocate_ui_with_layout` only allocates the used content,
+                        // so pin the column to its budget; otherwise the search and
+                        // the status cluster drift left instead of filling the bar.
+                        ui.set_min_width(side_w);
                         if brand_mark(ui, &p).on_hover_text("Início").clicked() {
                             action = Some(TopAction::Home);
                         }
@@ -299,120 +276,6 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
                         if word_resp.on_hover_text("Início").clicked() {
                             action = Some(TopAction::Home);
                         }
-
-                        ui.add_space(24.0);
-
-                        // --------------------------------------- vault selector
-                        let width = (left_w - 170.0).clamp(110.0, 180.0);
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
-                        let hovered = resp.hovered();
-                        ui.painter().rect_filled(
-                            rect,
-                            Rounding::same(7.0),
-                            if hovered {
-                                p.hover
-                            } else {
-                                Color32::TRANSPARENT
-                            },
-                        );
-                        focus_if(ui, &resp, rect, &p);
-                        ui.painter().text(
-                            egui::pos2(rect.left() + 4.0, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            short(&vault_name, 18),
-                            theme::font(theme::font_size::BUTTON, theme::medium()),
-                            p.strong,
-                        );
-                        icons::paint_at(
-                            ui.painter(),
-                            egui::pos2(rect.right() - 8.0, rect.center().y),
-                            10.0,
-                            Icon::ChevronDown,
-                            p.muted,
-                        );
-                        if hovered {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if resp.clicked() {
-                            ui.memory_mut(|m| m.toggle_popup(vault_popup_id()));
-                        }
-
-                        egui::popup::popup_below_widget(
-                            ui,
-                            vault_popup_id(),
-                            &resp,
-                            egui::popup::PopupCloseBehavior::CloseOnClick,
-                            |ui| {
-                                ui.set_min_width(250.0);
-                                ui.add_space(2.0);
-                                ui.label(
-                                    RichText::new("VAULTS RECENTES")
-                                        .font(theme::font(
-                                            theme::font_size::MICRO,
-                                            theme::semibold(),
-                                        ))
-                                        .color(p.faint),
-                                );
-                                ui.add_space(4.0);
-                                if recent.is_empty() {
-                                    ui.label(
-                                        RichText::new("Nenhum vault recente")
-                                            .font(theme::font(
-                                                theme::font_size::CAPTION,
-                                                theme::proportional(),
-                                            ))
-                                            .color(p.muted),
-                                    );
-                                }
-                                for path in &recent {
-                                    let name = path
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or("Vault");
-                                    let current =
-                                        current_root.as_ref().is_some_and(|root| root == path);
-                                    let item = ui.selectable_label(
-                                        current,
-                                        RichText::new(short(name, 30)).font(theme::font(
-                                            theme::font_size::CAPTION,
-                                            theme::proportional(),
-                                        )),
-                                    );
-                                    if item.on_hover_text(path.display().to_string()).clicked()
-                                        && !current
-                                    {
-                                        action = Some(TopAction::OpenVault(path.clone()));
-                                    }
-                                }
-                                ui.separator();
-                                if ui
-                                    .selectable_label(
-                                        false,
-                                        RichText::new("Abrir outro vault…").font(theme::font(
-                                            theme::font_size::CAPTION,
-                                            theme::proportional(),
-                                        )),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(TopAction::BrowseVaults);
-                                }
-                            },
-                        );
-                        resp.on_hover_text("Vault atual — clique para trocar");
-                        ui.add_space(8.0);
-                        if widgets::icon_button(
-                            ui,
-                            Icon::More,
-                            15.0,
-                            p.muted,
-                            "Mais opções do vault",
-                        )
-                        .clicked()
-                        {
-                            action = Some(TopAction::Settings);
-                        }
                     },
                 );
 
@@ -422,6 +285,7 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         if center_w >= 140.0 {
+                            ui.set_min_width(center_w);
                             let width = (center_w - 24.0).min(460.0);
                             ui.add_space((center_w - width) * 0.5);
                             search_launcher(ui, &p, &mut action, width);
@@ -431,7 +295,7 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
 
                 // ------------------------------------------------ right side
                 ui.allocate_ui_with_layout(
-                    Vec2::new(right_w, height),
+                    Vec2::new(side_w, height),
                     Layout::right_to_left(Align::Center),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
@@ -492,8 +356,6 @@ fn top_bar(app: &mut NexusApp, ctx: &egui::Context) {
         Some(TopAction::Home) => app.run_command(Command::Home),
         Some(TopAction::Search) => app.run_command(Command::Search),
         Some(TopAction::Settings) => app.run_command(Command::Settings),
-        Some(TopAction::OpenVault(path)) => app.open_vault(path),
-        Some(TopAction::BrowseVaults) => app.open_browser(BrowserMode::Open),
         None => {}
     }
 }
@@ -502,12 +364,6 @@ enum TopAction {
     Home,
     Search,
     Settings,
-    OpenVault(PathBuf),
-    BrowseVaults,
-}
-
-fn vault_popup_id() -> egui::Id {
-    egui::Id::new("nexus_vault_switcher")
 }
 
 fn search_launcher(ui: &mut Ui, p: &theme::Palette, action: &mut Option<TopAction>, width: f32) {
@@ -799,177 +655,8 @@ fn short(text: &str, max: usize) -> String {
     format!("{start}…{end}")
 }
 
-enum RailAction {
-    Home,
-    Sidebar(Sidebar),
-    Graph,
-    ToggleTheme,
-    Settings,
-}
-
-fn rail(app: &mut NexusApp, ui: &mut Ui) {
-    let mut action: Option<RailAction> = None;
-    {
-        // Paint from a shared borrow, then apply the click once painting is
-        // done: no palette clone per frame, no overlapping mutable borrows.
-        let p = &app.palette;
-        let dark = app.settings.theme == ThemeMode::Dark;
-        let (theme_icon, theme_tip) = if dark {
-            (Icon::Sun, "Tema claro")
-        } else {
-            (Icon::Moon, "Tema escuro")
-        };
-        ui.with_layout(Layout::top_down(Align::Center), |ui| {
-            ui.add_space(2.0);
-            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
-            if resp.hovered() {
-                ui.painter().rect_filled(rect, Rounding::same(9.0), p.hover);
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            focus_if(ui, &resp, rect, p);
-            icons::paint_at(ui.painter(), rect.center(), 22.0, Icon::Logo, p.accent);
-            if resp.on_hover_text("NEXUS — início e vaults").clicked() {
-                action = Some(RailAction::Home);
-            }
-
-            ui.add_space(10.0);
-            // Ctrl+/ toggles the single right contextual panel.
-            rail_item(
-                ui,
-                p,
-                Icon::Files,
-                Sidebar::Files,
-                "Mostrar/ocultar arquivos  Ctrl+/",
-                app.left_open,
-                &mut action,
-            );
-            rail_item(
-                ui,
-                p,
-                Icon::Search,
-                Sidebar::Search,
-                "Busca  Ctrl+F",
-                app.sidebar == Sidebar::Search && app.right_open,
-                &mut action,
-            );
-            rail_item(
-                ui,
-                p,
-                Icon::Star,
-                Sidebar::Favorites,
-                "Favoritos",
-                app.sidebar == Sidebar::Favorites && app.right_open,
-                &mut action,
-            );
-            rail_item(
-                ui,
-                p,
-                Icon::Hash,
-                Sidebar::Tags,
-                "Tags",
-                app.sidebar == Sidebar::Tags && app.right_open,
-                &mut action,
-            );
-            rail_item(
-                ui,
-                p,
-                Icon::Clock,
-                Sidebar::Today,
-                "Hoje  Ctrl+Shift+D",
-                app.sidebar == Sidebar::Today && app.right_open,
-                &mut action,
-            );
-            rail_item(
-                ui,
-                p,
-                Icon::Check,
-                Sidebar::Tasks,
-                "Tarefas",
-                app.sidebar == Sidebar::Tasks && app.right_open,
-                &mut action,
-            );
-
-            // Graph is a central-panel view, not a sidebar tab.
-            rail_toggle(
-                ui,
-                p,
-                Icon::Network,
-                "Grafo  Ctrl+G",
-                app.graph_open,
-                || action = Some(RailAction::Graph),
-            );
-
-            ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                ui.add_space(6.0);
-                if widgets::icon_button(ui, theme_icon, 18.0, p.muted, theme_tip).clicked() {
-                    action = Some(RailAction::ToggleTheme);
-                }
-                ui.add_space(4.0);
-                if widgets::icon_button(ui, Icon::Settings, 18.0, p.muted, "Configurações  Ctrl+,")
-                    .clicked()
-                {
-                    action = Some(RailAction::Settings);
-                }
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("local")
-                        .font(theme::font(theme::font_size::TINY, theme::medium()))
-                        .color(p.faint),
-                );
-                ui.add_space(4.0);
-                icons::paint_at(
-                    ui.painter(),
-                    ui.cursor().min + Vec2::new(RAIL_WIDTH * 0.5 - 6.0, 6.0),
-                    12.0,
-                    Icon::CloudOff,
-                    p.faint,
-                );
-                ui.add_space(14.0);
-            });
-        });
-    }
-
-    match action {
-        Some(RailAction::Home) => app.run_command(Command::Home),
-        Some(RailAction::Graph) => app.run_command(Command::ToggleGraph),
-        Some(RailAction::ToggleTheme) => app.run_command(Command::ToggleTheme),
-        Some(RailAction::Settings) => app.run_command(Command::Settings),
-        Some(RailAction::Sidebar(target)) => {
-            if target == Sidebar::Files {
-                app.left_open = !app.left_open;
-                app.sidebar = Sidebar::Files;
-                app.remember_workspace();
-            } else if app.sidebar == target && app.right_open {
-                app.right_open = false;
-            } else {
-                app.sidebar = target;
-                app.right_open = true;
-                if target == Sidebar::Search {
-                    app.search_focus = true;
-                }
-                app.remember_workspace();
-            }
-        }
-        None => {}
-    }
-}
-
 const RAIL_HIT: f32 = 40.0;
 const RAIL_ICON: f32 = 18.0;
-
-fn rail_item(
-    ui: &mut Ui,
-    p: &theme::Palette,
-    icon: Icon,
-    target: Sidebar,
-    tip: &str,
-    active: bool,
-    action: &mut Option<RailAction>,
-) {
-    rail_toggle(ui, p, icon, tip, active, || {
-        *action = Some(RailAction::Sidebar(target));
-    });
-}
 
 fn rail_toggle(
     ui: &mut Ui,

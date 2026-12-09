@@ -1521,41 +1521,50 @@ fn render_block(
             } else {
                 Some(lang.as_str())
             };
-            Frame::none()
-                .fill(p.code_bg)
-                .stroke(Stroke::new(1.0_f32, p.border_soft))
-                .rounding(Rounding::same(7.0))
-                .inner_margin(Margin::symmetric(12.0, 10.0))
-                .show(ui, |ui| {
-                    ui.set_max_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        if let Some(lang) = title {
-                            ui.label(
-                                RichText::new(lang.to_uppercase())
-                                    .font(theme::font(theme::font_size::MICRO, theme::mono()))
-                                    .color(p.accent_text),
-                            );
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::ghost_button(ui, "Copiar", p, true).clicked() {
-                                let text = markdown::code_block_text(lines);
-                                ui.output_mut(|o| o.copied_text = text);
-                            }
-                        });
-                    });
-                    ScrollArea::vertical()
-                        .max_height(320.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for code_line in lines {
+            // Two code blocks (or the same block re-rendered) used to share the
+            // ScrollArea auto-ID and the "Copiar" button scope, which paints the
+            // red "Second use of ID" overlay. One stable ID per block occurrence
+            // fixes both without relying on a frame counter (which would break
+            // scroll position and focus).
+            let block_id = Id::new(("nexus.code_block", rel, line_no, block_idx));
+            ui.push_id(block_id, |ui| {
+                Frame::none()
+                    .fill(p.code_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border_soft))
+                    .rounding(Rounding::same(7.0))
+                    .inner_margin(Margin::symmetric(12.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            if let Some(lang) = title {
                                 ui.label(
-                                    RichText::new(code_line.as_str())
-                                        .font(theme::font(12.0, theme::mono()))
-                                        .color(p.text),
+                                    RichText::new(lang.to_uppercase())
+                                        .font(theme::font(theme::font_size::MICRO, theme::mono()))
+                                        .color(p.accent_text),
                                 );
                             }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if widgets::ghost_button(ui, "Copiar", p, true).clicked() {
+                                    let text = markdown::code_block_text(lines);
+                                    ui.output_mut(|o| o.copied_text = text);
+                                }
+                            });
                         });
-                });
+                        ScrollArea::vertical()
+                            .id_salt((block_id, "scroll"))
+                            .max_height(320.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for code_line in lines {
+                                    ui.label(
+                                        RichText::new(code_line.as_str())
+                                            .font(theme::font(12.0, theme::mono()))
+                                            .color(p.text),
+                                    );
+                                }
+                            });
+                    });
+            });
             ui.add_space(4.0);
         }
         MdBlock::Quote { lines, .. } => {
