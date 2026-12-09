@@ -1,4 +1,5 @@
 pub mod browser;
+pub mod code_highlight;
 pub mod completion;
 pub mod dialogs;
 pub mod editor;

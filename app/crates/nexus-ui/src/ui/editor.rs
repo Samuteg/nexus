@@ -5,7 +5,7 @@ use crate::application::editor::session::ConflictContext;
 use crate::application::use_cases::{ConflictResolver, ResolutionChoice};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
-use crate::ui::widgets;
+use crate::ui::{code_highlight, widgets};
 use egui::text::{Galley, LayoutJob, LayoutSection, TextFormat, TextWrapping};
 use egui::{
     pos2, Align, Align2, Color32, FontFamily, FontId, Frame, Id, Layout, Margin, RichText,
@@ -179,6 +179,57 @@ fn highlighted_galley(
             cache_id,
             HighlightCache {
                 digest,
+                wrap_width_bits,
+                style,
+                galley: Arc::clone(&galley),
+            },
+        )
+    });
+    galley
+}
+
+#[derive(Clone)]
+struct CodeGalleyCache {
+    digest: u64,
+    lang: String,
+    wrap_width_bits: u32,
+    style: HighlightStyleKey,
+    galley: Arc<Galley>,
+}
+
+/// Lays out one fenced code block with syntax colours. The galley is cached by
+/// (block id, text, language, theme and wrap width), so scrolling a long note
+/// does not retokenise every code block each frame.
+fn code_galley(
+    ui: &Ui,
+    block_id: Id,
+    lang: &str,
+    text: &str,
+    wrap_width: f32,
+    p: &Palette,
+) -> Arc<Galley> {
+    let font = theme::font(12.0, theme::mono());
+    let digest = digest_of_text(text);
+    let wrap_width_bits = wrap_width.to_bits();
+    let style = HighlightStyleKey::new(p, &font, ui.ctx().pixels_per_point());
+    let cache_id = Id::new(("nexus.code_highlight", block_id));
+    if let Some(cache) = ui.ctx().data(|d| d.get_temp::<CodeGalleyCache>(cache_id)) {
+        if cache.digest == digest
+            && cache.lang == lang
+            && cache.wrap_width_bits == wrap_width_bits
+            && cache.style == style
+        {
+            return cache.galley;
+        }
+    }
+    let job = code_highlight::layout_job(lang, text, wrap_width, p, &font);
+    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            CodeGalleyCache {
+                digest,
+                lang: lang.to_string(),
                 wrap_width_bits,
                 style,
                 galley: Arc::clone(&galley),
@@ -1527,6 +1578,8 @@ fn render_block(
             // fixes both without relying on a frame counter (which would break
             // scroll position and focus).
             let block_id = Id::new(("nexus.code_block", rel, line_no, block_idx));
+            let code_text = markdown::code_block_text(lines);
+            let code_lang = lang.as_str();
             ui.push_id(block_id, |ui| {
                 Frame::none()
                     .fill(p.code_bg)
@@ -1545,24 +1598,17 @@ fn render_block(
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if widgets::ghost_button(ui, "Copiar", p, true).clicked() {
-                                    let text = markdown::code_block_text(lines);
-                                    ui.output_mut(|o| o.copied_text = text);
+                                    ui.output_mut(|o| o.copied_text = code_text.clone());
                                 }
                             });
                         });
-                        ScrollArea::vertical()
-                            .id_salt((block_id, "scroll"))
-                            .max_height(320.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                for code_line in lines {
-                                    ui.label(
-                                        RichText::new(code_line.as_str())
-                                            .font(theme::font(12.0, theme::mono()))
-                                            .color(p.text),
-                                    );
-                                }
-                            });
+                        // No inner scroll area: every line grows the reading
+                        // page, which is the only scroller. Long lines wrap to
+                        // the block width instead of scrolling sideways.
+                        let wrap_width = ui.available_width().max(80.0);
+                        let galley =
+                            code_galley(ui, block_id, code_lang, &code_text, wrap_width, p);
+                        ui.add(egui::Label::new(galley));
                     });
             });
             ui.add_space(4.0);

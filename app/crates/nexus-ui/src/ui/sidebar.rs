@@ -1,4 +1,4 @@
-use crate::app::{BrowserMode, Command, Dialog, NexusApp, Sidebar};
+use crate::app::{BrowserMode, Command, ContextMenuState, Dialog, NexusApp, Sidebar, ToastKind};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::ui::{search, widgets};
@@ -500,10 +500,17 @@ fn files_panel(app: &mut NexusApp, ui: &mut Ui) {
 
     // `show_rows` lays out only the rows intersecting the viewport. The cache
     // holds every visible row, but widgets are allocated for a handful of them.
+    // One extra row at the end is the "root of the vault" drop target. It stays
+    // inside the virtualized list, so dropping there uses exactly the same
+    // payload path as dropping onto a folder.
     ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show_rows(ui, TREE_ROW_HEIGHT, rows.len(), |ui, range| {
+        .show_rows(ui, TREE_ROW_HEIGHT, rows.len() + 1, |ui, range| {
             for i in range {
+                if i == rows.len() {
+                    root_drop_zone(app, ui, &p);
+                    continue;
+                }
                 let row = &rows[i];
                 let active = !row.is_dir
                     && app
@@ -514,6 +521,7 @@ fn files_panel(app: &mut NexusApp, ui: &mut Ui) {
                 let expanded = app.expanded.contains(&row.rel);
                 let resp = tree_row(TreeRowArgs {
                     ui,
+                    rel: &row.rel,
                     depth: row.depth,
                     name: &row.name,
                     is_dir: row.is_dir,
@@ -524,6 +532,9 @@ fn files_panel(app: &mut NexusApp, ui: &mut Ui) {
                     p: &p,
                 });
                 if row.is_dir {
+                    if let Some(payload) = resp.dnd_release_payload::<TreeDrag>() {
+                        apply_tree_drop(app, &payload, &row.rel);
+                    }
                     if resp.clicked() {
                         nav.select(ui, i);
                         app.selected_dir = row.rel.clone();
@@ -536,7 +547,7 @@ fn files_panel(app: &mut NexusApp, ui: &mut Ui) {
                     if resp.secondary_clicked() {
                         nav.select(ui, i);
                         app.selected_dir = row.rel.clone();
-                        app.context_menu = Some((row.rel.clone(), true));
+                        open_context_menu(app, ui, &row.rel, true, &resp);
                     }
                 } else {
                     if resp.clicked() {
@@ -545,15 +556,97 @@ fn files_panel(app: &mut NexusApp, ui: &mut Ui) {
                     }
                     if resp.secondary_clicked() {
                         nav.select(ui, i);
-                        app.context_menu = Some((row.rel.clone(), false));
+                        open_context_menu(app, ui, &row.rel, false, &resp);
                     }
                 }
             }
         });
 }
 
+/// Payload carried while dragging a note or folder out of the tree.
+#[derive(Clone, Debug)]
+struct TreeDrag {
+    rel: String,
+    is_dir: bool,
+}
+
+fn open_context_menu(app: &mut NexusApp, ui: &Ui, rel: &str, is_dir: bool, resp: &egui::Response) {
+    let anchor = resp
+        .interact_pointer_pos()
+        .unwrap_or_else(|| resp.rect.left_bottom());
+    app.context_menu = Some(ContextMenuState {
+        rel: rel.to_string(),
+        is_dir,
+        anchor,
+        opened_at: ui.input(|i| i.time),
+    });
+}
+
+/// Applies a tree drop through the existing [`NexusApp::move_item`], after the
+/// UI-level guards the move itself does not know about (self drop, folder into
+/// its own descendant). An empty destination means the vault root.
+fn apply_tree_drop(app: &mut NexusApp, payload: &TreeDrag, destination: &str) {
+    if payload.rel == destination {
+        // Dropping an item onto itself must not produce an error toast.
+        return;
+    }
+    if payload.is_dir
+        && !destination.is_empty()
+        && destination.starts_with(&format!("{}/", payload.rel))
+    {
+        app.show_toast(
+            ToastKind::Warning,
+            "Não é possível mover uma pasta para dentro dela mesma",
+            None,
+        );
+        return;
+    }
+    app.move_item(&payload.rel, destination);
+}
+
+/// Empty strip after the last tree row, used to move an item back to the vault
+/// root. It only paints while a tree payload is being dragged.
+fn root_drop_zone(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), TREE_ROW_HEIGHT),
+        Sense::hover(),
+    );
+    let dragging = egui::DragAndDrop::has_payload_of_type::<TreeDrag>(ui.ctx());
+    let hover = resp.dnd_hover_payload::<TreeDrag>().is_some();
+    if dragging {
+        let fill = if hover {
+            Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 36)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let rounding = Rounding::same(6.0);
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect.shrink(4.0), rounding, fill);
+        }
+        ui.painter().rect_stroke(
+            rect.shrink(4.0),
+            rounding,
+            Stroke::new(
+                if hover { 1.5_f32 } else { 1.0_f32 },
+                if hover { p.accent } else { p.border_soft },
+            ),
+        );
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Mover para a raiz do vault",
+            theme::font(theme::font_size::CAPTION, theme::proportional()),
+            if hover { p.accent_text } else { p.muted },
+        );
+    }
+    if let Some(payload) = resp.dnd_release_payload::<TreeDrag>() {
+        apply_tree_drop(app, &payload, "");
+    }
+}
+
 struct TreeRowArgs<'a> {
     ui: &'a mut Ui,
+    rel: &'a str,
     depth: usize,
     name: &'a str,
     is_dir: bool,
@@ -579,6 +672,7 @@ fn short_to_fit(text: &str, available: f32) -> String {
 fn tree_row(args: TreeRowArgs<'_>) -> egui::Response {
     let TreeRowArgs {
         ui,
+        rel,
         depth,
         name,
         is_dir,
@@ -590,8 +684,13 @@ fn tree_row(args: TreeRowArgs<'_>) -> egui::Response {
     } = args;
     let height = 32.0;
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+    resp.dnd_set_drag_payload(TreeDrag {
+        rel: rel.to_string(),
+        is_dir,
+    });
 
+    let drop_hover = is_dir && resp.dnd_hover_payload::<TreeDrag>().is_some();
     let fill = if active {
         p.active
     } else if resp.hovered() {
@@ -607,6 +706,12 @@ fn tree_row(args: TreeRowArgs<'_>) -> egui::Response {
     };
     if fill != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect.shrink(4.0), rounding, fill);
+    }
+    if drop_hover {
+        let fill = Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 40);
+        ui.painter().rect_filled(rect.shrink(3.0), rounding, fill);
+        ui.painter()
+            .rect_stroke(rect.shrink(3.0), rounding, Stroke::new(1.5_f32, p.accent));
     }
     if focused {
         ui.painter()
@@ -1132,19 +1237,34 @@ fn tasks_panel(app: &mut NexusApp, ui: &mut Ui) {
 // ------------------------------------------------------------------ context menu
 
 pub fn context_menu(app: &mut NexusApp, ctx: &Context) {
-    let Some((rel, is_dir)) = app.context_menu.clone() else {
+    let Some(state) = app.context_menu.clone() else {
         return;
     };
     let p = app.palette.clone();
-    let Some(pos) = ctx.pointer_latest_pos() else {
-        app.context_menu = None;
-        return;
-    };
-    let mut keep = true;
+    let rel = state.rel.clone();
+    let is_dir = state.is_dir;
     let mut acted = false;
-    egui::Area::new(Id::new("nexus_context_menu"))
-        .fixed_pos(pos)
+    let mut close = false;
+
+    // The menu size is only an estimate (the Area also constrains itself), but
+    // it is enough to keep the whole menu on screen when it opens near an edge.
+    let items = if is_dir { 2.0_f32 } else { 5.0_f32 };
+    let menu_w = 212.0_f32;
+    let menu_h = 24.0 + items * 34.0 + (items + 1.0) * 8.0 + 9.0;
+    let screen = ctx.screen_rect();
+    let min_x = screen.left() + 6.0;
+    let min_y = screen.top() + 6.0;
+    let max_x = (screen.right() - menu_w - 6.0).max(min_x);
+    let max_y = (screen.bottom() - menu_h - 6.0).max(min_y);
+    let anchor = egui::pos2(
+        state.anchor.x.clamp(min_x, max_x),
+        state.anchor.y.clamp(min_y, max_y),
+    );
+
+    let area = egui::Area::new(Id::new("nexus_context_menu"))
+        .fixed_pos(anchor)
         .order(Order::Foreground)
+        .constrain(true)
         .show(ctx, |ui| {
             Frame::none()
                 .fill(p.card)
@@ -1158,7 +1278,9 @@ pub fn context_menu(app: &mut NexusApp, ctx: &Context) {
                 })
                 .inner_margin(Margin::same(6.0))
                 .show(ui, |ui| {
-                    ui.set_min_width(200.0);
+                    // Fixed content width: an Area starts with the whole screen
+                    // available, and a min-width alone lets items stretch to it.
+                    ui.set_width(200.0);
                     // First group: primary actions
                     if menu_item(ui, &p, Icon::Pencil, "Renomear", "").clicked() {
                         app.dialog = Some(Dialog::Rename {
@@ -1206,15 +1328,25 @@ pub fn context_menu(app: &mut NexusApp, ctx: &Context) {
                         });
                         acted = true;
                     }
-                    if ui.input(|i| i.pointer.any_click()) && !ui.ui_contains_pointer() {
-                        keep = false;
-                    }
-                    if ui.input(|i| i.key_pressed(Key::Escape)) {
-                        keep = false;
-                    }
                 });
         });
-    if acted || !keep {
+
+    // A click only closes the menu when it started after the opening frame and
+    // landed outside the menu. The click that opened it is seen again in the
+    // same frame, which is why comparing against `opened_at` is required.
+    let inside = ctx
+        .pointer_latest_pos()
+        .map(|pos| area.response.rect.contains(pos))
+        .unwrap_or(false);
+    let now = ctx.input(|i| i.time);
+    let clicked = ctx.input(|i| i.pointer.any_click());
+    if clicked && !inside && now > state.opened_at {
+        close = true;
+    }
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        close = true;
+    }
+    if acted || close {
         app.context_menu = None;
     }
 }

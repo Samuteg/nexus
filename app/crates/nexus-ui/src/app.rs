@@ -3,7 +3,7 @@ use crate::application::editor::session::{ConflictContext, EditSession};
 use crate::application::editor::sync::detect_conflicts;
 use crate::application::use_cases::{ConflictResolver, ResolutionChoice};
 use crate::theme::{self, Palette};
-use egui::Context;
+use egui::{Context, Pos2};
 use nexus_core::markdown;
 use nexus_storage::index::{self, Backlink, Index, IndexMsg, IndexWithSqlite, SearchHit};
 use nexus_storage::save_queue::{SaveJob, SaveOutcome, SaveWorker};
@@ -77,6 +77,18 @@ pub enum ToastKind {
     Success,
     Warning,
     Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContextMenuState {
+    pub rel: String,
+    pub is_dir: bool,
+    /// Screen position where the menu was opened. Stored once, so the menu
+    /// stays anchored instead of following the pointer every frame.
+    pub anchor: Pos2,
+    /// Input time of the opening frame. A click seen at this exact time is the
+    /// click that opened the menu, so it must not close it immediately.
+    pub opened_at: f64,
 }
 
 pub struct Toast {
@@ -346,7 +358,7 @@ pub struct NexusApp {
     pub history: Vec<String>,
     pub history_pos: usize,
     pub textures: HashMap<String, egui::TextureHandle>,
-    pub context_menu: Option<(String, bool)>,
+    pub context_menu: Option<ContextMenuState>,
     pub tasks: Vec<TaskItem>,
     pub tasks_stamp: Option<Instant>,
     pub tasks_show_done: bool,
