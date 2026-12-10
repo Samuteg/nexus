@@ -700,6 +700,7 @@ fn rail_toggle(
 fn far_rail(app: &mut NexusApp, ui: &mut Ui) {
     let mut action: Option<Command> = None;
     let mut open_palette = false;
+    let mut assistant_unavailable = false;
     {
         let p = &app.palette;
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
@@ -717,7 +718,9 @@ fn far_rail(app: &mut NexusApp, ui: &mut Ui) {
             {
                 action = Some(Command::DailyNote);
             }
-            widgets::ghost_icon_button(ui, Icon::Sparkle, p, "Assistente");
+            if widgets::ghost_icon_button(ui, Icon::Sparkle, p, "Assistente").clicked() {
+                assistant_unavailable = true;
+            }
             let note_settings_active =
                 app.right_open && app.sidebar == Sidebar::Connections && !app.graph_open;
             let was_right_open = app.right_open;
@@ -759,6 +762,13 @@ fn far_rail(app: &mut NexusApp, ui: &mut Ui) {
         app.palette_open = true;
         app.palette_query.clear();
         app.palette_sel = 0;
+    }
+    if assistant_unavailable {
+        app.show_toast(
+            ToastKind::Info,
+            "Assistente ainda não disponível",
+            Some("A IA do NEXUS ainda não foi implementada; nenhuma nota foi enviada.".into()),
+        );
     }
     if let Some(command) = action {
         app.run_command(command);

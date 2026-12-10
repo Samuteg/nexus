@@ -4,7 +4,6 @@
 //! are transient UI state: they are never written to the vault or settings.
 
 use crate::app::NexusApp;
-use crate::icons::Icon;
 use crate::theme::{self, Palette};
 use crate::ui::widgets;
 use egui::{
@@ -458,8 +457,6 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
         if widgets::ghost_button(ui, "Filtros", &p, false).clicked() {
             state.clear_filters();
         }
-        ui.add_space(6.0);
-        widgets::icon_button(ui, Icon::More, 15.0, p.muted, "Mais opções do grafo");
     });
     canvas(ui, &p, &mut state, &visible, &mut open_note);
 

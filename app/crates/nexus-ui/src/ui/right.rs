@@ -50,10 +50,6 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                         theme::font(theme::font_size::SMALL, theme::semibold()),
                         p.accent_text,
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        widgets::ghost_icon_button(ui, Icon::More, p, "Mais opções");
-                        widgets::ghost_icon_button(ui, Icon::Plus, p, "Nova conexão");
-                    });
                 });
                 ui.add_space(10.0);
 
