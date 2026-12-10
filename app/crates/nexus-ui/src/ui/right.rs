@@ -2,12 +2,34 @@ use crate::app::{Command, Dialog, NexusApp};
 use crate::icons::{self, Icon};
 use crate::theme::{self, font_size};
 use crate::ui::widgets;
-use egui::{Align, Frame, Layout, Margin, RichText, Rounding, Stroke, Ui};
+use egui::{Align, Frame, Id, Layout, Margin, RichText, Rounding, Stroke, Ui};
+use nexus_core::markdown;
 
 enum Action {
     Open(String),
     ToggleGraph,
-    CreateLink { target: String, from: String },
+    CreateLink {
+        target: String,
+        from: String,
+    },
+    EditProperty {
+        rel: String,
+        key: String,
+        value: String,
+    },
+}
+
+/// Edit state for the properties section, kept in egui memory so it survives
+/// tab switches without adding fields to `NexusApp`.
+#[derive(Clone, Default)]
+struct PropsState {
+    /// Key of the property currently being edited, if any.
+    editing: Option<String>,
+    /// Draft value for the property being edited.
+    draft: String,
+    new_key: String,
+    new_value: String,
+    error: Option<String>,
 }
 
 /// Right panel: note properties, backlinks, outgoing links (with "create" for
@@ -68,6 +90,175 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                     return;
                 };
 
+                ui.add_space(8.0);
+
+                // ------------------------------------------------------------
+                // Propriedades do frontmatter, lidas e editadas direto no
+                // texto vivo da nota (mesmo com edições não salvas).
+                let props_id = Id::new(("nexus_right_props", tab_rel));
+                let mut props_state = ui
+                    .ctx()
+                    .data_mut(|d| d.get_temp::<PropsState>(props_id).unwrap_or_default());
+                let (props, _) =
+                    markdown::parse_frontmatter(&view.tabs[tab_idx].session.working_text);
+
+                widgets::section_label(ui, "Propriedades", p);
+                ui.add_space(4.0);
+
+                if props.is_empty() && props_state.editing.is_none() {
+                    ui.label(
+                        RichText::new("Nenhuma propriedade ainda")
+                            .font(theme::font(font_size::CAPTION, theme::proportional()))
+                            .color(p.faint),
+                    );
+                    ui.add_space(4.0);
+                }
+                for (key, value) in &props {
+                    let editing = props_state.editing.as_deref() == Some(key.as_str());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if editing {
+                            let field_id = Id::new(("nexus_right_prop_value", tab_rel, key));
+                            let field = ui.add(
+                                egui::TextEdit::singleline(&mut props_state.draft)
+                                    .id(field_id)
+                                    .desired_width(ui.available_width() - 68.0)
+                                    .hint_text("valor"),
+                            );
+                            let mut commit =
+                                field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let mut cancel =
+                                field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                            if widgets::icon_button(
+                                ui,
+                                Icon::Check,
+                                11.0,
+                                p.accent,
+                                "Salvar  Enter",
+                            )
+                            .clicked()
+                            {
+                                commit = true;
+                            }
+                            if widgets::icon_button(ui, Icon::Close, 11.0, p.muted, "Cancelar  Esc")
+                                .clicked()
+                            {
+                                cancel = true;
+                            }
+                            if commit {
+                                let value = props_state.draft.trim().to_string();
+                                if markdown::is_valid_value(&value) {
+                                    action = Some(Action::EditProperty {
+                                        rel: tab_rel.to_string(),
+                                        key: key.clone(),
+                                        value,
+                                    });
+                                    props_state.editing = None;
+                                    props_state.draft.clear();
+                                    props_state.error = None;
+                                } else {
+                                    props_state.error = Some(
+                                        "Valor inválido: não pode conter quebras de linha".into(),
+                                    );
+                                }
+                            }
+                            if cancel {
+                                props_state.editing = None;
+                                props_state.draft.clear();
+                                props_state.error = None;
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(key.as_str())
+                                    .font(theme::font(font_size::BUTTON, theme::semibold()))
+                                    .color(p.strong),
+                            );
+                            ui.label(
+                                RichText::new(value.as_str())
+                                    .font(theme::font(font_size::BUTTON, theme::proportional()))
+                                    .color(p.muted),
+                            );
+                            if widgets::icon_button(ui, Icon::Pencil, 11.0, p.muted, "Editar")
+                                .clicked()
+                            {
+                                props_state.editing = Some(key.clone());
+                                props_state.draft = value.clone();
+                                props_state.error = None;
+                                ui.memory_mut(|m| {
+                                    m.request_focus(Id::new((
+                                        "nexus_right_prop_value",
+                                        tab_rel,
+                                        key,
+                                    )))
+                                });
+                            }
+                        }
+                    });
+                    ui.add_space(2.0);
+                }
+
+                // Nova propriedade: chave + valor + botão de adição.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let key_id = Id::new(("nexus_right_prop_new_key", tab_rel));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut props_state.new_key)
+                            .id(key_id)
+                            .desired_width(90.0)
+                            .hint_text("nova chave"),
+                    );
+                    let value_id = Id::new(("nexus_right_prop_new_value", tab_rel));
+                    let value_field = ui.add(
+                        egui::TextEdit::singleline(&mut props_state.new_value)
+                            .id(value_id)
+                            .desired_width((ui.available_width() - 40.0).max(60.0))
+                            .hint_text("valor"),
+                    );
+                    let mut add = widgets::icon_button(
+                        ui,
+                        Icon::Plus,
+                        11.0,
+                        p.accent,
+                        "Adicionar propriedade",
+                    )
+                    .clicked();
+                    if value_field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        add = true;
+                    }
+                    if add {
+                        let key = props_state.new_key.trim().to_string();
+                        let value = props_state.new_value.trim().to_string();
+                        if !markdown::is_valid_key(&key) {
+                            props_state.error =
+                                Some("Chave inválida: não pode ser vazia nem conter “:”".into());
+                        } else if !markdown::is_valid_value(&value) {
+                            props_state.error =
+                                Some("Valor inválido: não pode conter quebras de linha".into());
+                        } else if props.iter().any(|(k, _)| k == &key) {
+                            props_state.error =
+                                Some("Já existe uma propriedade com essa chave".into());
+                        } else {
+                            action = Some(Action::EditProperty {
+                                rel: tab_rel.to_string(),
+                                key,
+                                value,
+                            });
+                            props_state.new_key.clear();
+                            props_state.new_value.clear();
+                            props_state.error = None;
+                        }
+                    }
+                });
+                if let Some(err) = props_state.error.clone() {
+                    ui.label(
+                        RichText::new(err)
+                            .font(theme::font(font_size::CAPTION, theme::proportional()))
+                            .color(p.danger),
+                    );
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(props_id, props_state));
+                ui.add_space(10.0);
+                widgets::divider(ui, p);
                 ui.add_space(8.0);
 
                 // ------------------------------------------------------------
@@ -386,6 +577,9 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
         Some(Action::Open(rel)) => app.open_note(&rel),
         Some(Action::CreateLink { target, from }) => {
             app.dialog = Some(Dialog::Link { target, from });
+        }
+        Some(Action::EditProperty { rel, key, value }) => {
+            app.edit_frontmatter_property(&rel, &key, &value)
         }
         None => {}
     }

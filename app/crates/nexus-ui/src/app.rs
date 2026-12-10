@@ -2248,6 +2248,43 @@ impl NexusApp {
         self.tasks.clear();
     }
 
+    /// Edits one frontmatter property from the right panel. Invalid keys or
+    /// values surface as an error toast; valid edits behave like any other
+    /// edit: applied to the working text, marked changed and saved.
+    pub fn edit_frontmatter_property(&mut self, rel: &str, key: &str, value: &str) {
+        let open = self.tabs.iter().position(|t| t.rel == rel);
+        let base = if let Some(idx) = open {
+            self.tabs[idx].session.working_text.clone()
+        } else {
+            let Some(vault) = self.vault.as_ref() else {
+                return;
+            };
+            let Ok(content) = vault.load(rel) else {
+                return;
+            };
+            content
+        };
+        let Some(updated) = markdown::set_frontmatter_property(&base, key, value) else {
+            self.show_toast(ToastKind::Error, "Propriedade inválida", None);
+            return;
+        };
+        if updated == base {
+            return;
+        }
+        if let Some(idx) = open {
+            // Keep dirty edits intact: this is just another edit to the note.
+            self.tabs[idx].session.apply_edit(updated);
+            self.mark_changed(idx);
+            self.save_tab(idx, false);
+        } else {
+            let expected_mtime = self
+                .vault
+                .as_ref()
+                .and_then(|v| settings::mtime_of(&v.root.join(rel)));
+            self.submit_external_save(rel, updated, expected_mtime);
+        }
+    }
+
     // ---------------------------------------------------------------- commands
 
     pub fn run_command(&mut self, command: Command) {
@@ -2791,6 +2828,49 @@ mod tests {
             app.index.is_some(),
             "índice deve ser carregado a partir do snapshot"
         );
+    }
+
+    #[test]
+    fn edit_frontmatter_property_edits_saves_and_rejects_invalid_input() {
+        let (mut app, dir) = app_with_note("props-edit", "---\nstatus: ativo\n---\ncorpo\n");
+        app.edit_frontmatter_property("nota.md", "status", "pausa");
+        assert_eq!(
+            app.tabs[0].session.working_text,
+            "---\nstatus: pausa\n---\ncorpo\n"
+        );
+        assert!(app.tabs[0].dirty(), "a edição deve deixar a nota suja");
+
+        // Adding a new key also works.
+        app.edit_frontmatter_property("nota.md", "prazo", "2026-01-01");
+        assert_eq!(
+            app.tabs[0].session.working_text,
+            "---\nstatus: pausa\nprazo: 2026-01-01\n---\ncorpo\n"
+        );
+
+        // Invalid keys or values are refused with an error toast.
+        app.edit_frontmatter_property("nota.md", "a:b", "x");
+        app.edit_frontmatter_property("nota.md", "chave", "uma\nsegunda");
+        assert!(
+            !app.tabs[0].session.working_text.contains("a:b"),
+            "entrada inválida não deve ser aplicada"
+        );
+        assert!(
+            matches!(
+                app.toast,
+                Some(crate::app::Toast {
+                    kind: ToastKind::Error,
+                    ..
+                })
+            ),
+            "entrada inválida deve avisar com um toast de erro"
+        );
+
+        wait_for_saves(&mut app);
+        assert_eq!(
+            fs::read_to_string(dir.join("nota.md")).unwrap(),
+            "---\nstatus: pausa\nprazo: 2026-01-01\n---\ncorpo\n"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

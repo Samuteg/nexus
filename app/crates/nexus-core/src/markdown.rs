@@ -105,15 +105,7 @@ pub fn parse_frontmatter(content: &str) -> (Vec<(String, String)>, usize) {
             if key.is_empty() {
                 continue;
             }
-            let mut value = value.trim().to_string();
-            if value.starts_with('[') && value.ends_with(']') {
-                value = value[1..value.len() - 1]
-                    .split(',')
-                    .map(|v| v.trim().trim_matches('"').trim_matches('\''))
-                    .filter(|v| !v.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-            }
+            let value = normalize_prop_value(value);
             if value.is_empty() {
                 current_list = Some(props.len());
             } else {
@@ -123,6 +115,178 @@ pub fn parse_frontmatter(content: &str) -> (Vec<(String, String)>, usize) {
         }
     }
     (props, end)
+}
+
+/// The parsed value of a `key: value` line: YAML-style `[a, b]` lists are
+/// flattened into `a, b` so comparisons and edits see the same text.
+fn normalize_prop_value(value: &str) -> String {
+    let value = value.trim();
+    if value.starts_with('[') && value.ends_with(']') {
+        value[1..value.len() - 1]
+            .split(',')
+            .map(|v| v.trim().trim_matches('"').trim_matches('\''))
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        value.to_string()
+    }
+}
+
+/// A frontmatter key must be non-empty and free of characters that would
+/// break the `key: value` line structure.
+pub fn is_valid_key(key: &str) -> bool {
+    !key.trim().is_empty() && !key.contains([':', '\r', '\n'])
+}
+
+/// A frontmatter value must fit on a single line.
+pub fn is_valid_value(value: &str) -> bool {
+    !value.contains(['\r', '\n'])
+}
+
+/// Writes `props` as the note's frontmatter, editing only the lines that
+/// changed: untouched property lines keep their original bytes (indentation,
+/// quoting, list style) and the rest of the document is spliced in
+/// byte-for-byte. A note without frontmatter gains a new block at the top;
+/// clearing every property removes the block.
+pub fn replace_frontmatter(content: &str, props: &[(String, String)]) -> String {
+    let newline = if content.split('\n').next().unwrap_or("").ends_with('\r') {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let Some((start, end)) = frontmatter_bounds(content) else {
+        if props.is_empty() {
+            return content.to_string();
+        }
+        let mut out = String::from("---");
+        out.push_str(newline);
+        for (key, value) in props {
+            out.push_str(key);
+            out.push_str(": ");
+            out.push_str(value);
+            out.push_str(newline);
+        }
+        out.push_str("---");
+        out.push_str(newline);
+        out.push_str(content);
+        return out;
+    };
+
+    // Everything after the closing fence, byte-for-byte.
+    let tail = &content[end..];
+    let fence_end = tail.find('\n').map(|i| i + 1).unwrap_or(tail.len());
+    // The closing fence may end the file without a newline; keep it that way.
+    let fence_terminator = tail[..fence_end]
+        .trim_start_matches(' ')
+        .trim_start_matches('-');
+    let body = &tail[fence_end..];
+    if props.is_empty() {
+        return body.to_string();
+    }
+
+    // Group the existing block lines by property: a `key:` line with an empty
+    // value continues into the `- item` lines that follow, mirroring
+    // `parse_frontmatter`. Unrecognised lines (no colon) are ignored, as
+    // there is nothing to match them against.
+    struct Group {
+        key: String,
+        value: String,
+        lines: Vec<String>,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut open_list: Option<usize> = None;
+    for line in content[start..end].split('\n') {
+        let clean = line.trim_end_matches('\r');
+        if clean.trim() == "---" {
+            continue;
+        }
+        if clean.trim_start().starts_with("- ") {
+            if let Some(item) = open_list.and_then(|i| groups.get_mut(i)) {
+                if !item.value.is_empty() {
+                    item.value.push_str(", ");
+                }
+                item.value.push_str(clean.trim_start()[2..].trim());
+                item.lines.push(line.to_string());
+            }
+            continue;
+        }
+        if let Some((key, value)) = clean.split_once(':') {
+            let key = key.trim().to_string();
+            if key.is_empty() {
+                continue;
+            }
+            let value = normalize_prop_value(value);
+            open_list = if value.is_empty() {
+                Some(groups.len())
+            } else {
+                None
+            };
+            groups.push(Group {
+                key,
+                value,
+                lines: vec![line.to_string()],
+            });
+        }
+    }
+
+    // Rebuild the block in `props` order, reusing the original line bytes
+    // whenever a property is untouched.
+    let mut out = String::from("---");
+    out.push_str(newline);
+    let mut used = vec![false; groups.len()];
+    for (key, value) in props {
+        match groups
+            .iter()
+            .enumerate()
+            .find(|(i, g)| !used[*i] && &g.key == key)
+            .map(|(i, _)| i)
+        {
+            Some(i) => {
+                used[i] = true;
+                let group = &groups[i];
+                if &group.value == value {
+                    for line in &group.lines {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                } else {
+                    // Rewrite the line, keeping the original `key:` prefix.
+                    let raw = &group.lines[0];
+                    let colon = raw.find(':').map(|i| i + 1).unwrap_or(0);
+                    out.push_str(&raw[..colon]);
+                    out.push(' ');
+                    out.push_str(value);
+                    out.push_str(newline);
+                }
+            }
+            None => {
+                out.push_str(key);
+                out.push_str(": ");
+                out.push_str(value);
+                out.push_str(newline);
+            }
+        }
+    }
+    out.push_str("---");
+    out.push_str(fence_terminator);
+    out.push_str(body);
+    out
+}
+
+/// Validates and writes one frontmatter property, returning the updated text
+/// or `None` when the key or value is not allowed. An existing key has its
+/// value replaced in place; a new key is appended at the end of the block.
+pub fn set_frontmatter_property(content: &str, key: &str, value: &str) -> Option<String> {
+    if !is_valid_key(key) || !is_valid_value(value) {
+        return None;
+    }
+    let (mut props, _) = parse_frontmatter(content);
+    match props.iter_mut().find(|(k, _)| k == key) {
+        Some(slot) => slot.1 = value.to_string(),
+        None => props.push((key.to_string(), value.to_string())),
+    }
+    Some(replace_frontmatter(content, &props))
 }
 
 pub fn parse_meta(content: &str) -> ParsedMeta {
@@ -1706,5 +1870,128 @@ mod tests {
         assert!(highlight_ranges(text)
             .iter()
             .all(|span| span.kind != HighlightKind::Italic));
+    }
+
+    #[test]
+    fn frontmatter_key_and_value_validation() {
+        assert!(is_valid_key("status"));
+        assert!(is_valid_key("data de término"));
+        assert!(!is_valid_key(""));
+        assert!(!is_valid_key("   "));
+        assert!(!is_valid_key("a:b"));
+        assert!(!is_valid_key("a\nb"));
+        assert!(!is_valid_key("a\rb"));
+
+        assert!(is_valid_value("pode conter: dois pontos"));
+        assert!(is_valid_value(""));
+        assert!(!is_valid_value("uma\nsegunda"));
+        assert!(!is_valid_value("uma\r\nsegunda"));
+    }
+
+    #[test]
+    fn replace_frontmatter_edits_only_the_changed_line() {
+        let note = "---\ntags: [a, b]\nstatus: ativo\n---\n# Título\n\ncorpo\n";
+        let updated = replace_frontmatter(
+            note,
+            &[
+                ("tags".to_string(), "a, b".to_string()),
+                ("status".to_string(), "arquivado".to_string()),
+            ],
+        );
+        assert_eq!(
+            updated,
+            "---\ntags: [a, b]\nstatus: arquivado\n---\n# Título\n\ncorpo\n"
+        );
+    }
+
+    #[test]
+    fn replace_frontmatter_keeps_list_formatting_of_untouched_properties() {
+        let note = "---\ntags:\n  - a\n  - b\nstatus: ativo\n---\ncorpo\n";
+        let updated = set_frontmatter_property(note, "status", "pausa").unwrap();
+        assert_eq!(
+            updated,
+            "---\ntags:\n  - a\n  - b\nstatus: pausa\n---\ncorpo\n"
+        );
+    }
+
+    #[test]
+    fn replace_frontmatter_adds_and_removes_properties() {
+        let note = "---\nstatus: ativo\n---\ncorpo\n";
+        let added = replace_frontmatter(
+            note,
+            &[
+                ("status".to_string(), "ativo".to_string()),
+                ("prazo".to_string(), "2026-01-01".to_string()),
+            ],
+        );
+        assert_eq!(added, "---\nstatus: ativo\nprazo: 2026-01-01\n---\ncorpo\n");
+        let removed = replace_frontmatter(&added, &[("status".to_string(), "ativo".to_string())]);
+        assert_eq!(removed, "---\nstatus: ativo\n---\ncorpo\n");
+    }
+
+    #[test]
+    fn replace_frontmatter_creates_a_block_when_there_is_none() {
+        let updated =
+            replace_frontmatter("corpo\n", &[("status".to_string(), "ativo".to_string())]);
+        assert_eq!(updated, "---\nstatus: ativo\n---\ncorpo\n");
+        // Sem propriedades pedidas, o texto permanece igual.
+        assert_eq!(replace_frontmatter("corpo\n", &[]), "corpo\n");
+    }
+
+    #[test]
+    fn replace_frontmatter_clearing_properties_removes_the_block() {
+        let note = "---\nstatus: ativo\n---\ncorpo\n";
+        assert_eq!(replace_frontmatter(note, &[]), "corpo\n");
+    }
+
+    #[test]
+    fn replace_frontmatter_preserves_crlf_documents() {
+        let note = "---\r\nstatus: ativo\r\n---\r\ncorpo\r\n";
+        let updated = set_frontmatter_property(note, "status", "pausa").unwrap();
+        assert_eq!(updated, "---\r\nstatus: pausa\r\n---\r\ncorpo\r\n");
+        let created = set_frontmatter_property("corpo\r\n", "novo", "1").unwrap();
+        assert_eq!(created, "---\r\nnovo: 1\r\n---\r\ncorpo\r\n");
+    }
+
+    #[test]
+    fn replace_frontmatter_handles_unterminated_frontmatter() {
+        let note = "---\nstatus: ativo\n---";
+        let updated = set_frontmatter_property(note, "status", "pausa").unwrap();
+        assert_eq!(updated, "---\nstatus: pausa\n---");
+    }
+
+    #[test]
+    fn set_frontmatter_property_replaces_in_place_and_appends() {
+        let note = "---\nstatus: ativo\n---\ncorpo\n";
+        let replaced = set_frontmatter_property(note, "status", "pausa").unwrap();
+        assert_eq!(replaced, "---\nstatus: pausa\n---\ncorpo\n");
+        let appended = set_frontmatter_property(&replaced, "prazo", "2026-01-01").unwrap();
+        assert_eq!(
+            appended,
+            "---\nstatus: pausa\nprazo: 2026-01-01\n---\ncorpo\n"
+        );
+    }
+
+    #[test]
+    fn set_frontmatter_property_rejects_invalid_keys_and_values() {
+        let note = "---\nstatus: ativo\n---\ncorpo\n";
+        assert_eq!(set_frontmatter_property(note, "", "x"), None);
+        assert_eq!(set_frontmatter_property(note, "   ", "x"), None);
+        assert_eq!(set_frontmatter_property(note, "a:b", "x"), None);
+        assert_eq!(set_frontmatter_property(note, "a\nb", "x"), None);
+        assert_eq!(
+            set_frontmatter_property(note, "chave", "uma\nsegunda"),
+            None
+        );
+        assert_eq!(
+            set_frontmatter_property(note, "chave", "uma\r\nsegunda"),
+            None
+        );
+    }
+
+    #[test]
+    fn set_frontmatter_property_creates_frontmatter_when_missing() {
+        let updated = set_frontmatter_property("corpo\n", "status", "novo").unwrap();
+        assert_eq!(updated, "---\nstatus: novo\n---\ncorpo\n");
     }
 }
