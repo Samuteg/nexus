@@ -243,6 +243,8 @@ pub enum Dialog {
         rel: String,
         is_dir: bool,
     },
+    /// Vault recycle bin: list, restore and permanently delete trashed items.
+    TrashBin,
     Move {
         rel: String,
         is_dir: bool,
@@ -1394,6 +1396,29 @@ impl NexusApp {
                 );
                 self.remember_workspace();
             }
+            Err(err) => self.show_toast(ToastKind::Error, "Não foi possível excluir", Some(err)),
+        }
+    }
+
+    /// Restore one bin item through the vault API, then report where it landed.
+    pub fn restore_trash_item(&mut self, trash_name: &str) {
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        match vault.restore_trash(trash_name) {
+            Ok(rel) => self.show_toast(ToastKind::Success, "Item restaurado", Some(rel)),
+            Err(err) => self.show_toast(ToastKind::Error, "Não foi possível restaurar", Some(err)),
+        }
+    }
+
+    /// Permanently delete one bin item. The caller is responsible for the
+    /// two-step confirmation in the dialog.
+    pub fn purge_trash_item(&mut self, trash_name: &str) {
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        match vault.purge_trash(trash_name) {
+            Ok(()) => self.show_toast(ToastKind::Success, "Item excluído permanentemente", None),
             Err(err) => self.show_toast(ToastKind::Error, "Não foi possível excluir", Some(err)),
         }
     }
@@ -3273,9 +3298,10 @@ mod tests {
         let trash_entry = trash_dir
             .read_dir()
             .expect("lixeira deve existir")
-            .next()
-            .expect("deve haver um arquivo na lixeira")
-            .unwrap();
+            .filter_map(|entry| entry.ok())
+            // `index.json` stores trash metadata, not a trashed item.
+            .find(|entry| entry.file_name().to_string_lossy() != "index.json")
+            .expect("deve haver um arquivo na lixeira");
         assert_eq!(
             fs::read_to_string(trash_entry.path()).unwrap(),
             "conteúdo",

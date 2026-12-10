@@ -1,10 +1,32 @@
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const APP_FOLDER: &str = ".nexus";
+
+/// One item in the vault recycle bin, as the UI lists it.
+#[derive(Clone, Debug)]
+pub struct TrashEntry {
+    /// File name inside `.nexus/trash` (usually `{stamp}-{basename}`).
+    pub trash_name: String,
+    /// Vault-relative path it came from, when the side index knows it.
+    pub original_rel: Option<String>,
+    /// When the item was trashed, from the side index or the `{stamp}-` prefix.
+    pub trashed_at: Option<SystemTime>,
+    pub is_dir: bool,
+}
+
+/// Side index entry stored in `.nexus/trash/index.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TrashMeta {
+    original_rel: String,
+    trashed_at: u64,
+}
+
+type TrashIndex = BTreeMap<String, TrashMeta>;
 
 #[derive(Clone, Debug)]
 pub struct NoteMeta {
@@ -151,6 +173,27 @@ fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         }
     }
     candidate
+}
+
+/// `{stamp}-{basename}` -> stamp seconds, when the prefix is numeric.
+fn trash_stamp(trash_name: &str) -> Option<u64> {
+    match trash_name.split_once('-') {
+        Some((stamp, rest))
+            if !stamp.is_empty()
+                && !rest.is_empty()
+                && stamp.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            stamp.parse().ok()
+        }
+        _ => None,
+    }
+}
+
+/// Name without the leading `{stamp}-`, for legacy items or missing metadata.
+fn trash_basename(trash_name: &str) -> String {
+    trash_stamp(trash_name)
+        .and_then(|_| trash_name.split_once('-').map(|(_, rest)| rest.to_string()))
+        .unwrap_or_else(|| trash_name.to_string())
 }
 
 impl Vault {
@@ -338,11 +381,184 @@ impl Vault {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "item".to_string());
+        let original_rel = self.rel_of(&path).unwrap_or_else(|| rel.to_string());
         let target = unique_path(&trash, &format!("{stamp}-{name}"), "");
         fs::rename(&path, &target)
             .map_err(|e| format!("não foi possível mover para a lixeira: {e}"))?;
+        // Metadata is best effort: an unwritable side index must never make a
+        // deletion fail, and a corrupt one is simply ignored on read.
+        if let Some(trash_name) = target.file_name() {
+            let mut index = self.load_trash_index();
+            index.insert(
+                trash_name.to_string_lossy().to_string(),
+                TrashMeta {
+                    original_rel,
+                    trashed_at: stamp,
+                },
+            );
+            self.save_trash_index(&index);
+        }
         self.rescan();
         Ok(target.to_string_lossy().to_string())
+    }
+
+    /// Side index path under `.nexus/trash`.
+    fn trash_index_path(&self) -> PathBuf {
+        self.trash_dir().join("index.json")
+    }
+
+    fn trash_dir(&self) -> PathBuf {
+        self.root.join(APP_FOLDER).join("trash")
+    }
+
+    /// Missing or corrupt index reads as empty: the bin still works without it.
+    fn load_trash_index(&self) -> TrashIndex {
+        let mut index = TrashIndex::new();
+        if let Ok(text) = fs::read_to_string(self.trash_index_path()) {
+            if let Ok(parsed) = serde_json::from_str::<TrashIndex>(&text) {
+                index = parsed;
+            }
+        }
+        index
+    }
+
+    /// Write the side index, swallowing failures on purpose.
+    fn save_trash_index(&self, index: &TrashIndex) {
+        let path = self.trash_index_path();
+        if let Some(parent) = path.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return;
+            }
+        }
+        if let Ok(json) = serde_json::to_string_pretty(index) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    /// Resolve a bin item name to a path that stays directly inside the bin.
+    fn trash_path(&self, trash_name: &str) -> Result<PathBuf, String> {
+        if trash_name.is_empty()
+            || trash_name == "."
+            || trash_name == ".."
+            || trash_name == "index.json"
+            || trash_name.contains('/')
+            || trash_name.contains('\\')
+        {
+            return Err("nome de item da lixeira inválido".to_string());
+        }
+        let dir = self.trash_dir();
+        let path = dir.join(trash_name);
+        if path.parent() != Some(dir.as_path()) {
+            return Err("caminho fora da lixeira".to_string());
+        }
+        Ok(path)
+    }
+
+    /// Items in the bin, newest first. A missing folder is an empty bin.
+    pub fn trash_entries(&self) -> Result<Vec<TrashEntry>, String> {
+        let dir = self.trash_dir();
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let index = self.load_trash_index();
+        let read =
+            fs::read_dir(&dir).map_err(|e| format!("não foi possível ler a lixeira: {e}"))?;
+        let mut entries = Vec::new();
+        for item in read {
+            let item = match item {
+                Ok(item) => item,
+                Err(_) => continue,
+            };
+            let trash_name = item.file_name().to_string_lossy().to_string();
+            if trash_name == "index.json" {
+                continue;
+            }
+            let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let meta = index.get(&trash_name);
+            let parsed_stamp = trash_stamp(&trash_name);
+            let trashed_at = meta
+                .map(|m| UNIX_EPOCH + Duration::from_secs(m.trashed_at))
+                .or_else(|| parsed_stamp.map(|secs| UNIX_EPOCH + Duration::from_secs(secs)));
+            entries.push(TrashEntry {
+                trash_name,
+                original_rel: meta.map(|m| m.original_rel.clone()),
+                trashed_at,
+                is_dir,
+            });
+        }
+        entries.sort_by(|a, b| match (a.trashed_at, b.trashed_at) {
+            (Some(a_at), Some(b_at)) => b_at.cmp(&a_at),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.trash_name.cmp(&b.trash_name),
+        });
+        Ok(entries)
+    }
+
+    /// Restore a bin item, returning the vault-relative path it landed on.
+    pub fn restore_trash(&mut self, trash_name: &str) -> Result<String, String> {
+        let path = self.trash_path(trash_name)?;
+        if !path.exists() {
+            return Err("o item não está mais na lixeira".to_string());
+        }
+        let index = self.load_trash_index();
+        let original_rel = index
+            .get(trash_name)
+            .map(|m| m.original_rel.clone())
+            .unwrap_or_else(|| trash_basename(trash_name));
+        let normalized = normalize_rel(&original_rel)
+            .filter(|rel| !rel.is_empty())
+            .ok_or_else(|| "caminho original inválido".to_string())?;
+        let dest = safe_join(&self.root, &normalized)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("não foi possível recriar a pasta: {e}"))?;
+        }
+        let file_name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| normalized.clone());
+        // Never overwrite an existing file: reuse the same suffix rule as moves.
+        let target = if dest.exists() {
+            let stem = Path::new(&file_name)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| file_name.clone());
+            let ext = Path::new(&file_name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_string())
+                .unwrap_or_default();
+            unique_path(dest.parent().unwrap_or(&self.root), &stem, &ext)
+        } else {
+            dest
+        };
+        fs::rename(&path, &target)
+            .map_err(|e| format!("não foi possível restaurar o item: {e}"))?;
+        let mut index = self.load_trash_index();
+        if index.remove(trash_name).is_some() {
+            self.save_trash_index(&index);
+        }
+        self.rescan();
+        self.rel_of(&target)
+            .ok_or_else(|| "caminho de destino inválido".to_string())
+    }
+
+    /// Delete a bin item for good.
+    pub fn purge_trash(&mut self, trash_name: &str) -> Result<(), String> {
+        let path = self.trash_path(trash_name)?;
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|_| "o item não está mais na lixeira".to_string())?;
+        if meta.is_dir() {
+            fs::remove_dir_all(&path)
+                .map_err(|e| format!("não foi possível excluir a pasta: {e}"))?;
+        } else {
+            fs::remove_file(&path).map_err(|e| format!("não foi possível excluir o item: {e}"))?;
+        }
+        let mut index = self.load_trash_index();
+        if index.remove(trash_name).is_some() {
+            self.save_trash_index(&index);
+        }
+        Ok(())
     }
 
     pub fn resolve_link(&self, target: &str, from_rel: &str) -> Option<String> {
@@ -656,6 +872,136 @@ mod tests {
         vault.trash(&dup).unwrap();
         assert!(!dir.join("Outra nota 1.md").exists());
         assert!(dir.join(".nexus/trash").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn trash_roundtrip_restores_note_to_original_folder() {
+        let dir = temp_vault("trash-note");
+        fs::create_dir_all(dir.join("Pasta")).unwrap();
+        fs::write(dir.join("Pasta/nota.md"), "conteúdo original").unwrap();
+        let mut vault = Vault::open(dir.clone()).unwrap();
+
+        vault.trash("Pasta/nota.md").unwrap();
+        let entries = vault.trash_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].original_rel.as_deref(), Some("Pasta/nota.md"));
+        assert!(!entries[0].is_dir);
+        assert!(entries[0].trashed_at.is_some());
+
+        let restored = vault.restore_trash(&entries[0].trash_name).unwrap();
+        assert_eq!(restored, "Pasta/nota.md");
+        assert_eq!(
+            fs::read_to_string(dir.join("Pasta/nota.md")).unwrap(),
+            "conteúdo original"
+        );
+        assert!(vault.trash_entries().unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn trash_roundtrip_restores_folder_with_contents() {
+        let dir = temp_vault("trash-dir");
+        fs::create_dir_all(dir.join("Pasta/sub")).unwrap();
+        fs::write(dir.join("Pasta/sub/nota.md"), "dentro").unwrap();
+        let mut vault = Vault::open(dir.clone()).unwrap();
+
+        vault.trash("Pasta").unwrap();
+        let entries = vault.trash_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].original_rel.as_deref(), Some("Pasta"));
+        assert!(entries[0].is_dir);
+
+        let restored = vault.restore_trash(&entries[0].trash_name).unwrap();
+        assert_eq!(restored, "Pasta");
+        assert_eq!(
+            fs::read_to_string(dir.join("Pasta/sub/nota.md")).unwrap(),
+            "dentro"
+        );
+        assert!(vault.trash_entries().unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn purge_removes_files_folders_and_listing_entries() {
+        let dir = temp_vault("trash-purge");
+        fs::write(dir.join("nota.md"), "nota").unwrap();
+        fs::create_dir_all(dir.join("Pasta")).unwrap();
+        fs::write(dir.join("Pasta/arquivo.md"), "x").unwrap();
+        let mut vault = Vault::open(dir.clone()).unwrap();
+
+        vault.trash("nota.md").unwrap();
+        vault.trash("Pasta").unwrap();
+        assert_eq!(vault.trash_entries().unwrap().len(), 2);
+
+        let note = vault
+            .trash_entries()
+            .unwrap()
+            .into_iter()
+            .find(|e| !e.is_dir)
+            .unwrap();
+        vault.purge_trash(&note.trash_name).unwrap();
+        let folder = vault
+            .trash_entries()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.is_dir)
+            .unwrap();
+        vault.purge_trash(&folder.trash_name).unwrap();
+
+        assert!(vault.trash_entries().unwrap().is_empty());
+        assert!(!dir.join("nota.md").exists());
+        assert!(!dir.join("Pasta").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_trash_never_overwrites_an_existing_file() {
+        let dir = temp_vault("trash-collision");
+        fs::write(dir.join("nota.md"), "antigo").unwrap();
+        let mut vault = Vault::open(dir.clone()).unwrap();
+
+        vault.trash("nota.md").unwrap();
+        fs::write(dir.join("nota.md"), "novo").unwrap();
+        let trash_name = vault.trash_entries().unwrap()[0].trash_name.clone();
+
+        let restored = vault.restore_trash(&trash_name).unwrap();
+        assert_eq!(restored, "nota 1.md");
+        assert_eq!(fs::read_to_string(dir.join("nota.md")).unwrap(), "novo");
+        assert_eq!(fs::read_to_string(dir.join("nota 1.md")).unwrap(), "antigo");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_trash_item_without_metadata_restores_to_vault_root() {
+        let dir = temp_vault("trash-legacy");
+        fs::create_dir_all(dir.join(".nexus/trash")).unwrap();
+        fs::write(dir.join(".nexus/trash/1700000000-nota.md"), "legado").unwrap();
+        let mut vault = Vault::open(dir.clone()).unwrap();
+
+        let entries = vault.trash_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].trash_name, "1700000000-nota.md");
+        assert!(entries[0].original_rel.is_none());
+        assert!(entries[0].trashed_at.is_some());
+
+        let restored = vault.restore_trash(&entries[0].trash_name).unwrap();
+        assert_eq!(restored, "nota.md");
+        assert_eq!(fs::read_to_string(dir.join("nota.md")).unwrap(), "legado");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn trash_api_rejects_traversal_names() {
+        let dir = temp_vault("trash-traversal");
+        fs::create_dir_all(dir.join(".nexus/trash")).unwrap();
+        let mut vault = Vault::open(dir.clone()).unwrap();
+
+        assert!(vault.restore_trash("../nota.md").is_err());
+        assert!(vault.restore_trash("pasta/nota.md").is_err());
+        assert!(vault.restore_trash("..").is_err());
+        assert!(vault.purge_trash("../nota.md").is_err());
+        assert!(vault.purge_trash("index.json").is_err());
         let _ = fs::remove_dir_all(dir);
     }
 

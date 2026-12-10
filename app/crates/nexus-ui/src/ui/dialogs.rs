@@ -1,8 +1,10 @@
 use crate::app::{Dialog, NexusApp, ToastKind};
+use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::ui::widgets;
-use egui::{Align2, Key, RichText, Ui, Vec2};
+use egui::{Align, Align2, Key, Layout, RichText, Ui, Vec2};
 use nexus_storage::vault;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Modal dialogs. The dialog state lives in `app.dialog`; every frame we take a
 /// copy, render, and write the (possibly edited) value back, so typed text is
@@ -157,6 +159,79 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
                     });
                     if !done {
                         app.dialog = Some(Dialog::Trash { rel, is_dir });
+                    }
+                }
+                Dialog::TrashBin => {
+                    ui.set_min_width(520.0);
+                    ui.label(
+                        RichText::new("Lixeira do vault")
+                            .font(theme::font(16.0, theme::semibold()))
+                            .color(p.strong),
+                    );
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("Os itens ficam em .nexus/trash até restaurar ou excluir.")
+                            .font(theme::font(11.5, theme::proportional()))
+                            .color(p.muted),
+                    );
+                    ui.add_space(10.0);
+
+                    let pending_id = egui::Id::new("nexus_trash_pending_purge");
+                    // A fresh dialog must never inherit a half-confirmed purge
+                    // left behind by an Escape on a previous visit.
+                    if focus_field {
+                        ui.ctx().data_mut(|d| d.remove_temp::<String>(pending_id));
+                    }
+                    let mut pending: Option<String> = ui.ctx().data(|d| d.get_temp(pending_id));
+
+                    let entries = app
+                        .vault
+                        .as_ref()
+                        .map(|v| v.trash_entries())
+                        .unwrap_or_else(|| Ok(Vec::new()));
+                    match entries {
+                        Ok(entries) if entries.is_empty() => {
+                            widgets::empty_state(
+                                ui,
+                                Icon::Trash,
+                                "Lixeira vazia",
+                                "Itens excluídos aparecem aqui até serem restaurados ou apagados.",
+                                None,
+                                &p,
+                            );
+                        }
+                        Ok(entries) => {
+                            if pending
+                                .as_deref()
+                                .is_some_and(|name| !entries.iter().any(|e| e.trash_name == name))
+                            {
+                                pending = None;
+                            }
+                            egui::ScrollArea::vertical()
+                                .max_height(320.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for entry in &entries {
+                                        trash_row(ui, &p, entry, &mut pending, app);
+                                    }
+                                });
+                        }
+                        Err(err) => {
+                            widgets::error_label(ui, &err, &p);
+                        }
+                    }
+
+                    ui.ctx().data_mut(|d| match &pending {
+                        Some(name) => d.insert_temp(pending_id, name.clone()),
+                        None => {
+                            d.remove_temp::<String>(pending_id);
+                        }
+                    });
+
+                    ui.add_space(12.0);
+                    if widgets::ghost_button(ui, "Fechar", &p, false).clicked() {
+                        ui.ctx().data_mut(|d| d.remove_temp::<String>(pending_id));
+                        app.dialog = None;
                     }
                 }
                 Dialog::Move {
@@ -346,4 +421,98 @@ fn display_dir(dir: &str) -> String {
     } else {
         dir.to_string()
     }
+}
+
+/// One bin row: icon, original name/path/date, and its two actions. Purging
+/// needs a second click on the same row, so a single click never deletes.
+fn trash_row(
+    ui: &mut Ui,
+    p: &Palette,
+    entry: &vault::TrashEntry,
+    pending: &mut Option<String>,
+    app: &mut NexusApp,
+) {
+    ui.horizontal(|ui| {
+        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
+        icons::paint_at(
+            ui.painter(),
+            icon_rect.center(),
+            14.0,
+            if entry.is_dir {
+                Icon::Folder
+            } else {
+                Icon::File
+            },
+            p.muted,
+        );
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(trash_display_name(entry))
+                    .font(theme::font(12.5, theme::medium()))
+                    .color(p.strong),
+            );
+            let path = entry
+                .original_rel
+                .as_deref()
+                .unwrap_or("local original desconhecido");
+            ui.label(
+                RichText::new(path)
+                    .font(theme::font(10.5, theme::proportional()))
+                    .color(p.muted),
+            );
+            if let Some(when) = entry.trashed_at.and_then(format_trash_time) {
+                ui.label(
+                    RichText::new(when)
+                        .font(theme::font(10.5, theme::proportional()))
+                        .color(p.faint),
+                );
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if pending.as_deref() == Some(entry.trash_name.as_str()) {
+                if widgets::ghost_button(ui, "Cancelar", p, false).clicked() {
+                    *pending = None;
+                }
+                if widgets::danger_button(ui, "Confirmar", p).clicked() {
+                    app.purge_trash_item(&entry.trash_name);
+                    *pending = None;
+                }
+                ui.label(
+                    RichText::new("Excluir permanentemente?")
+                        .font(theme::font(10.5, theme::proportional()))
+                        .color(p.danger),
+                );
+            } else {
+                if widgets::danger_button(ui, "Excluir permanentemente", p).clicked() {
+                    *pending = Some(entry.trash_name.clone());
+                }
+                if widgets::ghost_button(ui, "Restaurar", p, false).clicked() {
+                    app.restore_trash_item(&entry.trash_name);
+                    *pending = None;
+                }
+            }
+        });
+    });
+    widgets::divider(ui, p);
+}
+
+fn trash_display_name(entry: &vault::TrashEntry) -> String {
+    if let Some(rel) = &entry.original_rel {
+        return rel.rsplit('/').next().unwrap_or(rel).to_string();
+    }
+    match entry.trash_name.split_once('-') {
+        Some((stamp, rest))
+            if !stamp.is_empty()
+                && !rest.is_empty()
+                && stamp.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            rest.to_string()
+        }
+        _ => entry.trash_name.clone(),
+    }
+}
+
+fn format_trash_time(at: SystemTime) -> Option<String> {
+    let secs = at.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(nexus_core::clock::timestamp(secs))
 }

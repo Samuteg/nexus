@@ -18,7 +18,7 @@ const TASK_ROWS_ID: &str = "nexus.sidebar.task_rows.v1";
 /// vertical item spacing on top of this to get the row pitch.
 const TREE_ROW_HEIGHT: f32 = 32.0;
 
-const FOOTER_HEIGHT: f32 = 80.0;
+const FOOTER_HEIGHT: f32 = 100.0;
 
 pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     match app.sidebar {
@@ -357,6 +357,23 @@ fn sidebar_footer(app: &mut NexusApp, ui: &mut Ui) {
         .clicked()
     {
         app.open_browser(BrowserMode::Open);
+    }
+    if app.vault.is_some()
+        && ui
+            .add(
+                egui::Label::new(
+                    RichText::new("Lixeira do vault…")
+                        .font(theme::font(
+                            theme::font_size::CAPTION,
+                            theme::proportional(),
+                        ))
+                        .color(p.accent_text),
+                )
+                .sense(Sense::click()),
+            )
+            .clicked()
+    {
+        app.dialog = Some(Dialog::TrashBin);
     }
 }
 
