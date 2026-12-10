@@ -89,6 +89,7 @@ const COMMANDS: &[(Command, &str, &str)] = &[
         "Mostrar/ocultar painel direito",
         "Ctrl+\\",
     ),
+    (Command::ToggleGraph, "Abrir grafo", "Ctrl+G"),
     (Command::Settings, "Configurações", "Ctrl+,"),
     (Command::Home, "Voltar à tela inicial", ""),
 ];

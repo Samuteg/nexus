@@ -182,7 +182,7 @@ fn settings_general(app: &mut NexusApp, ui: &mut Ui, p: &Palette) {
         );
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Versão 0.1.0 — Fase 1 (MVP)")
+            RichText::new("Versão 0.1.0 — Linux desktop, local-first")
                 .font(theme::font(11.0, theme::proportional()))
                 .color(p.faint),
         );

@@ -1423,6 +1423,12 @@ impl NexusApp {
         if name.is_empty() {
             return;
         }
+        // Dropping an item onto its own folder is a silent no-op. Without this
+        // guard the collision loop below would create `nota 1.md` beside the
+        // untouched original.
+        if source.parent() == Some(dest_dir.as_path()) || dest_dir.join(&name) == source {
+            return;
+        }
         let mut target = dest_dir.join(&name);
         let mut n = 1;
         while target.exists() {
@@ -3077,6 +3083,36 @@ mod tests {
 
         // Deve criar "Destino/nota 1.md"
         assert!(dir.join("Destino/nota 1.md").exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn move_item_to_same_folder_is_a_no_op() {
+        let (mut app, dir) = app_with_note("move-same-dir", "conteúdo");
+        with_index(&mut app, &dir);
+        app.create_folder("", "Destino");
+
+        let rel = app.tabs[0].rel.clone();
+        app.move_item(&rel, "Destino");
+        assert!(dir.join("Destino/nota.md").exists());
+
+        // Soltar a nota de volta na própria pasta não deve criar "nota 1.md".
+        app.toast = None;
+        let moved_rel = app.tabs[0].rel.clone();
+        app.move_item(&moved_rel, "Destino");
+
+        assert!(dir.join("Destino/nota.md").exists(), "arquivo intacto");
+        assert!(
+            !dir.join("Destino/nota 1.md").exists(),
+            "sem cópia com sufixo na mesma pasta"
+        );
+        assert_eq!(app.tabs[0].rel, moved_rel, "aba inalterada");
+        assert!(
+            app.index.as_ref().unwrap().get(&moved_rel).is_some(),
+            "índice inalterado"
+        );
+        assert!(app.toast.is_none(), "no-op não mostra toast");
 
         let _ = fs::remove_dir_all(dir);
     }

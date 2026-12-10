@@ -1230,6 +1230,16 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
 
 // ------------------------------------------------------------------ reader
 
+/// Disk date for the reader header, as `DD/MM/YYYY`. `None` when the index has
+/// no wall-clock mtime, so the UI never invents a date.
+fn disk_date(mtime: std::time::SystemTime) -> Option<String> {
+    let secs = mtime.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    nexus_core::clock::timestamp(secs)
+        .split(' ')
+        .next()
+        .map(str::to_string)
+}
+
 fn reader_view(
     app: &mut NexusApp,
     ui: &mut Ui,
@@ -1252,6 +1262,14 @@ fn reader_view(
         .and_then(|index| index.get(rel))
         .map(|note| note.tags.clone())
         .unwrap_or_default();
+    // Disk mtime comes from the same index entry. Without it there is no
+    // honest date to show, so the metadata row simply omits the label.
+    let updated_on: Option<String> = app
+        .index
+        .as_ref()
+        .and_then(|index| index.get(rel))
+        .and_then(|note| note.mtime)
+        .and_then(disk_date);
     let mut tag_action: Option<String> = None;
     let alignments = app.reader_cache.alignments().to_vec();
     let highlight_line = {
@@ -1301,18 +1319,29 @@ fn reader_view(
                             tag_action = Some(tag.clone());
                         }
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("atualizado hoje")
-                                .font(theme::font(theme::font_size::SMALL, theme::proportional()))
-                                .color(p.muted),
-                        );
-                        ui.add_space(4.0);
-                        let (clock, clock_resp) =
-                            ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                        icons::paint_at(ui.painter(), clock.center(), 11.0, Icon::Clock, p.faint);
-                        clock_resp.on_hover_text("Data da última alteração no disco");
-                    });
+                    if let Some(date) = &updated_on {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(date.clone())
+                                    .font(theme::font(
+                                        theme::font_size::SMALL,
+                                        theme::proportional(),
+                                    ))
+                                    .color(p.muted),
+                            );
+                            ui.add_space(4.0);
+                            let (clock, clock_resp) =
+                                ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                            icons::paint_at(
+                                ui.painter(),
+                                clock.center(),
+                                11.0,
+                                Icon::Clock,
+                                p.faint,
+                            );
+                            clock_resp.on_hover_text("Data da última alteração no disco");
+                        });
+                    }
                 });
                 ui.add_space(4.0);
             }
@@ -2064,10 +2093,11 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        char_index_of_line, char_range_of_line, correct_char_map, find_matches, gutter_rows,
-        line_of_char_index, resolve_in, wrap_selection,
+        char_index_of_line, char_range_of_line, correct_char_map, disk_date, find_matches,
+        gutter_rows, line_of_char_index, resolve_in, wrap_selection,
     };
     use std::fs;
+    use std::time::{Duration, SystemTime};
 
     fn fixture(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let base = std::env::temp_dir().join(format!("nexus-img-{name}-{}", std::process::id()));
@@ -2206,5 +2236,25 @@ mod tests {
             gutter_rows(&rows, 100.0),
             vec![(1, 100.0, 18.0), (2, 118.0, 18.0), (3, 154.0, 18.0)]
         );
+    }
+
+    #[test]
+    fn disk_date_formats_dd_mm_yyyy() {
+        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let date = disk_date(mtime).expect("mtime válido deve renderizar data");
+        let parts: Vec<&str> = date.split('/').collect();
+        assert_eq!(parts.len(), 3, "data deve ter dia/mês/ano");
+        assert_eq!(parts[0].len(), 2);
+        assert_eq!(parts[1].len(), 2);
+        assert_eq!(parts[2].len(), 4);
+        assert!(parts
+            .iter()
+            .all(|part| part.chars().all(|c| c.is_ascii_digit())));
+    }
+
+    #[test]
+    fn disk_date_omits_pre_epoch_mtime() {
+        let mtime = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
+        assert_eq!(disk_date(mtime), None, "sem data honesta, sem rótulo");
     }
 }
