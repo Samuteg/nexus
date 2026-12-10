@@ -30,6 +30,7 @@ pub enum Sidebar {
     Tags,
     Today,
     Tasks,
+    Outline,
 }
 
 impl Sidebar {
@@ -42,6 +43,7 @@ impl Sidebar {
             Sidebar::Tags => "tags",
             Sidebar::Today => "today",
             Sidebar::Tasks => "tasks",
+            Sidebar::Outline => "outline",
         }
     }
     pub fn from_key(key: &str) -> Self {
@@ -52,6 +54,7 @@ impl Sidebar {
             "tags" => Sidebar::Tags,
             "today" => Sidebar::Today,
             "tasks" => Sidebar::Tasks,
+            "outline" => Sidebar::Outline,
             _ => Sidebar::Connections,
         }
     }
@@ -105,6 +108,9 @@ pub struct Tab {
     pub session: EditSession,
     pub disk_mtime: Option<SystemTime>,
     pub scroll_to_line: Option<usize>,
+    /// Cursor position to navigate to when entering edit mode, or character
+    /// range to select. Used by find bar navigation (Próximo/Anterior).
+    pub match_selection: Option<std::ops::Range<usize>>,
     pub error: Option<String>,
     /// Show a toast once the in-flight save completes (manual saves only).
     pub announce_save: bool,
@@ -215,6 +221,7 @@ impl Tab {
             session: EditSession::new(content),
             disk_mtime: None,
             scroll_to_line: None,
+            match_selection: None,
             error: None,
             announce_save: false,
             counts,
@@ -298,6 +305,7 @@ pub enum Command {
     ToggleSidebar,
     ToggleRight,
     ToggleGraph,
+    ToggleOutline,
     NextTab,
     PrevTab,
 }
@@ -2323,6 +2331,15 @@ impl NexusApp {
             Command::ToggleGraph => {
                 self.graph_open = !self.graph_open;
             }
+            Command::ToggleOutline => {
+                if self.right_open && self.sidebar == Sidebar::Outline {
+                    self.right_open = false;
+                } else {
+                    self.sidebar = Sidebar::Outline;
+                    self.right_open = true;
+                }
+                self.remember_workspace();
+            }
             Command::NextTab => {
                 if !self.tabs.is_empty() {
                     let i = self.active.unwrap_or(0);
@@ -2498,6 +2515,9 @@ impl NexusApp {
             }
             if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::R) {
                 commands.push(Command::Reindex);
+            }
+            if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::O) {
+                commands.push(Command::ToggleOutline);
             }
             if i.consume_key(Modifiers::CTRL, Key::Tab) {
                 commands.push(Command::NextTab);

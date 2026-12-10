@@ -29,6 +29,7 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
         Sidebar::Tags => tags_panel(app, ui),
         Sidebar::Today => today_panel(app, ui),
         Sidebar::Tasks => tasks_panel(app, ui),
+        Sidebar::Outline => outline_panel(app, ui),
     }
 }
 
@@ -1426,6 +1427,134 @@ fn menu_item(ui: &mut Ui, p: &Palette, icon: Icon, label: &str, shortcut: &str) 
     resp
 }
 
+// ------------------------------------------------------------------ outline
+
+/// Truncates text with an ellipsis if it exceeds 80 characters.
+/// Uses character count, not byte count, for Unicode safety.
+fn truncate_heading(text: &str) -> String {
+    if text.chars().count() > 80 {
+        format!("{}…", text.chars().take(77).collect::<String>())
+    } else {
+        text.to_string()
+    }
+}
+
+fn outline_panel(app: &mut NexusApp, ui: &mut Ui) {
+    let p = app.palette.clone();
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            panel_header(app, ui, "Estrutura", &p);
+
+            // No active tab: show empty state
+            let Some(rel) = app.active_tab().map(|t| t.rel.clone()) else {
+                ui.label(
+                    RichText::new("Nenhuma nota aberta")
+                        .font(theme::font(12.0, theme::proportional()))
+                        .color(p.muted),
+                );
+                ui.label(
+                    RichText::new("Abra uma nota para ver seus títulos.")
+                        .font(theme::font(12.0, theme::proportional()))
+                        .color(p.muted),
+                );
+                return;
+            };
+
+            // Get headings from the index
+            let Some(entry) = app.index.as_ref().and_then(|i| i.get(&rel)) else {
+                ui.label(
+                    RichText::new("Nenhuma nota aberta")
+                        .font(theme::font(12.0, theme::proportional()))
+                        .color(p.muted),
+                );
+                ui.label(
+                    RichText::new("Abra uma nota para ver seus títulos.")
+                        .font(theme::font(12.0, theme::proportional()))
+                        .color(p.muted),
+                );
+                return;
+            };
+
+            let headings = &entry.headings;
+
+            if headings.is_empty() {
+                ui.label(
+                    RichText::new("Sem títulos nesta nota.")
+                        .font(theme::font(12.0, theme::proportional()))
+                        .color(p.muted),
+                );
+                return;
+            }
+
+            // Navigate headings with keyboard
+            let nav = widgets::ListNav::new("nexus.sidebar.outline");
+            let (selected, activate) = nav.handle(ui, headings.len());
+            let focused = nav.focused(ui);
+
+            let mut jump_to: Option<usize> = None;
+
+            for (i, heading) in headings.iter().enumerate() {
+                let indent = (heading.level.saturating_sub(1) as f32) * 14.0;
+                let width = ui.available_width() - indent;
+                let width = width.max(0.0);
+                let height = 28.0;
+                let (rect, mut resp) =
+                    ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+
+                let fill = if resp.hovered() {
+                    p.hover
+                } else {
+                    Color32::TRANSPARENT
+                };
+                if fill != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
+                }
+                if focused && i == selected {
+                    widgets::focus_ring(ui, rect, &p);
+                }
+
+                // Font by heading level
+                let (font, color) = match heading.level {
+                    1 => (theme::font(13.0, theme::semibold()), p.strong),
+                    2 => (theme::font(12.5, theme::medium()), p.text),
+                    _ => (theme::font(12.0, theme::proportional()), p.text),
+                };
+
+                // Truncate text with ellipsis if needed (count chars, not bytes for Unicode safety)
+                let text = truncate_heading(&heading.text);
+
+                ui.painter().text(
+                    pos2(rect.left() + indent + 4.0, rect.center().y - 7.0),
+                    Align2::LEFT_CENTER,
+                    &text,
+                    font,
+                    color,
+                );
+
+                // Tooltip on hover with full text
+                let resp_rect = resp.rect;
+                if resp.hovered() && heading.text.chars().count() > 80 {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    resp = resp.on_hover_text(&heading.text);
+                }
+
+                if resp.clicked() || (activate && i == selected) {
+                    nav.select(ui, i);
+                    jump_to = Some(heading.line);
+                }
+
+                if focused && i == selected {
+                    ui.scroll_to_rect(resp_rect, None);
+                }
+            }
+
+            if let Some(line) = jump_to {
+                app.open_note_at(&rel, line);
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1516,5 +1645,34 @@ mod tests {
         assert_ne!(expanded_signature(&a), expanded_signature(&b));
         let a_again: HashSet<String> = ["A".to_string()].into_iter().collect();
         assert_eq!(expanded_signature(&a), expanded_signature(&a_again));
+    }
+
+    #[test]
+    fn truncate_heading_keeps_short_text_unchanged() {
+        let short = "This is a short heading";
+        assert_eq!(truncate_heading(short), short);
+    }
+
+    #[test]
+    fn truncate_heading_truncates_at_77_chars_plus_ellipsis() {
+        // Create a string with exactly 81 characters
+        let long: String = (0..81).map(|_| 'a').collect();
+        let result = truncate_heading(&long);
+        assert!(result.chars().count() == 78); // 77 chars + "…"
+        assert!(result.starts_with(&"aaaaaaa")); // Should start with 'a's
+        assert!(result.ends_with('…'));
+    }
+
+    #[test]
+    fn truncate_heading_handles_multibyte_unicode_safely() {
+        // "café" has 4 chars but 6 bytes in UTF-8
+        // Create a string that's 81 Unicode chars but will have more bytes
+        let long: String = std::iter::repeat("áéíóú").take(17).collect::<String>() + "x"; // 85 chars total
+                                                                                          // This would panic with byte-based slicing
+        let result = truncate_heading(&long);
+        assert!(result.chars().count() <= 78);
+        assert!(result.ends_with('…'));
+        // Ensure result is valid UTF-8
+        result.chars().count(); // Should not panic
     }
 }

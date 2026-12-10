@@ -90,6 +90,11 @@ const COMMANDS: &[(Command, &str, &str)] = &[
         "Ctrl+\\",
     ),
     (Command::ToggleGraph, "Abrir grafo", "Ctrl+G"),
+    (
+        Command::ToggleOutline,
+        "Mostrar estrutura da nota",
+        "Ctrl+Shift+O",
+    ),
     (Command::Settings, "Configurações", "Ctrl+,"),
     (Command::Home, "Voltar à tela inicial", ""),
 ];

@@ -342,12 +342,21 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
     // Ctrl+F inside the note opens the in-note find bar. The global vault
     // search belongs to app.rs; we only consume the key while the editor (or
     // the find field itself) has focus, so the two never fight over it.
-    if ui.memory(|m| m.has_focus(editor_id(&rel)) || m.has_focus(find_id()))
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
-    {
-        ui.ctx()
-            .data_mut(|d| d.get_temp_mut_or_default::<FindState>(find_id()).open = true);
-        ui.memory_mut(|m| m.request_focus(find_id()));
+    // Ctrl+H opens the same bar but focuses the replace field.
+    if ui.memory(|m| m.has_focus(editor_id(&rel)) || m.has_focus(find_id())) {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
+            ui.ctx()
+                .data_mut(|d| d.get_temp_mut_or_default::<FindState>(find_id()).open = true);
+            ui.memory_mut(|m| m.request_focus(find_id()));
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::H)) {
+            ui.ctx().data_mut(|d| {
+                let state = d.get_temp_mut_or_default::<FindState>(find_id());
+                state.open = true;
+            });
+            let replace_id = Id::new(("nexus_find_replace", rel.to_string()));
+            ui.memory_mut(|m| m.request_focus(replace_id));
+        }
     }
 
     let _ = (title, dirty);
@@ -363,7 +372,7 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
             conflict: &conflict,
         },
     );
-    find_bar(app, ui, idx, &rel, &p);
+    find_bar(app, ui, idx, &rel, &p, mode);
     match mode {
         ViewMode::Edit => editor_view(app, ui, idx),
         ViewMode::Read => reader_view(app, ui, idx, &rel, &p, scroll_to),
@@ -712,6 +721,7 @@ struct FindState {
     open: bool,
     query: String,
     case_sensitive: bool,
+    replace: String,
     current: usize,
     /// (text digest, query, case sensitivity) the matches were built for.
     match_key: (u64, String, bool),
@@ -807,7 +817,45 @@ fn cached_completion_items(
     })
 }
 
-fn find_bar(app: &mut NexusApp, ui: &mut Ui, idx: usize, rel: &str, p: &Palette) {
+/// Replaces a single match range with the replacement text.
+/// Range is in character indices (not bytes).
+fn replace_range(text: &str, range: Range<usize>, replacement: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let start = range.start;
+    let end = range.end;
+    if start >= chars.len() || end > chars.len() || start >= end {
+        return text.to_string();
+    }
+    let mut result = String::with_capacity(text.len() + replacement.len());
+    for ch in &chars[..start] {
+        result.push(*ch);
+    }
+    result.push_str(replacement);
+    for ch in &chars[end..] {
+        result.push(*ch);
+    }
+    result
+}
+
+/// Replaces all matches with the replacement text.
+/// Matches are processed in reverse order to preserve valid character indices.
+fn replace_all(text: &str, matches: &[(usize, usize)], replacement: &str) -> String {
+    if matches.is_empty() {
+        return text.to_string();
+    }
+    let mut result = text.to_string();
+    for &(start, end) in matches.iter().rev() {
+        result = replace_range(&result, start..end, replacement);
+    }
+    result
+}
+
+fn find_bar(app: &mut NexusApp, ui: &mut Ui, idx: usize, rel: &str, p: &Palette, mode: ViewMode) {
+    // Find bar only available in Edit mode
+    if mode != ViewMode::Edit {
+        return;
+    }
+
     let id = find_id();
     let digest = digest_of_text(&app.tabs[idx].session.working_text);
     let mut state = ui
@@ -829,29 +877,57 @@ fn find_bar(app: &mut NexusApp, ui: &mut Ui, idx: usize, rel: &str, p: &Palette)
     }
 
     let focused = ui.memory(|m| m.has_focus(id));
-    let shift = ui.input(|i| i.modifiers.shift);
+    let alt = ui.input(|i| i.modifiers.alt);
     let mut step = 0isize;
     let mut close = false;
+    let mut replace_requested = false;
+
+    if focused {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            step = if ui.input(|i| i.modifiers.shift) {
+                -1
+            } else {
+                1
+            };
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            close = true;
+        }
+    }
+
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Buscar:")
                 .font(theme::font(11.5, theme::medium()))
                 .color(p.muted),
         );
+        let find_id = id;
         ui.add(
             egui::TextEdit::singleline(&mut state.query)
-                .id(id)
+                .id(find_id)
                 .desired_width(190.0)
                 .hint_text("texto na nota"),
         );
-        if focused {
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-                step = if shift { -1 } else { 1 };
-            }
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                close = true;
-            }
+
+        // Replace field (only shown when open)
+        ui.label(
+            RichText::new("Substituir:")
+                .font(theme::font(11.5, theme::medium()))
+                .color(p.muted),
+        );
+        let replace_id = Id::new(("nexus_find_replace", rel.to_string()));
+        ui.add(
+            egui::TextEdit::singleline(&mut state.replace)
+                .id(replace_id)
+                .desired_width(150.0)
+                .hint_text("texto para substituir"),
+        );
+
+        // Focus on replace field when Ctrl+H is pressed
+        if focused && alt && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::H)) {
+            ui.memory_mut(|m| m.request_focus(replace_id));
         }
+
         let count = if state.matches.is_empty() {
             "0 resultados".to_string()
         } else {
@@ -870,6 +946,28 @@ fn find_bar(app: &mut NexusApp, ui: &mut Ui, idx: usize, rel: &str, p: &Palette)
         if widgets::icon_button(ui, Icon::ArrowRight, 12.0, p.muted, "Próximo  Enter").clicked() {
             step = 1;
         }
+
+        // Substituir (Replace) button
+        if !state.matches.is_empty() && !state.replace.is_empty() {
+            if widgets::icon_button(ui, Icon::ArrowRight, 12.0, p.positive, "Substituir").clicked()
+            {
+                replace_requested = true;
+            }
+            if ui
+                .add_sized(Vec2::new(80.0, 24.0), egui::Button::new("Substituir tudo"))
+                .clicked()
+            {
+                if let Some(tab) = app.tabs.get_mut(idx) {
+                    tab.session.working_text =
+                        replace_all(&tab.session.working_text, &state.matches, &state.replace);
+                    state.query = String::new();
+                    state.replace = String::new();
+                    state.matches.clear();
+                    app.mark_changed(idx);
+                }
+            }
+        }
+
         if widgets::icon_button(ui, Icon::Close, 12.0, p.muted, "Fechar busca").clicked() {
             close = true;
         }
@@ -878,10 +976,24 @@ fn find_bar(app: &mut NexusApp, ui: &mut Ui, idx: usize, rel: &str, p: &Palette)
     if step != 0 && !state.matches.is_empty() {
         let len = state.matches.len() as isize;
         state.current = ((state.current as isize + step).rem_euclid(len)) as usize;
-        let (start, _) = state.matches[state.current];
+        let (start, end) = state.matches[state.current];
+        app.tabs[idx].match_selection = Some(start..end);
         let line = line_of_char_index(&app.tabs[idx].session.working_text, start);
         app.tabs[idx].scroll_to_line = Some(line);
     }
+
+    // Handle single replace
+    if replace_requested && !state.matches.is_empty() {
+        if let Some(tab) = app.tabs.get_mut(idx) {
+            let (start, end) = state.matches[state.current];
+            tab.session.working_text =
+                replace_range(&tab.session.working_text, start..end, &state.replace);
+            app.mark_changed(idx);
+        }
+        state.current = 0;
+        state.matches = Vec::new();
+    }
+
     if close {
         state.open = false;
         ui.memory_mut(|m| m.request_focus(editor_id(rel)));
@@ -894,6 +1006,7 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
         return;
     };
     let scroll_to = app.tabs.get(idx).and_then(|t| t.scroll_to_line);
+    let match_selection = app.tabs.get_mut(idx).and_then(|t| t.match_selection.take());
     let editor_font = theme::font((app.settings.font_size - 1.0).max(12.0), theme::mono());
     let palette = app.palette.clone();
 
@@ -1027,7 +1140,7 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
                         .layouter(&mut layouter)
                         .show(ui);
 
-                    // Apply a caret set by a formatting shortcut, a completion
+                    // Apply a caret set by a formatting shortcut, a completion, a find match,
                     // or by scroll_to_line (in that priority order).
                     let override_range = formatting_selection
                         .clone()
@@ -1036,6 +1149,14 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
                                 egui::text::CCursor::new(range.start),
                                 egui::text::CCursor::new(range.end),
                             )
+                        })
+                        .or_else(|| {
+                            match_selection.map(|range| {
+                                egui::text::CCursorRange::two(
+                                    egui::text::CCursor::new(range.start),
+                                    egui::text::CCursor::new(range.end),
+                                )
+                            })
                         })
                         .or_else(|| {
                             pending_cursor
@@ -2094,7 +2215,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 mod tests {
     use super::{
         char_index_of_line, char_range_of_line, correct_char_map, disk_date, find_matches,
-        gutter_rows, line_of_char_index, resolve_in, wrap_selection,
+        gutter_rows, line_of_char_index, replace_all, replace_range, resolve_in, wrap_selection,
     };
     use std::fs;
     use std::time::{Duration, SystemTime};
@@ -2256,5 +2377,62 @@ mod tests {
     fn disk_date_omits_pre_epoch_mtime() {
         let mtime = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
         assert_eq!(disk_date(mtime), None, "sem data honesta, sem rótulo");
+    }
+
+    #[test]
+    fn replace_range_substitutes_correct_range() {
+        let text = "hello world";
+        assert_eq!(replace_range(text, 0..5, "hi"), "hi world");
+        assert_eq!(replace_range(text, 6..11, "there"), "hello there");
+    }
+
+    #[test]
+    fn replace_range_handles_empty_replacement() {
+        let text = "hello world";
+        assert_eq!(replace_range(text, 0..5, ""), " world");
+        assert_eq!(replace_range(text, 6..11, ""), "hello ");
+    }
+
+    #[test]
+    fn replace_range_handles_accented_characters() {
+        let text = "áé íó";
+        assert_eq!(replace_range(text, 0..3, "xy"), "xyíó");
+    }
+
+    #[test]
+    fn replace_all_replaces_multiple_matches() {
+        let text = "cat bat cat";
+        let matches = vec![(0, 3), (4, 7), (8, 11)];
+        assert_eq!(replace_all(text, &matches, "dog"), "dog dog dog");
+    }
+
+    #[test]
+    fn replace_all_preserves_order_with_reversal() {
+        // Process in reverse order to maintain correct indices
+        let text = "a b c d";
+        // Replace "a" (0..1), "b" (2..3), "c" (4..5), "d" (6..7)
+        let matches = vec![(0, 1), (2, 3), (4, 5), (6, 7)];
+        assert_eq!(replace_all(text, &matches, "X"), "X X X X");
+    }
+
+    #[test]
+    fn replace_all_handles_empty_matches() {
+        let text = "hello world";
+        assert_eq!(replace_all(text, &[], "replacement"), "hello world");
+    }
+
+    #[test]
+    fn replace_all_handles_empty_replacement() {
+        let text = "hello world";
+        let matches = vec![(0, 5)];
+        assert_eq!(replace_all(text, &matches, ""), " world");
+    }
+
+    #[test]
+    fn replace_all_handles_accented_characters() {
+        let text = "café café";
+        // Matches for "café" at positions 0..4 and 5..9
+        let matches = vec![(0, 4), (5, 9)];
+        assert_eq!(replace_all(text, &matches, "xí"), "xí xí");
     }
 }
