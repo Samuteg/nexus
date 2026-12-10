@@ -1659,7 +1659,7 @@ mod tests {
         let long: String = (0..81).map(|_| 'a').collect();
         let result = truncate_heading(&long);
         assert!(result.chars().count() == 78); // 77 chars + "…"
-        assert!(result.starts_with(&"aaaaaaa")); // Should start with 'a's
+        assert!(result.starts_with("aaaaaaa")); // Should start with 'a's
         assert!(result.ends_with('…'));
     }
 
@@ -1667,8 +1667,8 @@ mod tests {
     fn truncate_heading_handles_multibyte_unicode_safely() {
         // "café" has 4 chars but 6 bytes in UTF-8
         // Create a string that's 81 Unicode chars but will have more bytes
-        let long: String = std::iter::repeat("áéíóú").take(17).collect::<String>() + "x"; // 85 chars total
-                                                                                          // This would panic with byte-based slicing
+        let long: String = "áéíóú".repeat(17) + "x"; // 85 chars total
+                                                     // This would panic with byte-based slicing
         let result = truncate_heading(&long);
         assert!(result.chars().count() <= 78);
         assert!(result.ends_with('…'));
