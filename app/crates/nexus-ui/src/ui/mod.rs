@@ -694,8 +694,9 @@ fn rail_toggle(
     }
 }
 
-/// Slim utility strip on the right edge. Mirrors the reference shell: note,
-/// panels, search, filters, calendar, settings, apps and assistant.
+/// Slim utility strip on the right edge, top to bottom: files, vault search,
+/// daily note, assistant, active-note settings and command palette. Settings
+/// owns the very bottom in its own bottom-up group, after flexible empty space.
 fn far_rail(app: &mut NexusApp, ui: &mut Ui) {
     let mut action: Option<Command> = None;
     let mut open_palette = false;
@@ -703,38 +704,52 @@ fn far_rail(app: &mut NexusApp, ui: &mut Ui) {
         let p = &app.palette;
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
             ui.add_space(4.0);
-            rail_toggle(ui, p, Icon::File, "Nota ativa", !app.graph_open, || {
-                app.graph_open = false
+            rail_toggle(ui, p, Icon::Files, "Arquivos", app.left_open, || {
+                action = Some(Command::ToggleSidebar);
             });
             ui.add_space(2.0);
-            if widgets::ghost_icon_button(ui, Icon::PanelRight, p, "Painel de conexões  Ctrl+\\")
-                .clicked()
-            {
-                app.sidebar = Sidebar::Connections;
-                action = Some(Command::ToggleRight);
-            }
             if widgets::ghost_icon_button(ui, Icon::Search, p, "Buscar no vault  Ctrl+F").clicked()
             {
                 action = Some(Command::Search);
             }
-            if widgets::ghost_icon_button(ui, Icon::Sliders, p, "Grafo e filtros  Ctrl+G").clicked()
+            if widgets::ghost_icon_button(ui, Icon::Calendar, p, "Nota de hoje  Ctrl+Shift+D")
+                .clicked()
             {
-                action = Some(Command::ToggleGraph);
-            }
-            if widgets::ghost_icon_button(ui, Icon::Calendar, p, "Nota de hoje").clicked() {
                 action = Some(Command::DailyNote);
             }
-            if widgets::ghost_icon_button(ui, Icon::Settings, p, "Configurações  Ctrl+,").clicked()
-            {
-                action = Some(Command::Settings);
+            widgets::ghost_icon_button(ui, Icon::Sparkle, p, "Assistente");
+            let note_settings_active =
+                app.right_open && app.sidebar == Sidebar::Connections && !app.graph_open;
+            let was_right_open = app.right_open;
+            rail_toggle(
+                ui,
+                p,
+                Icon::Sliders,
+                "Configurações da nota",
+                note_settings_active,
+                || {
+                    if note_settings_active {
+                        action = Some(Command::ToggleRight);
+                    } else {
+                        app.sidebar = Sidebar::Connections;
+                        app.graph_open = false;
+                        if !was_right_open {
+                            action = Some(Command::ToggleRight);
+                        }
+                    }
+                },
+            );
+            if widgets::ghost_icon_button(ui, Icon::Command, p, "Abrir paleta  Ctrl+P").clicked() {
+                open_palette = true;
             }
+            // bottom_up consumes the remaining height, so Settings stays glued
+            // to the bottom with a flexible gap above it.
             ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                 ui.add_space(4.0);
-                widgets::ghost_icon_button(ui, Icon::Sparkle, p, "Assistente");
-                if widgets::ghost_icon_button(ui, Icon::Command, p, "Abrir paleta  Ctrl+P")
+                if widgets::ghost_icon_button(ui, Icon::Settings, p, "Configurações  Ctrl+,")
                     .clicked()
                 {
-                    open_palette = true;
+                    action = Some(Command::Settings);
                 }
                 ui.add_space(4.0);
             });
