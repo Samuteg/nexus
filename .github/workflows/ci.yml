@@ -19,6 +19,10 @@ jobs:
     name: Gates (fmt, build, test, clippy)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # O workspace cargo fica em app/ (raiz do repo contém o workspace git).
+    defaults:
+      run:
+        working-directory: app
     steps:
       - uses: actions/checkout@v4
 
@@ -43,6 +47,9 @@ jobs:
 
       - name: Cache cargo registry and target (keyed by Cargo.lock)
         uses: Swatinem/rust-cache@v2
+        with:
+          # Workspace cargo em app/ (chaves relativas à raiz do checkout).
+          workspaces: app -> app/target
 
       - name: Format check
         run: cargo fmt --all -- --check
