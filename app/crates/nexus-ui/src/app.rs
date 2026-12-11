@@ -245,6 +245,8 @@ pub enum Dialog {
     NewNote {
         parent: String,
         value: String,
+        /// `None` = empty note; otherwise the rel of the template to expand.
+        template: Option<String>,
     },
     Trash {
         rel: String,
@@ -488,6 +490,9 @@ pub struct NexusApp {
     /// `None` = all projects; otherwise the project name as displayed.
     pub tasks_project: Option<String>,
     pub tasks_due: TaskDueFilter,
+    /// Drafts for the settings text fields; transient, reset on commit.
+    pub daily_folder_draft: String,
+    pub templates_folder_draft: String,
     pub demo_vault: bool,
     pub shot: Option<PathBuf>,
     pub settings_dirty: bool,
@@ -505,6 +510,8 @@ impl NexusApp {
     pub fn new(settings: Settings, shot: Option<PathBuf>) -> Self {
         let palette = Palette::new(settings.theme, settings.accent);
         let sidebar = Sidebar::Connections;
+        let daily_folder_draft = settings.daily_folder.clone();
+        let templates_folder_draft = settings.templates_folder.clone();
         let mut app = Self {
             settings,
             palette,
@@ -554,6 +561,8 @@ impl NexusApp {
             tasks_priority: TaskPriorityFilter::default(),
             tasks_project: None,
             tasks_due: TaskDueFilter::default(),
+            daily_folder_draft,
+            templates_folder_draft,
             demo_vault: false,
             shot,
             settings_dirty: false,
@@ -1346,10 +1355,72 @@ impl NexusApp {
     // ---------------------------------------------------------------- files
 
     pub fn create_note(&mut self, parent: &str, name: &str) {
+        self.create_note_from_template(parent, name, None);
+    }
+
+    /// Templates found inside the configured templates folder, as
+    /// `(rel, label)` pairs. Derived from the notes already loaded by the
+    /// vault (sorted by rel), so no extra disk scan happens; the label is the
+    /// rel minus the templates folder.
+    pub fn discovered_templates(&self) -> Vec<(String, String)> {
+        let Some(vault) = self.vault.as_ref() else {
+            return Vec::new();
+        };
+        let prefix = format!("{}/", self.settings.templates_folder);
+        vault
+            .notes
+            .keys()
+            .filter(|rel| rel.len() > prefix.len() && rel.starts_with(&prefix))
+            .map(|rel| (rel.clone(), rel[prefix.len()..].to_string()))
+            .collect()
+    }
+
+    /// Same flow as [`NexusApp::create_note`], but seeded from a template.
+    /// Placeholders are expanded with the *requested* name, even when a name
+    /// collision ends up numbered on disk. A template that vanished between
+    /// opening the dialog and confirming shows an error and creates nothing.
+    pub fn create_note_from_template(&mut self, parent: &str, name: &str, template: Option<&str>) {
+        let content = match template {
+            None => String::new(),
+            Some(template_rel) => {
+                let Some(vault) = self.vault.as_ref() else {
+                    return;
+                };
+                match vault.load(template_rel) {
+                    Ok(raw) => {
+                        let trimmed = name.trim();
+                        // Same rule as the vault: drop a single ".md" suffix.
+                        let title = if trimmed.to_lowercase().ends_with(".md") {
+                            &trimmed[..trimmed.len() - 3]
+                        } else {
+                            trimmed
+                        };
+                        let now = SystemTime::now()
+                            .duration_since(SystemTime::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        nexus_core::markdown::expand_template(
+                            &raw,
+                            title,
+                            &today_key(),
+                            &nexus_core::clock::timestamp(now),
+                        )
+                    }
+                    Err(err) => {
+                        self.show_toast(
+                            ToastKind::Error,
+                            "Não foi possível ler o template",
+                            Some(err),
+                        );
+                        return;
+                    }
+                }
+            }
+        };
         let Some(vault) = self.vault.as_mut() else {
             return;
         };
-        match vault.create_note(parent, name) {
+        match vault.create_note_with_content(parent, name, &content) {
             Ok(rel) => {
                 self.expanded.insert(parent.to_string());
                 // Add to index immediately
@@ -1643,10 +1714,18 @@ impl NexusApp {
 
     pub fn open_daily(&mut self) {
         let key = today_key();
+        self.open_daily_on(&key);
+    }
+
+    /// Open (or create) the daily note for the given date key. The folder and
+    /// the seed template come from settings; an existing note is never
+    /// rewritten, even if the template or folder change later.
+    pub fn open_daily_on(&mut self, key: &str) {
         if self.vault.is_none() {
             return;
         }
-        let folder = "Diário";
+        let folder = self.settings.daily_folder.clone();
+        let template = self.settings.daily_template.clone();
         let rel = format!("{folder}/{key}.md");
         let exists = self
             .vault
@@ -1654,9 +1733,39 @@ impl NexusApp {
             .map(|v| v.notes.contains_key(&rel))
             .unwrap_or(false);
         if !exists {
+            let content = match template {
+                Some(template_rel) => {
+                    // A configured template that no longer exists is a loud
+                    // error: never silently fall back to the built-in content,
+                    // and touch nothing on disk.
+                    match self.vault.as_ref().unwrap().load(&template_rel) {
+                        Ok(raw) => {
+                            let now = SystemTime::now()
+                                .duration_since(SystemTime::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            nexus_core::markdown::expand_template(
+                                &raw,
+                                key,
+                                key,
+                                &nexus_core::clock::timestamp(now),
+                            )
+                        }
+                        Err(err) => {
+                            self.show_toast(
+                                ToastKind::Error,
+                                "Template da nota de hoje não encontrado",
+                                Some(err),
+                            );
+                            return;
+                        }
+                    }
+                }
+                None => format!("# {key}\n\n## Hoje\n\n- [ ] \n\n## Notas\n\n\n#diário\n"),
+            };
             if let Some(vault) = self.vault.as_mut() {
-                if !vault.root.join(folder).is_dir() {
-                    if let Err(err) = vault.create_folder("", folder) {
+                if !vault.root.join(&folder).is_dir() {
+                    if let Err(err) = vault.create_folder("", &folder) {
                         self.show_toast(
                             ToastKind::Error,
                             "Não foi possível criar a pasta do diário",
@@ -1666,7 +1775,6 @@ impl NexusApp {
                     }
                 }
             }
-            let content = format!("# {key}\n\n## Hoje\n\n- [ ] \n\n## Notas\n\n\n#diário\n");
             if let Some(vault) = self.vault.as_ref() {
                 if let Err(err) = vault.save(&rel, &content) {
                     self.show_toast(
@@ -1685,7 +1793,7 @@ impl NexusApp {
             }
         }
         self.open_note(&rel);
-        self.expanded.insert(folder.to_string());
+        self.expanded.insert(folder);
     }
 
     pub fn toggle_favorite(&mut self, rel: &str) {
@@ -2416,6 +2524,7 @@ impl NexusApp {
                     self.dialog = Some(Dialog::NewNote {
                         parent: self.selected_dir.clone(),
                         value: String::new(),
+                        template: None,
                     });
                 }
             }
@@ -2770,7 +2879,7 @@ mod tests {
     };
     use crate::application::editor::application::ReaderCache;
     use nexus_storage::settings::Settings;
-    use nexus_storage::vault::recovery_key;
+    use nexus_storage::vault::{recovery_key, today_key};
     use std::fs;
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -2950,6 +3059,7 @@ mod tests {
         app.dialog = Some(Dialog::NewNote {
             parent: String::new(),
             value: String::new(),
+            template: None,
         });
         assert!(app.shortcuts_blocked());
 
@@ -3293,6 +3403,180 @@ mod tests {
     }
 
     // ===== FLUXO 1: CRIAÇÃO DE NOTAS =====
+
+    #[test]
+    fn create_note_from_template_expands_requested_title_even_with_collision() {
+        let (mut app, dir) = app_with_note("template-note", "inicial");
+        with_index(&mut app, &dir);
+        fs::create_dir_all(dir.join("Templates")).unwrap();
+        fs::write(
+            dir.join("Templates/Reunião.md"),
+            "# {{title}}\n\nData: {{date}}\n",
+        )
+        .unwrap();
+        app.vault.as_mut().unwrap().rescan();
+        let today = today_key();
+
+        app.create_note_from_template("", "Reunião", Some("Templates/Reunião.md"));
+        // Collision: "Reunião.md" didn't exist, so this is the first one.
+        let content = fs::read_to_string(dir.join("Reunião.md")).unwrap();
+        assert_eq!(content, format!("# Reunião\n\nData: {today}\n"));
+        assert!(app.index.as_ref().unwrap().get("Reunião.md").is_some());
+        assert_eq!(app.tabs.last().unwrap().rel, "Reunião.md");
+
+        // A second creation collides and is numbered, but {{title}} stays the
+        // name the user asked for.
+        app.create_note_from_template("", "Reunião", Some("Templates/Reunião.md"));
+        let numbered = fs::read_to_string(dir.join("Reunião 1.md")).unwrap();
+        assert_eq!(numbered, format!("# Reunião\n\nData: {today}\n"));
+        assert_eq!(app.tabs.last().unwrap().rel, "Reunião 1.md");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_note_with_vanished_template_creates_nothing() {
+        let (mut app, dir) = app_with_note("template-vanished", "inicial");
+        with_index(&mut app, &dir);
+        let tabs_before = app.tabs.len();
+
+        app.create_note_from_template("", "Nota", Some("Templates/Sumiu.md"));
+
+        assert!(app.toast.is_some());
+        assert_eq!(app.toast.as_ref().unwrap().kind, ToastKind::Error);
+        assert!(!dir.join("Nota.md").exists());
+        assert_eq!(app.tabs.len(), tabs_before);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_note_without_template_keeps_the_empty_file_flow() {
+        let (mut app, dir) = app_with_note("template-none", "inicial");
+        with_index(&mut app, &dir);
+
+        app.create_note_from_template("", "Limpa", None);
+
+        assert_eq!(fs::read_to_string(dir.join("Limpa.md")).unwrap(), "");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn discovered_templates_lists_rels_with_labels_sorted() {
+        let (mut app, dir) = app_with_note("templates-discovery", "inicial");
+        fs::create_dir_all(dir.join("Templates")).unwrap();
+        fs::create_dir_all(dir.join("Templates/Deep")).unwrap();
+        fs::write(dir.join("Templates/B.md"), "b").unwrap();
+        fs::write(dir.join("Templates/Deep/A.md"), "a").unwrap();
+        fs::write(dir.join("Templates/aninhado.md"), "n").unwrap();
+        fs::write(dir.join("Fora.md"), "x").unwrap();
+        // The vault's notes map is only refreshed by rescan; emulate what the
+        // app has loaded by rescanning here.
+        app.vault.as_mut().unwrap().rescan();
+
+        let templates = app.discovered_templates();
+        // Recursive discovery, sorted by rel, labels without the folder.
+        assert_eq!(
+            templates,
+            vec![
+                ("Templates/B.md".to_string(), "B.md".to_string()),
+                ("Templates/Deep/A.md".to_string(), "Deep/A.md".to_string()),
+                (
+                    "Templates/aninhado.md".to_string(),
+                    "aninhado.md".to_string()
+                ),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_daily_on_custom_folder_creates_there_with_builtin_content() {
+        let (mut app, dir) = app_with_note("daily-custom", "inicial");
+        app.settings.daily_folder = "Registro".to_string();
+        app.settings.daily_template = None;
+        let key = "2026-07-04";
+
+        app.open_daily_on(key);
+
+        let path = dir.join("Registro/2026-07-04.md");
+        assert!(path.exists(), "daily deve ser criada na pasta customizada");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# 2026-07-04\n\n## Hoje\n\n- [ ] \n\n## Notas\n\n\n#diário\n"
+        );
+        assert!(app.expanded.contains("Registro"));
+        assert_eq!(app.tabs.last().unwrap().rel, "Registro/2026-07-04.md");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_daily_on_with_template_expands_date_and_title_as_the_day_key() {
+        let (mut app, dir) = app_with_note("daily-template", "inicial");
+        fs::create_dir_all(dir.join("Modelos")).unwrap();
+        fs::write(
+            dir.join("Modelos/dia.md"),
+            "# {{title}}\n\nHoje é {{date}} ({{date}})\n",
+        )
+        .unwrap();
+        app.vault.as_mut().unwrap().rescan();
+        app.settings.daily_folder = "Diário".to_string();
+        app.settings.daily_template = Some("Modelos/dia.md".to_string());
+        let key = "2026-12-25";
+
+        app.open_daily_on(key);
+
+        let path = dir.join("Diário/2026-12-25.md");
+        assert!(path.exists());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# 2026-12-25\n\nHoje é 2026-12-25 (2026-12-25)\n"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_daily_on_with_missing_template_creates_nothing() {
+        let (mut app, dir) = app_with_note("daily-missing-template", "inicial");
+        app.settings.daily_folder = "Registro".to_string();
+        app.settings.daily_template = Some("Templates/Sumiu.md".to_string());
+        let key = "2026-12-25";
+
+        app.open_daily_on(key);
+
+        assert!(app.toast.is_some());
+        assert_eq!(app.toast.as_ref().unwrap().kind, ToastKind::Error);
+        assert!(!dir.join("Registro").exists(), "nenhuma pasta criada");
+        assert!(!dir.join("Registro/2026-12-25.md").exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_daily_on_never_rewrites_an_existing_daily() {
+        let (mut app, dir) = app_with_note("daily-existing", "inicial");
+        let key = "2026-03-10";
+        fs::create_dir_all(dir.join("Diário")).unwrap();
+        fs::write(dir.join("Diário/2026-03-10.md"), "minha anotação do dia").unwrap();
+        app.vault.as_mut().unwrap().rescan();
+        // Template configured (even one that exists) must not touch the note.
+        fs::create_dir_all(dir.join("Templates")).unwrap();
+        fs::write(dir.join("Templates/novo.md"), "# {{title}}\n").unwrap();
+        app.vault.as_mut().unwrap().rescan();
+        app.settings.daily_template = Some("Templates/novo.md".to_string());
+
+        app.open_daily_on(key);
+
+        assert_eq!(
+            fs::read_to_string(dir.join("Diário/2026-03-10.md")).unwrap(),
+            "minha anotação do dia"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn create_note_creates_file_with_content_and_indexes_and_opens_it() {

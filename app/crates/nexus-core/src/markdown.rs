@@ -648,6 +648,17 @@ pub fn parse_task_metadata(body: &str) -> TaskMeta {
     meta
 }
 
+/// Expand note-template placeholders. Every occurrence of `{{date}}` becomes
+/// the local date key, `{{title}}` the requested note name and `{{now}}` the
+/// local date-time label. Unknown placeholders stay untouched, so a template
+/// without any of the three is returned unchanged.
+pub fn expand_template(content: &str, title: &str, date_key: &str, now_label: &str) -> String {
+    content
+        .replace("{{date}}", date_key)
+        .replace("{{title}}", title)
+        .replace("{{now}}", now_label)
+}
+
 pub fn toggle_task(content: &str, line_index: usize) -> Option<(Range<usize>, String)> {
     let mut offset = 0usize;
     for (idx, raw) in content.split_inclusive('\n').enumerate() {
@@ -1904,6 +1915,7 @@ mod block_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::expand_template;
     use super::*;
 
     const SAMPLE: &str = "---\ntags: [projeto, estudo]\nstatus: ativo\n---\n# Título\n\nTexto com [[Outra nota|alias]] e #ideia.\n\n```\n[[não é link]] #naoétag\n```\n\n## Seção\n";
@@ -2373,5 +2385,35 @@ mod tests {
         let note = "---\ntags:\n  - um\n  - dois\nstatus: ativo\n---\ncorpo\n";
         let removed = remove_frontmatter_property(note, "STATUS");
         assert_eq!(removed, "---\ntags:\n  - um\n  - dois\n---\ncorpo\n");
+    }
+
+    #[test]
+    fn expand_template_replaces_all_placeholders_everywhere() {
+        let template = "# {{title}}\n\nData: {{date}} (outra: {{date}})\n\nAgora: {{now}}\n\n- nota [[{{title}}]]\n";
+        let out = expand_template(template, "Reunião", "2026-12-11", "11/12/2026 09:30");
+        assert_eq!(
+            out,
+            "# Reunião\n\nData: 2026-12-11 (outra: 2026-12-11)\n\nAgora: 11/12/2026 09:30\n\n- nota [[Reunião]]\n"
+        );
+    }
+
+    #[test]
+    fn expand_template_keeps_unknown_placeholders() {
+        let template = "{{foo}} {{ title }} {{title}}";
+        // Desconhecido e com variação de espaço ficam intocados.
+        assert_eq!(
+            expand_template(template, "T", "2026-12-11", "agora"),
+            "{{foo}} {{ title }} T"
+        );
+    }
+
+    #[test]
+    fn expand_template_without_placeholders_is_identity() {
+        let template = "texto simples\nsem nada\n";
+        assert_eq!(
+            expand_template(template, "T", "2026-12-11", "agora"),
+            template
+        );
+        assert_eq!(expand_template("", "T", "2026-12-11", "agora"), "");
     }
 }

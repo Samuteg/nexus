@@ -46,29 +46,66 @@ pub fn show(app: &mut NexusApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.set_min_width(380.0);
             match dialog {
-                Dialog::NewNote { parent, value } => {
+                Dialog::NewNote {
+                    parent,
+                    value,
+                    template,
+                } => {
                     let mut value = value;
+                    let mut template = template;
                     let valid = !value.trim().is_empty();
-                    let (submit, cancel) = text_dialog(
+                    text_field_dialog(
                         ui,
                         &p,
                         "Nova nota",
                         "Nome da nota:",
                         None,
                         &mut value,
-                        "Criar",
                         focus_field,
-                        valid,
                     );
+                    // The selector only exists when the vault has templates;
+                    // otherwise the dialog stays exactly as it was before.
+                    let templates = app.discovered_templates();
+                    if !templates.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("Template")
+                                .font(theme::font(12.0, theme::proportional()))
+                                .color(p.muted),
+                        );
+                        let label = template
+                            .as_deref()
+                            .and_then(|rel| {
+                                templates
+                                    .iter()
+                                    .find(|(candidate, _)| candidate == rel)
+                                    .map(|(_, label)| label.clone())
+                            })
+                            .unwrap_or_else(|| "Nenhuma (nota vazia)".to_string());
+                        egui::ComboBox::from_id_salt("nova_nota_template")
+                            .selected_text(label)
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut template, None, "Nenhuma (nota vazia)");
+                                for (rel, label) in &templates {
+                                    ui.selectable_value(&mut template, Some(rel.clone()), label);
+                                }
+                            });
+                    }
+                    let (submit, cancel) = dialog_buttons(ui, &p, "Criar", valid);
                     if submit && value.trim().is_empty() {
                         app.show_toast(ToastKind::Error, "Dê um nome à nota", None);
                     } else if submit {
                         app.dialog = None;
-                        app.create_note(&parent, &value);
+                        app.create_note_from_template(&parent, &value, template.as_deref());
                     } else if cancel {
                         app.dialog = None;
                     } else {
-                        app.dialog = Some(Dialog::NewNote { parent, value });
+                        app.dialog = Some(Dialog::NewNote {
+                            parent,
+                            value,
+                            template,
+                        });
                     }
                 }
                 Dialog::NewFolder { parent, value } => {
@@ -370,6 +407,20 @@ fn text_dialog(
     focus: bool,
     enabled: bool,
 ) -> (bool, bool) {
+    text_field_dialog(ui, p, title, label, hint, value, focus);
+    dialog_buttons(ui, p, confirm_label, enabled)
+}
+
+/// Title, label and single-line text field shared by every text dialog.
+fn text_field_dialog(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    label: &str,
+    hint: Option<&str>,
+    value: &mut String,
+    focus: bool,
+) {
     ui.label(
         RichText::new(title)
             .font(theme::font(16.0, theme::semibold()))
@@ -399,6 +450,10 @@ fn text_dialog(
     if focus {
         resp.request_focus();
     }
+}
+
+/// Confirm/cancel row shared by every dialog.
+fn dialog_buttons(ui: &mut Ui, p: &Palette, confirm_label: &str, enabled: bool) -> (bool, bool) {
     ui.add_space(14.0);
     let enter = enabled && ui.input(|i| i.key_pressed(Key::Enter));
     let mut confirm = enter;

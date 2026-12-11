@@ -272,6 +272,18 @@ impl Vault {
     }
 
     pub fn create_note(&mut self, dir_rel: &str, name: &str) -> Result<String, String> {
+        Self::create_note_with_content(self, dir_rel, name, "")
+    }
+
+    /// Create a note with initial content. The name follows the same sanitize
+    /// and collision-numbering rules as [`Vault::create_note`]; the content is
+    /// written as-is (templates are expanded by the caller before this).
+    pub fn create_note_with_content(
+        &mut self,
+        dir_rel: &str,
+        name: &str,
+        content: &str,
+    ) -> Result<String, String> {
         let dir = safe_join(&self.root, dir_rel)?;
         if !dir.is_dir() {
             return Err("a pasta de destino não existe".to_string());
@@ -282,7 +294,7 @@ impl Vault {
             stem.truncate(stem.len() - 3);
         }
         let path = unique_path(&dir, &stem, "md");
-        fs::write(&path, b"").map_err(|e| format!("não foi possível criar a nota: {e}"))?;
+        fs::write(&path, content).map_err(|e| format!("não foi possível criar a nota: {e}"))?;
         let rel = self
             .rel_of(&path)
             .ok_or_else(|| "caminho inválido".to_string())?;
@@ -852,6 +864,33 @@ mod tests {
         assert!(normalize_rel("pasta/../../fora").is_none());
         assert!(safe_join(Path::new("/tmp/vault"), "../etc/passwd").is_err());
         assert_eq!(normalize_rel("a//b/./c").unwrap(), "a/b/c");
+    }
+
+    #[test]
+    fn create_note_with_content_writes_content_and_numbers_collisions() {
+        let dir = temp_vault("create-with-content");
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        let first = vault
+            .create_note_with_content("", "Diário", "# {{title}}\nconteúdo\n")
+            .unwrap();
+        assert_eq!(first, "Diário.md");
+        assert_eq!(vault.load(&first).unwrap(), "# {{title}}\nconteúdo\n");
+        // Collision keeps the numbering rules; content follows the request.
+        let second = vault
+            .create_note_with_content("", "Diário", "outro\n")
+            .unwrap();
+        assert_eq!(second, "Diário 1.md");
+        assert_eq!(vault.load(&second).unwrap(), "outro\n");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_note_still_creates_an_empty_file() {
+        let dir = temp_vault("create-empty");
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        let rel = vault.create_note("", "Nova").unwrap();
+        assert_eq!(vault.load(&rel).unwrap(), "");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

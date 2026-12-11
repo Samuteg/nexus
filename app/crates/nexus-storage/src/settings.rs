@@ -46,6 +46,12 @@ pub struct Settings {
     pub recent_vaults: Vec<String>,
     pub vaults: BTreeMap<String, WorkspaceState>,
     pub onboarding_seen: bool,
+    /// Folder (single segment, inside the vault) of the daily note.
+    pub daily_folder: String,
+    /// Folder (single segment) scanned for note templates.
+    pub templates_folder: String,
+    /// Optional template rel used when a daily note is created.
+    pub daily_template: Option<String>,
 }
 
 impl Default for Settings {
@@ -60,8 +66,35 @@ impl Default for Settings {
             recent_vaults: Vec::new(),
             vaults: BTreeMap::new(),
             onboarding_seen: false,
+            daily_folder: "Diário".to_string(),
+            templates_folder: "Templates".to_string(),
+            daily_template: None,
         }
     }
+}
+
+/// A folder configured by hand must stay a single safe path segment inside
+/// the vault: trimmed, non-empty, no separators and no `..` anywhere.
+/// Returns the trimmed value, or `None` when the input must be rejected.
+pub fn valid_folder_segment(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    let valid = !trimmed.is_empty()
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains("..")
+        && !trimmed.starts_with('/');
+    if valid {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Same rule with a fallback: a value that arrives invalid (from a hand-edited
+/// JSON or a mistyped field) falls back to the given default instead of ever
+/// letting the daily note escape the vault.
+pub fn normalize_folder_segment(input: &str, fallback: &str) -> String {
+    valid_folder_segment(input).unwrap_or_else(|| fallback.to_string())
 }
 
 fn write_probe(dir: &Path) -> bool {
@@ -113,6 +146,11 @@ impl Settings {
         if settings.accent >= accent_count() {
             settings.accent = 0;
         }
+        // A hand-edited settings.json must never move the daily note outside
+        // the vault: an invalid folder falls back to the default.
+        settings.daily_folder = normalize_folder_segment(&settings.daily_folder, "Diário");
+        settings.templates_folder =
+            normalize_folder_segment(&settings.templates_folder, "Templates");
         settings
     }
 
@@ -234,6 +272,26 @@ impl SettingsRepository for Settings {
     fn set_onboarding_seen(&mut self, seen: bool) {
         self.onboarding_seen = seen;
     }
+    fn daily_folder(&self) -> &str {
+        &self.daily_folder
+    }
+    fn templates_folder(&self) -> &str {
+        &self.templates_folder
+    }
+    fn daily_template(&self) -> Option<&str> {
+        self.daily_template.as_deref()
+    }
+    fn set_daily_folder(&mut self, folder: String) {
+        let fallback = self.daily_folder.clone();
+        self.daily_folder = normalize_folder_segment(&folder, &fallback);
+    }
+    fn set_templates_folder(&mut self, folder: String) {
+        let fallback = self.templates_folder.clone();
+        self.templates_folder = normalize_folder_segment(&folder, &fallback);
+    }
+    fn set_daily_template(&mut self, rel: Option<String>) {
+        self.daily_template = rel;
+    }
 }
 
 impl SettingsRepository for Box<dyn SettingsRepository> {
@@ -294,6 +352,24 @@ impl SettingsRepository for Box<dyn SettingsRepository> {
     fn set_onboarding_seen(&mut self, seen: bool) {
         (**self).set_onboarding_seen(seen);
     }
+    fn daily_folder(&self) -> &str {
+        (**self).daily_folder()
+    }
+    fn templates_folder(&self) -> &str {
+        (**self).templates_folder()
+    }
+    fn daily_template(&self) -> Option<&str> {
+        (**self).daily_template()
+    }
+    fn set_daily_folder(&mut self, folder: String) {
+        (**self).set_daily_folder(folder);
+    }
+    fn set_templates_folder(&mut self, folder: String) {
+        (**self).set_templates_folder(folder);
+    }
+    fn set_daily_template(&mut self, rel: Option<String>) {
+        (**self).set_daily_template(rel);
+    }
 }
 
 #[cfg(test)]
@@ -330,5 +406,63 @@ mod tests {
         // Box<dyn SettingsRepository> must be Send + Sync
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Box<dyn crate::repository::SettingsRepository>>();
+    }
+
+    #[test]
+    fn new_settings_default_to_diario_and_templates_folders() {
+        let settings = Settings::default();
+        assert_eq!(settings.daily_folder, "Diário");
+        assert_eq!(settings.templates_folder, "Templates");
+        assert_eq!(settings.daily_template, None);
+    }
+
+    #[test]
+    fn legacy_json_without_the_new_fields_loads_with_defaults() {
+        // A settings.json written before the daily/template settings existed.
+        let legacy = r#"{
+            "theme": "light",
+            "accent": 0,
+            "font_size": 15.0,
+            "reading_size": 16.5,
+            "autosave_ms": 900,
+            "last_vault": null,
+            "recent_vaults": [],
+            "vaults": {},
+            "onboarding_seen": true
+        }"#;
+        let settings: Settings = serde_json::from_str(legacy).unwrap();
+        assert_eq!(settings.daily_folder, "Diário");
+        assert_eq!(settings.templates_folder, "Templates");
+        assert_eq!(settings.daily_template, None);
+        assert!(settings.onboarding_seen);
+    }
+
+    #[test]
+    fn valid_folder_segment_trims_and_accepts_simple_names() {
+        assert_eq!(
+            valid_folder_segment("  Meu Diário  "),
+            Some("Meu Diário".to_string())
+        );
+        assert_eq!(valid_folder_segment("Templates"), Some("Templates".into()));
+    }
+
+    #[test]
+    fn invalid_folder_segment_falls_back_to_default() {
+        for bad in [
+            "",
+            "   ",
+            "..",
+            "../x",
+            "/abs",
+            "a/b",
+            "a\\b",
+            "pasta..aninhada",
+        ] {
+            assert_eq!(
+                normalize_folder_segment(bad, "Diário"),
+                "Diário",
+                "entrada inválida: {bad:?}"
+            );
+        }
     }
 }

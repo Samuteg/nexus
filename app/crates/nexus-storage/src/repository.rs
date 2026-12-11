@@ -201,6 +201,12 @@ pub trait SettingsRepository: Send + Sync {
     fn set_autosave_ms(&mut self, ms: u64);
     fn set_last_vault(&mut self, vault: Option<String>);
     fn set_onboarding_seen(&mut self, seen: bool);
+    fn daily_folder(&self) -> &str;
+    fn templates_folder(&self) -> &str;
+    fn daily_template(&self) -> Option<&str>;
+    fn set_daily_folder(&mut self, folder: String);
+    fn set_templates_folder(&mut self, folder: String);
+    fn set_daily_template(&mut self, rel: Option<String>);
 }
 
 /// Factory for creating SettingsRepository implementations.
