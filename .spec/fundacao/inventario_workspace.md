@@ -127,15 +127,15 @@ Os seguintes arquivos estão untracked (não no git):
 
 | Arquivo | Descrição |
 |---------|-----------|
-| `.spec/RESUMO_ARQUITETURAL.txt` | Resumo arquitetural extraído do PDF |
-| `.spec/decisao_6crates.md` | Decisão sobre arquitetura 6 vs 3 crates |
-| `.spec/matriz_traits_impl.md` | Matriz de traits e implementações |
-| `.spec/repository_snapshot_settings.md` | Análise snapshot/settings |
-| `.spec/savequeue_waitforsaves.md` | Análise SaveQueue e wait_for_saves |
-| `.spec/testes_warnings.md` | Testes caracterizadores e warnings |
-| `.spec/object_safety_send_sync.md` | Análise object safety e Send/Sync |
-| `.spec/inventario_workspace.md` | Este arquivo |
-| `.spec/RELATORIO_FECHAMENTO_FASE_B.md` | Relatório consolidado de fechamento |
+| `.spec/fundacao/RESUMO_ARQUITETURAL.txt` | Resumo arquitetural extraído do PDF |
+| `.spec/arquitetura/decisao_6crates.md` | Decisão sobre arquitetura 6 vs 3 crates |
+| `.spec/arquitetura/matriz_traits_impl.md` | Matriz de traits e implementações |
+| `.spec/arquitetura/repository_snapshot_settings.md` | Análise snapshot/settings |
+| `.spec/arquitetura/savequeue_waitforsaves.md` | Análise SaveQueue e wait_for_saves |
+| `.spec/encerramento/testes_warnings.md` | Testes caracterizadores e warnings |
+| `.spec/arquitetura/object_safety_send_sync.md` | Análise object safety e Send/Sync |
+| `.spec/fundacao/inventario_workspace.md` | Este arquivo |
+| `.spec/encerramento/RELATORIO_FECHAMENTO_FASE_B.md` | Relatório consolidado de fechamento |
 
 ---
 

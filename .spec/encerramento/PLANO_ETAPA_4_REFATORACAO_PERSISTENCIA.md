@@ -210,7 +210,7 @@ pub trait IndexDb: Send + Sync {
 | `crates/nexus-storage/src/index.rs` | ✅ | IndexWithSqlite + helpers SQLite |
 | `crates/nexus-storage/src/repository.rs` | ✅ | RepositoryError estendido |
 | `crates/nexus-storage/src/settings.rs` | ✅ | Removidos imports unused |
-| `.spec/PLANO_ETAPA_4_REFATORACAO_PERSISTENCIA.md` | ✅ | Documentação atualizada |
+| `.spec/encerramento/PLANO_ETAPA_4_REFATORACAO_PERSISTENCIA.md` | ✅ | Documentação atualizada |
 
 ### Implementação Adicional (ETAPA 4 Completada)
 

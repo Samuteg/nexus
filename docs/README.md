@@ -5,7 +5,7 @@ Documento novo entra na casa do seu assunto:
 
 | Casa | Dono | Exemplos atuais |
 |---|---|---|
-| `.spec/` | Artefatos do motor spec-driven: constituição, inventário, matrizes de traits, decisões operacionais de refatoração e verificações | `constituicao.md`, `decisao_6crates.md`, `testes_warnings.md` |
+| `.spec/` | Artefatos do motor spec-driven, agrupados por tema: `fundacao/` (inventário, resumo arquitetural), `arquitetura/` (matrizes de traits, decisão de crates, análises) e `encerramento/` (plano da etapa 4, relatório de fechamento da Fase B, testes/warnings); `constituicao.md` fica na raiz de `.spec/` porque o motor a lê nesse caminho exato, e `verification/` é a pasta de provas do motor | `constituicao.md`, `arquitetura/decisao_6crates.md`, `encerramento/testes_warnings.md` |
 | `docs/` | Decisões de arquitetura (ADRs), relatórios de refatoração encerrados e planos de processo | `decisions/ADR-0001`, `decisions/ADR-0002`, `refactoring/` |
 | `docs/archive/` | Histórico encerrado de etapas/auditorias; não é fonte de verdade do estado atual. Ver `archive/README.md` | `ETAPA7_1_*`, `AUDITORIA_FASE_B12` |
 | `docs/superpowers/` | Planos de execução e progresso SDD de agentes (superpowers) | `plans/2026-11-18-modularizacao.md`, `sdd/modularizacao/progress.md` |

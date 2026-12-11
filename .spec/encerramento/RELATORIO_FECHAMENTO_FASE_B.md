@@ -44,7 +44,7 @@
 ## Evidências por Pendência
 
 ### P-01 — Inventário Real de Crates e Dependências
-**Arquivo:** `.spec/inventario_workspace.md`
+**Arquivo:** `.spec/fundacao/inventario_workspace.md`
 
 **Workspace Cargo.toml confirmado:**
 ```toml
@@ -70,7 +70,7 @@ nexus-ui → nexus-storage → nexus-core
 ---
 
 ### P-02 — Assinaturas Finais dos Traits/Factories
-**Arquivo:** `.spec/matriz_traits_impl.md` + `repository.rs` (linhas 60-206)
+**Arquivo:** `.spec/arquitetura/matriz_traits_impl.md` + `repository.rs` (linhas 60-206)
 
 **4 Traits/Factories confirmados:**
 
@@ -84,7 +84,7 @@ nexus-ui → nexus-storage → nexus-core
 ---
 
 ### P-03 — Correspondência Trait ↔ Implementação
-**Arquivo:** `.spec/matriz_traits_impl.md`
+**Arquivo:** `.spec/arquitetura/matriz_traits_impl.md`
 
 **VaultRepository → Vault (vault.rs):**
 | Método Trait | Implementação | Match? |
@@ -110,7 +110,7 @@ nexus-ui → nexus-storage → nexus-core
 ---
 
 ### P-04 — Object Safety
-**Arquivo:** `.spec/object_safety_send_sync.md`
+**Arquivo:** `.spec/arquitetura/object_safety_send_sync.md`
 
 **Verificação direta:**
 ```bash
@@ -134,7 +134,7 @@ $ cargo check -p nexus-storage
 ---
 
 ### P-05 — Send/Sync
-**Arquivo:** `.spec/object_safety_send_sync.md` (Seção 2 + 6)
+**Arquivo:** `.spec/arquitetura/object_safety_send_sync.md` (Seção 2 + 6)
 
 **Bounds declarados vs implementações concretas:**
 
@@ -156,7 +156,7 @@ $ cargo check -p nexus-storage
 ---
 
 ### P-06 — SaveQueue Semântica
-**Arquivo:** `.spec/savequeue_waitforsaves.md` (Seções 1-5)
+**Arquivo:** `.spec/arquitetura/savequeue_waitforsaves.md` (Seções 1-5)
 
 **API pública documentada:**
 
@@ -173,7 +173,7 @@ $ cargo check -p nexus-storage
 ---
 
 ### P-07 — wait_for_saves
-**Arquivo:** `.spec/savequeue_waitforsaves.md` (Seção 6)
+**Arquivo:** `.spec/arquitetura/savequeue_waitforsaves.md` (Seção 6)
 
 **Localização:** `app/crates/nexus-ui/src/app.rs:2305`
 
@@ -200,7 +200,7 @@ fn wait_for_saves(app: &mut NexusApp) {
 ---
 
 ### P-08 — 30 Testes Caracterizadores
-**Arquivo:** `.spec/testes_warnings.md`
+**Arquivo:** `.spec/encerramento/testes_warnings.md`
 
 **30 testes em `nexus-ui/src/app.rs` (linhas 2204-3260):**
 
@@ -217,7 +217,7 @@ fn wait_for_saves(app: &mut NexusApp) {
 ---
 
 ### P-09 — Warnings Baseline
-**Arquivo:** `.spec/testes_warnings.md` (Seção 2)
+**Arquivo:** `.spec/encerramento/testes_warnings.md` (Seção 2)
 
 **13 warnings capturados via inspeção de código (cargo clippy):**
 
@@ -235,7 +235,7 @@ fn wait_for_saves(app: &mut NexusApp) {
 ---
 
 ### P-10 — repository.rs Git Status
-**Arquivo:** `.spec/repository_snapshot_settings.md` (Seção 1)
+**Arquivo:** `.spec/arquitetura/repository_snapshot_settings.md` (Seção 1)
 
 | Campo | Valor |
 |-------|-------|
@@ -251,7 +251,7 @@ fn wait_for_saves(app: &mut NexusApp) {
 ---
 
 ### P-11 — Snapshot / Settings Compatibilidade
-**Arquivo:** `.spec/repository_snapshot_settings.md` (Seções 2-4)
+**Arquivo:** `.spec/arquitetura/repository_snapshot_settings.md` (Seções 2-4)
 
 **IndexSnapshot (versioned):**
 - `INDEX_VERSION = 1` — check explícito no load
@@ -271,7 +271,7 @@ fn wait_for_saves(app: &mut NexusApp) {
 ---
 
 ### P-12 — Arquitetura 6 Crates
-**Arquivo:** `.spec/decisao_6crates.md`
+**Arquivo:** `.spec/arquitetura/decisao_6crates.md`
 
 **Estado Atual (3 crates) — IMPLEMENTADO E APROVADO:**
 - ETAPA 3 concluída 2026-11-18 (56/56 testes, build/clippy/fmt/doc OK)
@@ -327,14 +327,14 @@ A arquitetura pode ser formalmente encerrada. Próximos passos:
 
 | Pendência | Arquivo |
 |-----------|---------|
-| P-01 | `.spec/inventario_workspace.md` |
-| P-02, P-03 | `.spec/matriz_traits_impl.md` |
-| P-04, P-05 | `.spec/object_safety_send_sync.md` |
-| P-06, P-07 | `.spec/savequeue_waitforsaves.md` |
-| P-08, P-09 | `.spec/testes_warnings.md` |
-| P-10, P-11 | `.spec/repository_snapshot_settings.md` |
-| P-12 | `.spec/decisao_6crates.md` |
-| **Consolidado** | **Este arquivo: `.spec/RELATORIO_FECHAMENTO_FASE_B.md`** |
+| P-01 | `.spec/fundacao/inventario_workspace.md` |
+| P-02, P-03 | `.spec/arquitetura/matriz_traits_impl.md` |
+| P-04, P-05 | `.spec/arquitetura/object_safety_send_sync.md` |
+| P-06, P-07 | `.spec/arquitetura/savequeue_waitforsaves.md` |
+| P-08, P-09 | `.spec/encerramento/testes_warnings.md` |
+| P-10, P-11 | `.spec/arquitetura/repository_snapshot_settings.md` |
+| P-12 | `.spec/arquitetura/decisao_6crates.md` |
+| **Consolidado** | **Este arquivo: `.spec/encerramento/RELATORIO_FECHAMENTO_FASE_B.md`** |
 
 ---
 

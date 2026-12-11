@@ -104,7 +104,7 @@ nexus-infrastructure → nexus-core, nexus-storage
 
 ### Origem da Proposta
 
-- **Fonte:** `.spec/RESUMO_ARQUITETURAL.txt` (Página 4, §3.2)
+- **Fonte:** `.spec/fundacao/RESUMO_ARQUITETURAL.txt` (Página 4, §3.2)
 - **Contexto:** Arquitetura-alvo discutida nas fases A/B, mas não implementada
 - **Status:** Proposta apenas, sem commits ou implementação concreta
 
@@ -272,7 +272,7 @@ nexus-infrastructure → nexus-core, nexus-storage
   - `/home/void/Projects/nexus/docs/refactoring/ETAPA-3-relatorio-final.md`
   - `/home/void/Projects/nexus/docs/decisions/ADR-0001-modularizacao-workspace.md`
   - `/home/void/Projects/nexus/docs/decisions/ADR-0002-quebra-circular-settings-theme.md`
-  - `/home/void/Projects/nexus/.spec/RESUMO_ARQUITETURAL.txt` (P-12)
+  - `/home/void/Projects/nexus/.spec/fundacao/RESUMO_ARQUITETURAL.txt` (P-12)
   - `/home/void/Projects/nexus/app/Cargo.toml` (workspace atual)
 
 - **Autorização:**

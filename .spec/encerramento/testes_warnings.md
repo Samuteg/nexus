@@ -361,7 +361,7 @@ self.index.as_mut().map(|i| { i.index_dirty_at = None; });
 
 ---
 
-**Arquivo gerado:** `/home/void/Projects/nexus/.spec/testes_warnings.md`  
+**Arquivo gerado:** `/home/void/Projects/nexus/.spec/encerramento/testes_warnings.md`  
 **Data:** 22/11/2026  
 **Status:** ✅ Completo
 
