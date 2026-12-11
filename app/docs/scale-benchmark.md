@@ -48,7 +48,7 @@ tools/scale-bench.sh 500      # smoke rápido em uma única escala
 | CPU | Intel(R) Core(TM) i3-8130U CPU @ 2.20GHz (2 núcleos / 4 threads) |
 | RAM | 3914980 kB (~3,7 GiB) |
 | rustc / cargo | 1.100.0 (0ef1bc386 2026-11-09) / 1.100.0 (3acc79c0c 2026-11-05) |
-| Commit | `1c3d4d6` (branch `feat/lixeira-ui`) |
+| Commit | `8bb6dda` (branch `feat/lixeira-ui`, commit que introduziu o benchmark) |
 | Perfil | `--release`, stdout exclusivo, sem outra carga relevante |
 
 ## Resultados (medianas de 3 execuções)

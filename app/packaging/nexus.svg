@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- NEXUS: quadrado arredondado + "N" estilizado (paths, sem texto) -->
+  <rect x="4" y="4" width="120" height="120" rx="26" ry="26" fill="#1e2430"/>
+  <path d="M36 92 V36 h12 l32 40 V36 h12 v56 H80 L48 52 v40 Z" fill="#4da3ff"/>
+</svg>

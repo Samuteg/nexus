@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NEXUS
+Comment=Notas em Markdown com busca, tarefas e links entre páginas
+Exec=nexus %U
+Icon=nexus
+Terminal=false
+Categories=Office;Utility;
+StartupWMClass=nexus
