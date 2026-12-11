@@ -394,8 +394,10 @@ pub fn filter_sort_tasks(tasks: &[TaskItem], criteria: &TaskFilter) -> Vec<usize
                 return false;
             }
             if let Some(project) = &criteria.project {
+                // Both sides fold case: the parser preserves the original
+                // casing of `#projeto/App`, while the filter matches any.
                 let task_project = task.project.as_deref().map(str::to_lowercase);
-                if task_project.as_deref() != Some(project.as_str()) {
+                if task_project.as_deref() != Some(project.to_lowercase().as_str()) {
                     return false;
                 }
             }
@@ -2853,7 +2855,14 @@ mod tests {
         assert!(filter_sort_tasks(&tasks, &c).is_empty());
         c.priority = TaskPriorityFilter::All;
 
-        // Project filter compares case-insensitively.
+        // Project filter compares case-insensitively on both sides: the
+        // parser keeps "App" as written and the panel selects it verbatim.
+        c.project = Some("App".to_string());
+        assert_eq!(filter_sort_tasks(&tasks, &c), vec![0]);
+        c.project = Some("APP".to_string());
+        assert_eq!(filter_sort_tasks(&tasks, &c), vec![0]);
+        c.project = Some("aPp".to_string());
+        assert_eq!(filter_sort_tasks(&tasks, &c), vec![0]);
         c.project = Some("app".to_string());
         assert_eq!(filter_sort_tasks(&tasks, &c), vec![0]);
         c.project = Some("Outro".to_string());
