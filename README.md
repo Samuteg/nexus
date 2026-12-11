@@ -16,6 +16,9 @@ continuam sendo os arquivos Markdown.
   (`<vault>/.nexus/index.sqlite`) e snapshot JSON de recuperação
   (`<vault>/.nexus/index.json`). Configuração em JSON.
 
+Mapa de onde mora cada tipo de documento (`.spec/`, `docs/`, `app/docs/`):
+ver [`docs/README.md`](docs/README.md).
+
 ## Requisitos
 
 - Rust estável (`rustup`).
