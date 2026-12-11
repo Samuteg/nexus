@@ -314,6 +314,11 @@ fn worker_loop(
     cancelled: Arc<Mutex<HashSet<PathBuf>>>,
     pending: Arc<std::sync::atomic::AtomicUsize>,
 ) {
+    // Text this worker last wrote, per absolute path. When a job's expected
+    // mtime no longer matches but the disk content is exactly what this queue
+    // wrote a moment ago, the mismatch came from our own previous write in a
+    // rapid sequence of edits — not from an external edit.
+    let mut own_writes: HashMap<PathBuf, String> = HashMap::new();
     while let Ok(first) = jobs.recv() {
         let mut batch = vec![first];
         batch.extend(jobs.try_iter());
@@ -343,25 +348,37 @@ fn worker_loop(
                         .ok()
                         .and_then(|p| std::fs::read_to_string(p).ok())
                         .unwrap_or_default();
-                    let outcome = SaveOutcome::Conflict {
-                        rel: job.rel,
-                        local_text: job.text,
-                        disk_text,
-                        disk_mtime: current,
-                        recovery_text: None,
-                    };
-                    if results.send(outcome).is_err() {
+                    // The disk moved, but it holds exactly what this queue
+                    // wrote: the second edit of a rapid sequence, not an
+                    // external change. Only foreign content is a conflict.
+                    let written_by_us = cancel_path
+                        .as_ref()
+                        .and_then(|p| own_writes.get(p))
+                        .is_some_and(|t| *t == disk_text);
+                    if !written_by_us {
+                        let outcome = SaveOutcome::Conflict {
+                            rel: job.rel,
+                            local_text: job.text,
+                            disk_text,
+                            disk_mtime: current,
+                            recovery_text: None,
+                        };
+                        if results.send(outcome).is_err() {
+                            pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            return;
+                        }
+                        clear_cancellation(&cancelled, cancel_path.as_ref());
                         pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                        return;
+                        continue;
                     }
-                    clear_cancellation(&cancelled, cancel_path.as_ref());
-                    pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                    continue;
                 }
             }
             let outcome = match vault::write_note_at(&job.root, &job.rel, &job.text, job.sync) {
                 Ok(()) => {
                     let mtime = mtime_of(&job.root, &job.rel);
+                    if let Some(path) = cancel_path.as_ref() {
+                        own_writes.insert(path.clone(), job.text.clone());
+                    }
                     SaveOutcome::Success {
                         rel: job.rel,
                         text: job.text,
@@ -406,7 +423,8 @@ mod tests {
     use super::{coalesce, mtime_of, SaveJob, SaveOutcome, SaveWorker};
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     fn temp_vault(name: &str) -> PathBuf {
         let stamp = SystemTime::now()
@@ -501,6 +519,75 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// Drena os resultados depois que o worker zerou a fila. `pending` é
+    /// decrementado após o envio do resultado, então zero implica que o
+    /// desfecho já está no canal — sem depender de relógio.
+    fn settled(worker: &SaveWorker) -> Vec<SaveOutcome> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.pending.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        worker.drain()
+    }
+
+    #[test]
+    fn segundo_job_com_mtime_obsoleto_grava_quando_o_disco_e_escrita_nossa() {
+        let dir = temp_vault("worker-own-write");
+        fs::write(dir.join("nota.md"), "v0").unwrap();
+        // A UI captura o baseline antes de qualquer escrita sua.
+        let stale = mtime_of(&dir, "nota.md");
+        let worker = SaveWorker::spawn();
+
+        let mut first = job(&dir, "nota.md", "v1", false);
+        first.expected_mtime = stale;
+        worker.submit(first);
+        let outcomes = settled(&worker);
+        assert_eq!(outcomes.len(), 1, "primeiro write reporta");
+        assert!(outcomes[0].is_success(), "obtido {:?}", outcomes[0]);
+        assert_ne!(
+            mtime_of(&dir, "nota.md"),
+            stale,
+            "a própria escrita deve mover o mtime (senão a corrida não é exercida)"
+        );
+
+        // Segundo edit enfileirado antes do primeiro ser confirmado na UI:
+        // mesma expected_mtime obsoleta, mas o conteúdo em disco foi escrito
+        // por esta fila. Não pode virar conflito nem perder a escrita.
+        let mut second = job(&dir, "nota.md", "v2", false);
+        second.expected_mtime = stale;
+        worker.submit(second);
+        let outcomes = settled(&worker);
+        assert_eq!(outcomes.len(), 1, "segundo write reporta");
+        assert!(
+            outcomes[0].is_success(),
+            "escrita própria não pode virar conflito: {:?}",
+            outcomes[0]
+        );
+        assert_eq!(fs::read_to_string(dir.join("nota.md")).unwrap(), "v2");
+
+        // Conteúdo alheio continua gerando conflito e não é sobrescrito.
+        fs::write(dir.join("nota.md"), "externo").unwrap();
+        let mut third = job(&dir, "nota.md", "v3", false);
+        third.expected_mtime = stale;
+        worker.submit(third);
+        let outcomes = settled(&worker);
+        assert_eq!(outcomes.len(), 1, "terceiro write reporta");
+        assert!(
+            outcomes[0].is_conflict(),
+            "edição externa continua detectada: {:?}",
+            outcomes[0]
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("nota.md")).unwrap(),
+            "externo",
+            "o conflito não pode sobrescrever o disco"
+        );
+        let _ = worker.shutdown();
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn reports_errors_instead_of_panicking() {
         let dir = temp_vault("worker-err");
@@ -518,6 +605,10 @@ mod tests {
     fn cancel_and_wait_returns_only_after_the_job_finished() {
         let dir = temp_vault("worker-cancel-wait");
         let worker = SaveWorker::spawn();
+        // O token entra ANTES do job: inseri-lo depois da submissão corre
+        // contra o worker, que pode executar a escrita antes de enxergá-lo —
+        // corrida de agendamento, não comportamento do cancelamento.
+        worker.cancel(&dir, "nota.md");
         worker.submit(job(&dir, "nota.md", "texto", false));
         worker.cancel_and_wait(&dir, "nota.md");
         // No write may be left in flight after the call returns.
@@ -526,6 +617,10 @@ mod tests {
         assert!(outcomes
             .iter()
             .all(|o| !o.is_success() || o.rel() != "nota.md"));
+        assert!(
+            !dir.join("nota.md").exists(),
+            "o job cancelado não pode ter chegado ao disco"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -2450,7 +2450,10 @@ mod integration_tests {
             tasks: Vec::new(),
         };
 
-        // Simulate concurrent access with spawn
+        // Simulate concurrent access with spawn. Os dois upserts concorrem de
+        // verdade; a busca só nasce depois deles confirmarem, senão ela pode
+        // executar antes de qualquer upsert e falhar por vazio — corrida de
+        // agendamento do teste, não do índice.
         let sqlite_arc = Arc::new(sqlite);
 
         let h1 = {
@@ -2473,6 +2476,9 @@ mod integration_tests {
             })
         };
 
+        h1.join().expect("thread 1 should complete");
+        h2.join().expect("thread 2 should complete");
+
         let h3 = {
             let sqlite = sqlite_arc.clone();
             std::thread::spawn(move || {
@@ -2481,9 +2487,6 @@ mod integration_tests {
                 results
             })
         };
-
-        h1.join().expect("thread 1 should complete");
-        h2.join().expect("thread 2 should complete");
         let results = h3.join().expect("thread 3 should complete");
         assert!(!results.is_empty());
 

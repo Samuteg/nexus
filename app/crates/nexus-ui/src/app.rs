@@ -2924,6 +2924,86 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// Reproduz a corrida de dois edits rápidos: o segundo job é enfileirado
+    /// enquanto o primeiro ainda está em voo e carrega um `expected_mtime`
+    /// obsoleto — a escrita anterior é do próprio app, não um conflito.
+    #[test]
+    fn dois_edits_rapidos_convergem_para_o_disco_sem_conflito_espurio() {
+        let (mut app, dir) = app_with_note("race-save", "v0\n");
+
+        // Edit 1: enviado sem drenar nenhum resultado (frame ocupado).
+        app.tabs[0].session.working_text = "v1\n".into();
+        app.save_tab(0, false);
+        assert_eq!(app.tabs[0].session.pending_save.as_deref(), Some("v1\n"));
+
+        // O worker termina a primeira escrita antes do segundo submit; a UI
+        // ainda não chamou poll_saves, então seu disk_mtime continua obsoleto.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(dir.join("nota.md")).unwrap_or_default() != "v1\n" {
+            if Instant::now() > deadline {
+                panic!("o worker não escreveu v1");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Edit 2: snapshot de um mtime que a escrita 1 já tornou obsoleto.
+        app.tabs[0].session.working_text = "v2\n".into();
+        app.save_tab(0, false);
+        assert_eq!(
+            app.tabs[0].session.pending_save.as_deref(),
+            Some("v2\n"),
+            "o segundo edit substitui o pending do primeiro"
+        );
+
+        // A UI só pode esquecer o pending quando o texto corrente é confirmado:
+        // um Success obsoleto não pode órfão do segundo save nem forjar conflito.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_saves();
+            let session = &app.tabs[0].session;
+            if session.conflict().is_some() || session.external_version.is_some() {
+                panic!("a corrida de autosave não pode produzir conflito espúrio");
+            }
+            if session.pending_save.is_none() {
+                assert_eq!(
+                    session.saved_text, "v2\n",
+                    "o pending sumiu antes do texto corrente ser confirmado"
+                );
+                break;
+            }
+            if Instant::now() > deadline {
+                panic!("o worker não confirmou as escritas");
+            }
+        }
+
+        wait_for_saves(&mut app);
+        assert_eq!(fs::read_to_string(dir.join("nota.md")).unwrap(), "v2\n");
+        assert_eq!(app.tabs[0].saved_text(), "v2\n");
+        assert!(
+            app.tabs[0].session.pending_save.is_none(),
+            "tudo confirmado"
+        );
+        assert!(
+            app.tabs[0].session.conflict().is_none(),
+            "a corrida não pode preparar conflito"
+        );
+        assert!(
+            app.tabs[0].session.external_version.is_none(),
+            "não houve edição externa"
+        );
+        assert!(
+            !matches!(
+                app.toast,
+                Some(crate::app::Toast {
+                    kind: ToastKind::Warning,
+                    ..
+                })
+            ),
+            "o app não pode acusar mudança externa que não aconteceu"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn flush_dirty_persists_every_pending_note_before_exiting() {
         let (mut app, dir) = app_with_note("flush", "inicial");

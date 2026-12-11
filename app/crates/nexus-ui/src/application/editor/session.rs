@@ -62,11 +62,23 @@ impl EditSession {
     }
 
     /// Marks the current working text as saved (disk confirmed).
+    ///
+    /// When a *stale* success arrives — an earlier write confirmed while a
+    /// newer one is still in flight — only `saved_text` moves: the pending
+    /// marker for the newer text must survive, otherwise the in-flight save
+    /// becomes invisible to the tab (waiters stop early, a later error would
+    /// leave `is_pending` blocking the retry forever).
     pub fn mark_saved(&mut self, saved_text: String, _mtime: SystemTime) {
+        let stale = self
+            .pending_save
+            .as_ref()
+            .is_some_and(|pending| *pending != saved_text);
         self.saved_text = saved_text;
-        self.pending_save = None;
-        self.external_version = None;
-        self.conflict = None;
+        if !stale {
+            self.pending_save = None;
+            self.external_version = None;
+            self.conflict = None;
+        }
         // recovery draft removal is handled by caller
     }
 
