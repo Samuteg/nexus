@@ -348,7 +348,7 @@ self.index.as_mut().map(|i| { i.index_dirty_at = None; });
 
 ## 9. Arquivos Referência
 
-- **Relatório Principal:** `/home/void/Projects/nexus/AUDITORIA_FASE_B11.md`
+- **Relatório Principal:** `docs/archive/AUDITORIA_FASE_B11.md`
 - **Arquivos de Testes:**
   - `/home/void/Projects/nexus/app/crates/nexus-ui/src/app.rs` (linhas 2204-3260)
   - `/home/void/Projects/nexus/app/crates/nexus-storage/src/vault.rs` (linhas 619-774)
