@@ -317,6 +317,115 @@ pub struct TaskItem {
     pub line: usize,
     pub done: bool,
     pub text: String,
+    /// `Some(1..=3)` for inline `!p1`–`!p3` priority.
+    pub priority: Option<u8>,
+    /// Inline `@YYYY-MM-DD` due date.
+    pub due: Option<String>,
+    /// First inline `#projeto/<name>` on the line.
+    pub project: Option<String>,
+}
+
+/// Priority filter for the Tasks panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskPriorityFilter {
+    #[default]
+    All,
+    High,
+    Medium,
+    Low,
+    /// Tasks with no inline priority.
+    Unprioritized,
+}
+
+/// Due-date filter for the Tasks panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskDueFilter {
+    #[default]
+    All,
+    /// Open tasks with `due < today`.
+    Overdue,
+    /// Tasks with `due == today`, any state.
+    Today,
+    /// Tasks with no due date.
+    Without,
+}
+
+/// Criteria for [`filter_sort_tasks`]. `today` (`YYYY-MM-DD`) comes from the
+/// core clock and is injected as a parameter so tests are deterministic.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskFilter {
+    pub priority: TaskPriorityFilter,
+    /// `None` shows every project; otherwise compared case-insensitively.
+    pub project: Option<String>,
+    pub due: TaskDueFilter,
+    /// `false` hides done tasks on top of every other criterion.
+    pub show_done: bool,
+    pub today: String,
+}
+
+/// Display order of tasks: open first, then priority 1→3 with unprioritized
+/// last, then due date ascending with no due date last, ties by rel/line.
+fn task_order(a: &TaskItem, b: &TaskItem) -> std::cmp::Ordering {
+    let priority = |p: Option<u8>| p.unwrap_or(4);
+    fn due(d: &Option<String>) -> (u8, &str) {
+        match d {
+            Some(day) => (0_u8, day.as_str()),
+            None => (1_u8, ""),
+        }
+    }
+    a.done
+        .cmp(&b.done)
+        .then_with(|| priority(a.priority).cmp(&priority(b.priority)))
+        .then_with(|| due(&a.due).cmp(&due(&b.due)))
+        .then_with(|| a.rel.cmp(&b.rel))
+        .then_with(|| a.line.cmp(&b.line))
+}
+
+/// Pure filter + sort over the task list, shared by the Tasks panel. Returns
+/// the indices of the tasks that pass the criteria, in display order (see
+/// [`task_order`]). `show_done` false hides done tasks on top of the other
+/// criteria; overdue means open with `due < today`, today matches any state.
+pub fn filter_sort_tasks(tasks: &[TaskItem], criteria: &TaskFilter) -> Vec<usize> {
+    let mut shown: Vec<usize> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, task)| {
+            if !criteria.show_done && task.done {
+                return false;
+            }
+            if let Some(project) = &criteria.project {
+                let task_project = task.project.as_deref().map(str::to_lowercase);
+                if task_project.as_deref() != Some(project.as_str()) {
+                    return false;
+                }
+            }
+            let priority_ok = match criteria.priority {
+                TaskPriorityFilter::All => true,
+                TaskPriorityFilter::High => task.priority == Some(1),
+                TaskPriorityFilter::Medium => task.priority == Some(2),
+                TaskPriorityFilter::Low => task.priority == Some(3),
+                TaskPriorityFilter::Unprioritized => task.priority.is_none(),
+            };
+            if !priority_ok {
+                return false;
+            }
+            match criteria.due {
+                TaskDueFilter::All => true,
+                TaskDueFilter::Overdue => {
+                    !task.done
+                        && task
+                            .due
+                            .as_deref()
+                            .is_some_and(|day| day < criteria.today.as_str())
+                }
+                TaskDueFilter::Today => task.due.as_deref() == Some(criteria.today.as_str()),
+                TaskDueFilter::Without => task.due.is_none(),
+            }
+        })
+        .map(|(i, _)| i)
+        .collect();
+    shown.sort_by(|&a, &b| task_order(&tasks[a], &tasks[b]));
+    shown
 }
 
 /// The application shell. Feature modules (vault, index, markdown, settings, theme)
@@ -372,6 +481,11 @@ pub struct NexusApp {
     pub tasks: Vec<TaskItem>,
     pub tasks_stamp: Option<Instant>,
     pub tasks_show_done: bool,
+    /// Tasks-panel filters; transient, never persisted.
+    pub tasks_priority: TaskPriorityFilter,
+    /// `None` = all projects; otherwise the project name as displayed.
+    pub tasks_project: Option<String>,
+    pub tasks_due: TaskDueFilter,
     pub demo_vault: bool,
     pub shot: Option<PathBuf>,
     pub settings_dirty: bool,
@@ -435,6 +549,9 @@ impl NexusApp {
             tasks: Vec::new(),
             tasks_stamp: None,
             tasks_show_done: false,
+            tasks_priority: TaskPriorityFilter::default(),
+            tasks_project: None,
+            tasks_due: TaskDueFilter::default(),
             demo_vault: false,
             shot,
             settings_dirty: false,
@@ -2182,10 +2299,13 @@ impl NexusApp {
                     line: task.line,
                     done: task.done,
                     text: task.text.clone(),
+                    priority: task.priority,
+                    due: task.due.clone(),
+                    project: task.project.clone(),
                 })
             })
             .collect();
-        tasks.sort_by(|a, b| a.done.cmp(&b.done).then_with(|| a.rel.cmp(&b.rel)));
+        tasks.sort_by(task_order);
         self.tasks = tasks;
         self.tasks_stamp = Some(Instant::now());
     }
@@ -2642,7 +2762,10 @@ fn active_after_removal(
 
 #[cfg(test)]
 mod tests {
-    use super::{active_after_removal, same_path, Dialog, NexusApp, ToastKind};
+    use super::{
+        active_after_removal, filter_sort_tasks, same_path, Dialog, NexusApp, TaskDueFilter,
+        TaskFilter, TaskItem, TaskPriorityFilter, ToastKind,
+    };
     use crate::application::editor::application::ReaderCache;
     use nexus_storage::settings::Settings;
     use nexus_storage::vault::recovery_key;
@@ -2658,6 +2781,132 @@ mod tests {
         assert_eq!(active_after_removal(None, None, 2), Some(0));
         assert_eq!(active_after_removal(Some(1), Some(1), 3), Some(1));
         assert_eq!(active_after_removal(Some(1), None, 0), None);
+    }
+
+    fn task(rel: &str, line: usize, done: bool) -> TaskItem {
+        TaskItem {
+            rel: rel.to_string(),
+            note_title: rel.trim_end_matches(".md").to_string(),
+            line,
+            done,
+            text: format!("tarefa {line}"),
+            priority: None,
+            due: None,
+            project: None,
+        }
+    }
+
+    fn criteria() -> TaskFilter {
+        TaskFilter {
+            priority: TaskPriorityFilter::All,
+            project: None,
+            due: TaskDueFilter::All,
+            show_done: true,
+            today: "2026-02-20".to_string(),
+        }
+    }
+
+    #[test]
+    fn filter_sort_orders_priority_then_due_then_rel_line_with_done_last() {
+        let mut a = task("A.md", 0, false);
+        a.priority = Some(3);
+        a.due = Some("2026-02-21".to_string());
+        let mut b = task("A.md", 1, false);
+        b.priority = Some(1);
+        let mut c = task("B.md", 0, false);
+        c.due = Some("2026-02-19".to_string());
+        let mut d = task("B.md", 1, false);
+        d.priority = Some(1);
+        d.due = Some("2026-01-01".to_string());
+        let e = task("C.md", 5, false);
+        let mut f = task("A.md", 2, true);
+        f.priority = Some(1);
+
+        let shown = filter_sort_tasks(&[a, b, c, d, e, f], &criteria());
+        // Done task goes last even with top priority; open tasks sort by
+        // priority (none last), then due ascending (none last), then rel/line.
+        // So: d (p1, vencida), b (p1, sem prazo), a (p3), c (sem prioridade,
+        // com prazo), e (sem prioridade, sem prazo), f (concluída).
+        assert_eq!(shown, vec![3, 1, 0, 2, 4, 5]);
+    }
+
+    #[test]
+    fn filter_by_priority_project_and_due() {
+        let mut alta = task("A.md", 0, false);
+        alta.priority = Some(1);
+        alta.project = Some("App".to_string());
+        alta.due = Some("2026-02-19".to_string());
+        let mut media = task("B.md", 0, false);
+        media.priority = Some(2);
+        let mut feita = task("C.md", 0, true);
+        feita.priority = Some(3);
+        let tasks = vec![alta, media, feita];
+
+        let mut c = criteria();
+        c.priority = TaskPriorityFilter::High;
+        assert_eq!(filter_sort_tasks(&tasks, &c), vec![0]);
+        c.priority = TaskPriorityFilter::Medium;
+        assert_eq!(filter_sort_tasks(&tasks, &c), vec![1]);
+        c.priority = TaskPriorityFilter::Low;
+        assert_eq!(filter_sort_tasks(&tasks, &c), vec![2]);
+        c.priority = TaskPriorityFilter::Unprioritized;
+        assert!(filter_sort_tasks(&tasks, &c).is_empty());
+        c.priority = TaskPriorityFilter::All;
+
+        // Project filter compares case-insensitively.
+        c.project = Some("app".to_string());
+        assert_eq!(filter_sort_tasks(&tasks, &c), vec![0]);
+        c.project = Some("Outro".to_string());
+        assert!(filter_sort_tasks(&tasks, &c).is_empty());
+        c.project = None;
+
+        // Overdue only matches open tasks before today.
+        c.due = TaskDueFilter::Overdue;
+        assert_eq!(filter_sort_tasks(&tasks, &c), vec![0]);
+        // Today matches any state.
+        c.due = TaskDueFilter::Today;
+        assert!(filter_sort_tasks(&tasks, &c).is_empty());
+        let mut hoje = task("D.md", 0, true);
+        hoje.done = true;
+        hoje.due = Some("2026-02-20".to_string());
+        let mut tasks_hoje = tasks.clone();
+        tasks_hoje.push(hoje);
+        assert_eq!(filter_sort_tasks(&tasks_hoje, &c), vec![3]);
+        c.due = TaskDueFilter::Without;
+        assert_eq!(filter_sort_tasks(&tasks, &c), vec![1, 2]);
+        c.due = TaskDueFilter::All;
+
+        // Combined criteria must all hold at once.
+        c.priority = TaskPriorityFilter::High;
+        c.project = Some("app".to_string());
+        c.due = TaskDueFilter::Overdue;
+        assert_eq!(filter_sort_tasks(&tasks, &c), vec![0]);
+        c.project = Some("Outro".to_string());
+        assert!(filter_sort_tasks(&tasks, &c).is_empty());
+    }
+
+    #[test]
+    fn show_done_false_hides_done_on_top_of_every_filter() {
+        let mut vencida = task("A.md", 0, false);
+        vencida.due = Some("2026-01-01".to_string());
+        let mut feita_vencida = task("B.md", 0, true);
+        feita_vencida.due = Some("2026-01-01".to_string());
+        let tasks = vec![vencida, feita_vencida];
+
+        let mut c = criteria();
+        c.due = TaskDueFilter::Overdue;
+        c.show_done = false;
+        assert_eq!(
+            filter_sort_tasks(&tasks, &c),
+            vec![0],
+            "done tasks never show as overdue"
+        );
+        c.priority = TaskPriorityFilter::Low;
+        assert!(filter_sort_tasks(&tasks, &c).is_empty());
+        // Overdue remains open-only even with show_done enabled.
+        c.show_done = true;
+        c.priority = TaskPriorityFilter::All;
+        assert_eq!(filter_sort_tasks(&tasks, &c), vec![0]);
     }
 
     #[test]

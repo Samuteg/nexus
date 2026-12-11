@@ -528,6 +528,126 @@ pub fn char_count(content: &str) -> usize {
     content.chars().count()
 }
 
+/// Checkbox rule shared by the storage indexer, `toggle_task` and the task
+/// metadata parser: `trimmed` is a line already stripped of its indent.
+/// Returns `(done, body)` with `body` being everything after the marker and
+/// its separating space, so the rest of the line is preserved byte for byte.
+pub fn task_line_body(trimmed: &str) -> Option<(bool, &str)> {
+    trimmed
+        .strip_prefix("- [ ] ")
+        .map(|r| (false, r))
+        .or_else(|| trimmed.strip_prefix("* [ ] ").map(|r| (false, r)))
+        .or_else(|| trimmed.strip_prefix("- [x] ").map(|r| (true, r)))
+        .or_else(|| trimmed.strip_prefix("- [X] ").map(|r| (true, r)))
+        .or_else(|| trimmed.strip_prefix("* [x] ").map(|r| (true, r)))
+        .or_else(|| trimmed.strip_prefix("* [X] ").map(|r| (true, r)))
+}
+
+/// Metadata parsed from a task line, after the checkbox marker. Inline syntax,
+/// each token separated by whitespace; text stays plain and readable, so the
+/// body keeps working in any other markdown client.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskMeta {
+    /// Task text with the consumed metadata tokens removed and whitespace
+    /// collapsed. A line without metadata keeps its body exactly as written
+    /// (only trimmed), matching what the indexer stored before this existed.
+    pub text: String,
+    /// `!p1` (alta), `!p2` (média), `!p3` (baixa); case-insensitive on the
+    /// letter. Other `!pN` tokens (`!p0`, `!p4`, `!px`) are not metadata and
+    /// stay in the text.
+    pub priority: Option<u8>,
+    /// `@YYYY-MM-DD` with a valid calendar date (leap years included). An
+    /// invalid date is not metadata: it stays in the text.
+    pub due: Option<String>,
+    /// First `#projeto/<nome>` token on the line; later ones remain plain
+    /// text. The name keeps its original case for display.
+    pub project: Option<String>,
+}
+
+/// Valid calendar date for `@YYYY-MM-DD`, including leap days: `2024-02-29`
+/// is valid, `2025-02-29` and `2026-02-30` are not.
+fn is_valid_date(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (
+        token[0..4].parse::<i32>(),
+        token[5..7].parse::<u32>(),
+        token[8..10].parse::<u32>(),
+    ) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    day <= days[(month - 1) as usize]
+}
+
+/// Single parser for task metadata, shared by the storage indexer and the
+/// Tasks sidebar. `body` is the text after the checkbox marker.
+pub fn parse_task_metadata(body: &str) -> TaskMeta {
+    let mut meta = TaskMeta::default();
+    let mut consumed = false;
+    let mut kept: Vec<&str> = Vec::new();
+    for token in body.split_whitespace() {
+        // The first valid token of each type wins; duplicates and invalid
+        // tokens are not metadata and remain in the display text.
+        if meta.priority.is_none() {
+            let bytes = token.as_bytes();
+            if bytes.len() == 3
+                && bytes[0] == b'!'
+                && (bytes[1] == b'p' || bytes[1] == b'P')
+                && matches!(bytes[2], b'1'..=b'3')
+            {
+                meta.priority = Some(bytes[2] - b'0');
+                consumed = true;
+                continue;
+            }
+        }
+        if meta.due.is_none()
+            && token.starts_with('@')
+            && token.len() == 11
+            && is_valid_date(&token[1..])
+        {
+            meta.due = Some(token[1..].to_string());
+            consumed = true;
+            continue;
+        }
+        if meta.project.is_none() {
+            if let Some(name) = token.strip_prefix("#projeto/") {
+                if !name.is_empty() {
+                    meta.project = Some(name.to_string());
+                    consumed = true;
+                    continue;
+                }
+            }
+        }
+        kept.push(token);
+    }
+    meta.text = if consumed {
+        kept.join(" ")
+    } else {
+        body.trim().to_string()
+    };
+    meta
+}
+
 pub fn toggle_task(content: &str, line_index: usize) -> Option<(Range<usize>, String)> {
     let mut offset = 0usize;
     for (idx, raw) in content.split_inclusive('\n').enumerate() {
@@ -537,14 +657,7 @@ pub fn toggle_task(content: &str, line_index: usize) -> Option<(Range<usize>, St
             let line = raw.trim_end_matches(['\r', '\n']);
             let trimmed = line.trim_start();
             let indent = line.len() - trimmed.len();
-            let rest = trimmed
-                .strip_prefix("- [ ] ")
-                .map(|r| (false, r))
-                .or_else(|| trimmed.strip_prefix("- [x] ").map(|r| (true, r)))
-                .or_else(|| trimmed.strip_prefix("- [X] ").map(|r| (true, r)))
-                .or_else(|| trimmed.strip_prefix("* [ ] ").map(|r| (false, r)))
-                .or_else(|| trimmed.strip_prefix("* [x] ").map(|r| (true, r)))?;
-            let (checked, body) = rest;
+            let (checked, body) = task_line_body(trimmed)?;
             let marker = if checked { "[ ]" } else { "[x]" };
             let bullet = if trimmed.starts_with('*') { "*" } else { "-" };
             // Keep the original line ending (CRLF, LF, or none at EOF).
@@ -1885,6 +1998,101 @@ mod tests {
     #[test]
     fn word_count_ignores_punctuation_only_tokens() {
         assert_eq!(word_count("Olá, mundo! -- 123"), 3);
+    }
+
+    #[test]
+    fn parse_task_metadata_reads_valid_priorities_case_insensitively() {
+        assert_eq!(parse_task_metadata("comprar !p1").priority, Some(1));
+        assert_eq!(parse_task_metadata("comprar !P2").priority, Some(2));
+        assert_eq!(parse_task_metadata("comprar !p3").priority, Some(3));
+    }
+
+    #[test]
+    fn parse_task_metadata_invalid_priority_stays_in_text() {
+        for token in ["!p0", "!p4", "!px", "!p10"] {
+            let meta = parse_task_metadata(&format!("tarefa {token}"));
+            assert_eq!(meta.priority, None, "{token} is not metadata");
+            assert!(meta.text.contains(token), "{token} must remain visible");
+        }
+    }
+
+    #[test]
+    fn parse_task_metadata_due_dates_including_leap_years() {
+        assert_eq!(
+            parse_task_metadata("pagar @2026-01-31").due.as_deref(),
+            Some("2026-01-31")
+        );
+        assert_eq!(
+            parse_task_metadata("pagar @2024-02-29").due.as_deref(),
+            Some("2024-02-29"),
+            "2024 is a leap year"
+        );
+        for token in ["@2025-02-29", "@2026-02-30", "@2026-13-01", "@2026-00-10"] {
+            let meta = parse_task_metadata(&format!("pagar {token}"));
+            assert_eq!(meta.due, None, "{token} is not a valid date");
+            assert!(meta.text.contains(token), "{token} must remain visible");
+        }
+    }
+
+    #[test]
+    fn parse_task_metadata_project_first_wins_and_keeps_case() {
+        let meta = parse_task_metadata("revisar #projeto/App #projeto/site");
+        assert_eq!(meta.project.as_deref(), Some("App"));
+        // Later tokens are not consumed: they stay in the display text.
+        assert!(meta.text.contains("#projeto/site"));
+        assert!(!meta.text.contains("App"));
+
+        let lower = parse_task_metadata("revisar #projeto/app");
+        assert_eq!(lower.project.as_deref(), Some("app"));
+    }
+
+    #[test]
+    fn parse_task_metadata_tokens_anywhere_and_duplicates_first_wins() {
+        let meta =
+            parse_task_metadata("!p2 comprar @2026-03-01 leite !p1 #projeto/Casa @2026-01-01");
+        assert_eq!(meta.priority, Some(2), "first priority token wins");
+        assert_eq!(meta.due.as_deref(), Some("2026-03-01"), "first due wins");
+        assert_eq!(meta.project.as_deref(), Some("Casa"));
+        // Duplicates and remaining text are kept, spaces collapsed.
+        assert_eq!(meta.text, "comprar leite !p1 @2026-01-01");
+    }
+
+    #[test]
+    fn parse_task_metadata_clean_text_collapses_spaces_and_trims() {
+        let meta = parse_task_metadata("  validar   layout  @2026-05-10  com o time  ");
+        assert_eq!(meta.text, "validar layout com o time");
+    }
+
+    #[test]
+    fn parse_task_metadata_plain_task_keeps_text_exactly() {
+        let meta = parse_task_metadata("levar o cachorro pra passear");
+        assert_eq!(meta.text, "levar o cachorro pra passear");
+        assert_eq!(meta.priority, None);
+        assert_eq!(meta.due, None);
+        assert_eq!(meta.project, None);
+    }
+
+    #[test]
+    fn toggle_task_preserves_metadata_byte_for_byte() {
+        let content = "- [ ] pagar boleto !p1 @2026-01-31 #projeto/Finanças\n";
+        let (range, new_line) = toggle_task(content, 0).unwrap();
+        assert_eq!(
+            new_line,
+            "- [x] pagar boleto !p1 @2026-01-31 #projeto/Finanças\n"
+        );
+        assert_eq!(
+            &content[range.clone()],
+            "- [ ] pagar boleto !p1 @2026-01-31 #projeto/Finanças\n"
+        );
+        let updated = format!(
+            "{}{}{}",
+            &content[..range.start],
+            new_line,
+            &content[range.end..]
+        );
+        // Second toggle restores the original line exactly.
+        let (_, back) = toggle_task(&updated, 0).unwrap();
+        assert_eq!(back, content);
     }
 
     #[test]

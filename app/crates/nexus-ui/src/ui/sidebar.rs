@@ -1,4 +1,7 @@
-use crate::app::{BrowserMode, Command, ContextMenuState, Dialog, NexusApp, Sidebar, ToastKind};
+use crate::app::{
+    filter_sort_tasks, BrowserMode, Command, ContextMenuState, Dialog, NexusApp, Sidebar,
+    TaskDueFilter, TaskFilter, TaskPriorityFilter, ToastKind,
+};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::ui::{search, widgets};
@@ -1089,6 +1092,9 @@ struct TaskRow {
     text: String,
     /// Pre-formatted "em {note_title}" secondary label.
     secondary: String,
+    priority: Option<u8>,
+    due: Option<String>,
+    project: Option<String>,
 }
 
 fn task_rows(app: &NexusApp, ui: &Ui) -> Arc<Vec<TaskRow>> {
@@ -1112,6 +1118,9 @@ fn task_rows(app: &NexusApp, ui: &Ui) -> Arc<Vec<TaskRow>> {
                 done: task.done,
                 text: task.text.clone(),
                 secondary: format!("em {}", task.note_title),
+                priority: task.priority,
+                due: task.due.clone(),
+                project: task.project.clone(),
             })
             .collect();
         let rows = Arc::new(rows);
@@ -1124,6 +1133,82 @@ fn task_rows(app: &NexusApp, ui: &Ui) -> Arc<Vec<TaskRow>> {
         );
         rows
     })
+}
+
+/// Distinct project names in the current task list, ordered
+/// case-insensitively; two names differing only in case collapse into one
+/// entry (the first form seen).
+fn distinct_projects(tasks: &[TaskRow]) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    for name in tasks.iter().filter_map(|task| task.project.as_ref()) {
+        let lower = name.to_lowercase();
+        if !seen.iter().any(|existing| existing.to_lowercase() == lower) {
+            seen.push(name.clone());
+        }
+    }
+    seen.sort_by_key(|name| name.to_lowercase());
+    seen
+}
+
+/// Compact segmented filters for the Tasks panel (transient state).
+fn task_filter_controls(app: &mut NexusApp, ui: &mut Ui, projects: &[String]) {
+    let font = theme::font(10.5, theme::proportional());
+    let small = |text: &str| RichText::new(text).font(font.clone());
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let priority = app.tasks_priority;
+        egui::ComboBox::from_id_salt("tasks_filter_priority")
+            .selected_text(small(match priority {
+                TaskPriorityFilter::All => "Prioridade: Todas",
+                TaskPriorityFilter::High => "Prioridade: Alta",
+                TaskPriorityFilter::Medium => "Prioridade: Média",
+                TaskPriorityFilter::Low => "Prioridade: Baixa",
+                TaskPriorityFilter::Unprioritized => "Prioridade: Sem",
+            }))
+            .width(96.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut app.tasks_priority, TaskPriorityFilter::All, "Todas");
+                ui.selectable_value(&mut app.tasks_priority, TaskPriorityFilter::High, "Alta");
+                ui.selectable_value(&mut app.tasks_priority, TaskPriorityFilter::Medium, "Média");
+                ui.selectable_value(&mut app.tasks_priority, TaskPriorityFilter::Low, "Baixa");
+                ui.selectable_value(
+                    &mut app.tasks_priority,
+                    TaskPriorityFilter::Unprioritized,
+                    "Sem prioridade",
+                );
+            });
+        let project = app.tasks_project.clone();
+        let project_label = match &project {
+            Some(name) => format!("Projeto: {name}"),
+            None => "Projeto: Todos".to_string(),
+        };
+        egui::ComboBox::from_id_salt("tasks_filter_project")
+            .selected_text(small(&project_label))
+            .width(110.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut app.tasks_project, None, "Todos");
+                for name in projects {
+                    ui.selectable_value(&mut app.tasks_project, Some(name.clone()), name);
+                }
+            });
+        let due = app.tasks_due;
+        egui::ComboBox::from_id_salt("tasks_filter_due")
+            .selected_text(small(match due {
+                TaskDueFilter::All => "Prazo: Todas",
+                TaskDueFilter::Overdue => "Prazo: Vencidas",
+                TaskDueFilter::Today => "Prazo: Hoje",
+                TaskDueFilter::Without => "Prazo: Sem prazo",
+            }))
+            .width(90.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut app.tasks_due, TaskDueFilter::All, "Todas");
+                ui.selectable_value(&mut app.tasks_due, TaskDueFilter::Overdue, "Vencidas");
+                ui.selectable_value(&mut app.tasks_due, TaskDueFilter::Today, "Hoje");
+                ui.selectable_value(&mut app.tasks_due, TaskDueFilter::Without, "Sem prazo");
+            });
+        ui.checkbox(&mut app.tasks_show_done, "Mostrar concluídas")
+            .on_hover_text("Mostra as tarefas concluídas por cima dos filtros");
+    });
 }
 
 fn tasks_panel(app: &mut NexusApp, ui: &mut Ui) {
@@ -1153,11 +1238,20 @@ fn tasks_panel(app: &mut NexusApp, ui: &mut Ui) {
                 return;
             }
 
-            let mut show_done = app.tasks_show_done;
-            if ui.checkbox(&mut show_done, "Mostrar concluídas").changed() {
-                app.tasks_show_done = show_done;
-            }
-            ui.add_space(4.0);
+            let projects = distinct_projects(&rows);
+            task_filter_controls(app, ui, &projects);
+
+            // Filter + order is a pure function over the task list; the row
+            // cache stays untouched, so switching filters never serves a
+            // stale line. Indices map 1:1 onto `rows`.
+            let criteria = TaskFilter {
+                priority: app.tasks_priority,
+                project: app.tasks_project.clone(),
+                due: app.tasks_due,
+                show_done: app.tasks_show_done,
+                today: nexus_storage::vault::today_key(),
+            };
+            let shown = filter_sort_tasks(&app.tasks, &criteria);
 
             let total = rows.len();
             let done_count = rows.iter().filter(|t| t.done).count();
@@ -1168,13 +1262,18 @@ fn tasks_panel(app: &mut NexusApp, ui: &mut Ui) {
             );
             ui.add_space(6.0);
 
+            if shown.is_empty() {
+                ui.label(
+                    RichText::new("Nenhuma tarefa neste filtro.")
+                        .font(theme::font(12.0, theme::proportional()))
+                        .color(p.muted),
+                );
+                return;
+            }
+
+            let today = criteria.today;
             // Only tasks actually on screen are selectable.
-            let visible: Vec<usize> = rows
-                .iter()
-                .enumerate()
-                .filter(|(_, task)| app.tasks_show_done || !task.done)
-                .map(|(i, _)| i)
-                .collect();
+            let visible: Vec<usize> = (0..shown.len()).collect();
             let nav = widgets::ListNav::new("nexus.sidebar.tasks");
             let (selected, activate) = nav.handle(ui, visible.len());
             let focused = nav.focused(ui);
@@ -1184,7 +1283,7 @@ fn tasks_panel(app: &mut NexusApp, ui: &mut Ui) {
             let mut toggle: Option<(String, usize)> = None;
             let mut open: Option<(String, usize)> = None;
             for (slot, &idx) in visible.iter().enumerate() {
-                let task = &rows[idx];
+                let task = &rows[shown[idx]];
                 let width = ui.available_width();
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
                 let fill = if resp.hovered() {
@@ -1213,7 +1312,15 @@ fn tasks_panel(app: &mut NexusApp, ui: &mut Ui) {
                     nav.select(ui, slot);
                     toggle = Some((task.rel.clone(), task.line));
                 }
-                let color = if task.done { p.faint } else { p.text };
+                let overdue =
+                    !task.done && task.due.as_deref().is_some_and(|day| day < today.as_str());
+                let color = if overdue {
+                    p.danger
+                } else if task.done {
+                    p.faint
+                } else {
+                    p.text
+                };
                 ui.painter().text(
                     pos2(rect.left() + 34.0, rect.top() + 9.0),
                     Align2::LEFT_TOP,
@@ -1225,12 +1332,34 @@ fn tasks_panel(app: &mut NexusApp, ui: &mut Ui) {
                     theme::font(12.0, theme::medium()),
                     color,
                 );
+                // Secondary line: "em {nota}" plus metadata badges.
+                let mut badges: Vec<String> = Vec::new();
+                match task.priority {
+                    Some(1) => badges.push("Alta".to_string()),
+                    Some(2) => badges.push("Média".to_string()),
+                    Some(_) => badges.push("Baixa".to_string()),
+                    None => {}
+                }
+                if overdue {
+                    badges.push("Vencida".to_string());
+                }
+                if let Some(day) = &task.due {
+                    badges.push(day.clone());
+                }
+                if let Some(project) = &task.project {
+                    badges.push(format!("#projeto/{project}"));
+                }
+                let secondary = if badges.is_empty() {
+                    task.secondary.clone()
+                } else {
+                    format!("{} · {}", task.secondary, badges.join(" · "))
+                };
                 ui.painter().text(
                     pos2(rect.left() + 34.0, rect.top() + 25.0),
                     Align2::LEFT_TOP,
-                    &task.secondary,
+                    &secondary,
                     theme::font(10.0, theme::proportional()),
-                    p.faint,
+                    if overdue { p.danger } else { p.faint },
                 );
                 if resp.clicked() {
                     nav.select(ui, slot);
@@ -1239,7 +1368,7 @@ fn tasks_panel(app: &mut NexusApp, ui: &mut Ui) {
             }
             if activate {
                 if let Some(&idx) = visible.get(selected) {
-                    let task = &rows[idx];
+                    let task = &rows[shown[idx]];
                     toggle = Some((task.rel.clone(), task.line));
                 }
             }

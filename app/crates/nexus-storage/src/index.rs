@@ -30,6 +30,16 @@ pub struct IndexedTask {
     pub done: bool,
     /// Title of the containing note.
     pub note_title: String,
+    /// Inline `!p1`–`!p3` priority. Snapshots written before this existed
+    /// load as `None` and are re-derived on the next reindex.
+    #[serde(default)]
+    pub priority: Option<u8>,
+    /// Inline `@YYYY-MM-DD` due date.
+    #[serde(default)]
+    pub due: Option<String>,
+    /// First inline `#projeto/<name>` on the line.
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -198,7 +208,9 @@ fn title_from_rel(rel: &str) -> String {
 }
 
 /// Extracts markdown checkbox items using the same rules as the UI's task
-/// sidebar, including ignoring checkboxes inside fenced code blocks.
+/// sidebar, including ignoring checkboxes inside fenced code blocks. Inline
+/// metadata (`!p1`, `@2026-01-31`, `#projeto/x`) is parsed once here by the
+/// core's single task parser and stored alongside the clean text.
 fn extract_tasks(content: &str, rel: &str, title: &str) -> Vec<IndexedTask> {
     let mut tasks = Vec::new();
     let mut in_code = false;
@@ -211,26 +223,19 @@ fn extract_tasks(content: &str, rel: &str, title: &str) -> Vec<IndexedTask> {
         if in_code {
             continue;
         }
-        let (done, text) = if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
-            (false, rest)
-        } else if let Some(rest) = trimmed.strip_prefix("* [ ] ") {
-            (false, rest)
-        } else if let Some(rest) = trimmed
-            .strip_prefix("- [x] ")
-            .or_else(|| trimmed.strip_prefix("- [X] "))
-            .or_else(|| trimmed.strip_prefix("* [x] "))
-            .or_else(|| trimmed.strip_prefix("* [X] "))
-        {
-            (true, rest)
-        } else {
+        let Some((done, body)) = markdown::task_line_body(trimmed) else {
             continue;
         };
+        let meta = markdown::parse_task_metadata(body);
         tasks.push(IndexedTask {
             rel: rel.to_string(),
             line: line_no,
-            text: text.trim().to_string(),
+            text: meta.text,
             done,
             note_title: title.to_string(),
+            priority: meta.priority,
+            due: meta.due,
+            project: meta.project,
         });
     }
     tasks
@@ -2076,6 +2081,46 @@ mod tests {
         idx.sync_from_vault(&vault);
         assert!(idx.get("B.md").is_none());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tasks_carry_inline_metadata() {
+        let mut idx = Index::default();
+        idx.upsert(
+            "Notas/M.md",
+            "- [ ] pagar boleto !p1 @2026-01-31 #projeto/Finanças\n- [x] revisar !P2 #projeto/app\n",
+        );
+        let tasks = &idx.get("Notas/M.md").unwrap().tasks;
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].text, "pagar boleto");
+        assert_eq!(tasks[0].priority, Some(1));
+        assert_eq!(tasks[0].due.as_deref(), Some("2026-01-31"));
+        assert_eq!(tasks[0].project.as_deref(), Some("Finanças"));
+        // Case is preserved for display; priority letter is case-insensitive.
+        assert_eq!(tasks[1].priority, Some(2));
+        assert_eq!(tasks[1].project.as_deref(), Some("app"));
+        assert_eq!(tasks[1].due, None);
+    }
+
+    #[test]
+    fn legacy_snapshot_without_task_fields_backfills_none() {
+        let dir =
+            std::env::temp_dir().join(format!("nexus-legacy-task-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".nexus")).unwrap();
+        // A snapshot from before the metadata existed carries tasks with no
+        // `priority`/`due`/`project` fields; serde defaults fill them as None.
+        let json = r#"{"version":2,"entries":[{"rel":"A.md","title":"A","content":"","lower":"","tags":[],"words":0,"chars":0,"links":[],"headings":[],"mtime_ms":null,"tasks":[{"rel":"A.md","line":0,"text":"tarefa","done":false,"note_title":"A"}]}],"total_bytes":0,"build_ms":0}"#;
+        fs::write(index_path(&dir), json).unwrap();
+        let idx = load_index(&dir)
+            .expect("legacy snapshot should load")
+            .into_index();
+        let tasks = &idx.get("A.md").unwrap().tasks;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].priority, None);
+        assert_eq!(tasks[0].due, None);
+        assert_eq!(tasks[0].project, None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
