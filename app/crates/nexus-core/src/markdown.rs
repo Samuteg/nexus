@@ -146,9 +146,12 @@ pub fn is_valid_value(value: &str) -> bool {
 
 /// Writes `props` as the note's frontmatter, editing only the lines that
 /// changed: untouched property lines keep their original bytes (indentation,
-/// quoting, list style) and the rest of the document is spliced in
+/// quoting, list style) and lines the parser does not understand (comments,
+/// blank lines, stray `- item` continuations) are reemitted byte-for-byte in
+/// their original position. The rest of the document is spliced in
 /// byte-for-byte. A note without frontmatter gains a new block at the top;
-/// clearing every property removes the block.
+/// clearing every property removes the block. Keys are matched
+/// case-insensitively and the original spelling of an edited key is kept.
 pub fn replace_frontmatter(content: &str, props: &[(String, String)]) -> String {
     let newline = if content.split('\n').next().unwrap_or("").ends_with('\r') {
         "\r\n"
@@ -185,87 +188,132 @@ pub fn replace_frontmatter(content: &str, props: &[(String, String)]) -> String 
         return body.to_string();
     }
 
-    // Group the existing block lines by property: a `key:` line with an empty
-    // value continues into the `- item` lines that follow, mirroring
-    // `parse_frontmatter`. Unrecognised lines (no colon) are ignored, as
-    // there is nothing to match them against.
-    struct Group {
-        key: String,
-        value: String,
-        lines: Vec<String>,
+    // Walk the block line by line, grouping each property with its `- item`
+    // continuation lines (mirroring `parse_frontmatter`) and keeping every
+    // other line as an orphan chunk that is reemitted untouched.
+    enum Item {
+        Prop {
+            key: String,
+            value: String,
+            lines: Vec<String>,
+        },
+        Orphan {
+            lines: Vec<String>,
+        },
     }
-    let mut groups: Vec<Group> = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
+    let mut orphans: Vec<String> = Vec::new();
     let mut open_list: Option<usize> = None;
-    for line in content[start..end].split('\n') {
+    // The block text always ends with the newline before the closing fence;
+    // drop it so the split does not produce a phantom empty line.
+    let inner = content[start..end].strip_suffix('\n').unwrap_or("");
+    for line in inner.split('\n') {
         let clean = line.trim_end_matches('\r');
         if clean.trim() == "---" {
             continue;
         }
         if clean.trim_start().starts_with("- ") {
-            if let Some(item) = open_list.and_then(|i| groups.get_mut(i)) {
-                if !item.value.is_empty() {
-                    item.value.push_str(", ");
+            if let Some(i) = open_list {
+                if let Some(Item::Prop { value, lines, .. }) = items.get_mut(i) {
+                    if !value.is_empty() {
+                        value.push_str(", ");
+                    }
+                    value.push_str(clean.trim_start()[2..].trim());
+                    lines.push(line.to_string());
+                    continue;
                 }
-                item.value.push_str(clean.trim_start()[2..].trim());
-                item.lines.push(line.to_string());
             }
+            orphans.push(line.to_string());
             continue;
         }
         if let Some((key, value)) = clean.split_once(':') {
             let key = key.trim().to_string();
-            if key.is_empty() {
+            if !key.is_empty() {
+                if !orphans.is_empty() {
+                    items.push(Item::Orphan {
+                        lines: std::mem::take(&mut orphans),
+                    });
+                }
+                let value = normalize_prop_value(value);
+                open_list = if value.is_empty() {
+                    Some(items.len())
+                } else {
+                    None
+                };
+                items.push(Item::Prop {
+                    key,
+                    value,
+                    lines: vec![line.to_string()],
+                });
                 continue;
             }
-            let value = normalize_prop_value(value);
-            open_list = if value.is_empty() {
-                Some(groups.len())
-            } else {
-                None
-            };
-            groups.push(Group {
-                key,
-                value,
-                lines: vec![line.to_string()],
-            });
         }
+        orphans.push(line.to_string());
+    }
+    if !orphans.is_empty() {
+        items.push(Item::Orphan { lines: orphans });
     }
 
-    // Rebuild the block in `props` order, reusing the original line bytes
+    // Match each source property to the requested one (first
+    // case-insensitive match wins; later duplicates of the same key are left
+    // unmatched and therefore dropped).
+    let mut claimed = vec![false; props.len()];
+    let assigned: Vec<Option<usize>> = items
+        .iter()
+        .map(|item| match item {
+            Item::Prop { key, .. } => props
+                .iter()
+                .enumerate()
+                .find(|(j, (want, _))| !claimed[*j] && want.to_lowercase() == key.to_lowercase())
+                .map(|(j, _)| {
+                    claimed[j] = true;
+                    j
+                }),
+            Item::Orphan { .. } => None,
+        })
+        .collect();
+
+    // Rebuild the block in source order, reusing the original line bytes
     // whenever a property is untouched.
     let mut out = String::from("---");
     out.push_str(newline);
-    let mut used = vec![false; groups.len()];
-    for (key, value) in props {
-        match groups
-            .iter()
-            .enumerate()
-            .find(|(i, g)| !used[*i] && &g.key == key)
-            .map(|(i, _)| i)
-        {
-            Some(i) => {
-                used[i] = true;
-                let group = &groups[i];
-                if &group.value == value {
-                    for line in &group.lines {
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            Item::Orphan { lines } => {
+                for line in lines {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            Item::Prop { value, lines, .. } => {
+                let Some(j) = assigned[i] else {
+                    // Removed (or duplicate) property: its lines go with it.
+                    continue;
+                };
+                if *value == props[j].1 {
+                    for line in lines {
                         out.push_str(line);
                         out.push('\n');
                     }
                 } else {
                     // Rewrite the line, keeping the original `key:` prefix.
-                    let raw = &group.lines[0];
+                    let raw = &lines[0];
                     let colon = raw.find(':').map(|i| i + 1).unwrap_or(0);
                     out.push_str(&raw[..colon]);
                     out.push(' ');
-                    out.push_str(value);
+                    out.push_str(&props[j].1);
                     out.push_str(newline);
                 }
             }
-            None => {
-                out.push_str(key);
-                out.push_str(": ");
-                out.push_str(value);
-                out.push_str(newline);
-            }
+        }
+    }
+    // Requested properties with no source group (new keys) are appended.
+    for (j, (key, value)) in props.iter().enumerate() {
+        if !claimed[j] {
+            out.push_str(key);
+            out.push_str(": ");
+            out.push_str(value);
+            out.push_str(newline);
         }
     }
     out.push_str("---");
@@ -275,18 +323,54 @@ pub fn replace_frontmatter(content: &str, props: &[(String, String)]) -> String 
 }
 
 /// Validates and writes one frontmatter property, returning the updated text
-/// or `None` when the key or value is not allowed. An existing key has its
-/// value replaced in place; a new key is appended at the end of the block.
+/// or `None` when the key or value is not allowed. An existing key is found
+/// case-insensitively and replaced in place, keeping its position and the
+/// original spelling of the key; any later duplicates of the key are removed.
+/// A new key is appended at the end of the block. An empty value removes the
+/// property instead of writing `key:` with nothing after it.
 pub fn set_frontmatter_property(content: &str, key: &str, value: &str) -> Option<String> {
     if !is_valid_key(key) || !is_valid_value(value) {
         return None;
     }
+    if value.is_empty() {
+        return Some(remove_frontmatter_property(content, key));
+    }
     let (mut props, _) = parse_frontmatter(content);
-    match props.iter_mut().find(|(k, _)| k == key) {
+    let target = key.to_lowercase();
+    match props.iter_mut().find(|(k, _)| k.to_lowercase() == target) {
         Some(slot) => slot.1 = value.to_string(),
         None => props.push((key.to_string(), value.to_string())),
     }
+    // Later duplicates of an edited key are dropped: the first occurrence,
+    // now updated, is the one that survives.
+    let mut seen: Vec<String> = Vec::new();
+    props.retain(|(k, _)| {
+        let lower = k.to_lowercase();
+        if seen.contains(&lower) {
+            false
+        } else {
+            seen.push(lower);
+            true
+        }
+    });
     Some(replace_frontmatter(content, &props))
+}
+
+/// Removes every occurrence of `key` (case-insensitive) from the frontmatter
+/// and returns the updated text; a key that is not present leaves the text
+/// unchanged. Removing the last property removes the whole block.
+pub fn remove_frontmatter_property(content: &str, key: &str) -> String {
+    let (props, _) = parse_frontmatter(content);
+    let target = key.to_lowercase();
+    let kept: Vec<(String, String)> = props
+        .iter()
+        .filter(|(k, _)| k.to_lowercase() != target)
+        .cloned()
+        .collect();
+    if kept.len() == props.len() {
+        return content.to_string();
+    }
+    replace_frontmatter(content, &kept)
 }
 
 pub fn parse_meta(content: &str) -> ParsedMeta {
@@ -1993,5 +2077,93 @@ mod tests {
     fn set_frontmatter_property_creates_frontmatter_when_missing() {
         let updated = set_frontmatter_property("corpo\n", "status", "novo").unwrap();
         assert_eq!(updated, "---\nstatus: novo\n---\ncorpo\n");
+    }
+
+    #[test]
+    fn replace_frontmatter_keeps_comment_and_block_list_of_other_property() {
+        // Probe do QA: comentário antes de uma propriedade em lista em bloco;
+        // editar `title` preserva tudo, byte a byte.
+        let note = "---\n# comentario\n tags:\n  - um\n  - dois\ntitle: X\n---\n# Corpo\n\ntexto\n";
+        let updated = set_frontmatter_property(note, "title", "Y").unwrap();
+        assert_eq!(
+            updated,
+            "---\n# comentario\n tags:\n  - um\n  - dois\ntitle: Y\n---\n# Corpo\n\ntexto\n"
+        );
+    }
+
+    #[test]
+    fn replace_frontmatter_keeps_blank_and_comment_lines_in_place() {
+        // Linha em branco entre propriedades e comentário após a última.
+        let note = "---\nstatus: ativo\n\ntitle: X\n# fim do bloco\n---\ncorpo\n";
+        let updated = set_frontmatter_property(note, "title", "Y").unwrap();
+        assert_eq!(
+            updated,
+            "---\nstatus: ativo\n\ntitle: Y\n# fim do bloco\n---\ncorpo\n"
+        );
+    }
+
+    #[test]
+    fn replace_frontmatter_keeps_comment_between_properties() {
+        let note = "---\na: 1\n# nota sobre b\nb: 2\n---\ncorpo\n";
+        let updated = set_frontmatter_property(note, "b", "3").unwrap();
+        assert_eq!(updated, "---\na: 1\n# nota sobre b\nb: 3\n---\ncorpo\n");
+    }
+
+    #[test]
+    fn replace_frontmatter_keeps_stray_list_item_without_owner() {
+        let note = "---\n- solto\ntitle: X\n---\ncorpo\n";
+        let updated = set_frontmatter_property(note, "title", "Y").unwrap();
+        assert_eq!(updated, "---\n- solto\ntitle: Y\n---\ncorpo\n");
+    }
+
+    #[test]
+    fn set_frontmatter_property_edits_first_duplicate_and_drops_the_rest() {
+        let note = "---\ntitle: A\ntitle: B\n---\ncorpo\n";
+        let updated = set_frontmatter_property(note, "title", "C").unwrap();
+        assert_eq!(updated, "---\ntitle: C\n---\ncorpo\n");
+    }
+
+    #[test]
+    fn set_frontmatter_property_matches_keys_case_insensitively() {
+        let note = "---\nStatus: ativo\n---\ncorpo\n";
+        let updated = set_frontmatter_property(note, "status", "pausa").unwrap();
+        // A grafia original da chave é mantida, na posição original.
+        assert_eq!(updated, "---\nStatus: pausa\n---\ncorpo\n");
+
+        // Chave com acento também é comparada sem distinguir caixa.
+        let note = "---\nTítulo: X\n---\ncorpo\n";
+        let updated = set_frontmatter_property(note, "título", "Y").unwrap();
+        assert_eq!(updated, "---\nTítulo: Y\n---\ncorpo\n");
+    }
+
+    #[test]
+    fn set_frontmatter_property_empty_value_removes_the_property() {
+        let note = "---\nstatus: ativo\noutro: x\n---\ncorpo\n";
+        let updated = set_frontmatter_property(note, "status", "").unwrap();
+        assert_eq!(updated, "---\noutro: x\n---\ncorpo\n");
+        // Remover a última propriedade remove o bloco inteiro.
+        let note = "---\nstatus: ativo\n---\ncorpo\n";
+        assert_eq!(
+            set_frontmatter_property(note, "status", "").unwrap(),
+            "corpo\n"
+        );
+        // Chave que não existe: nada muda.
+        assert_eq!(
+            set_frontmatter_property(note, "inexistente", "").unwrap(),
+            note
+        );
+    }
+
+    #[test]
+    fn remove_frontmatter_property_removes_all_case_insensitive_duplicates() {
+        let note = "---\nStatus: ativo\nstatus: pausa\n---\ncorpo\n";
+        assert_eq!(remove_frontmatter_property(note, "status"), "corpo\n");
+        // Chave ausente deixa o texto igual.
+        let note = "---\nstatus: ativo\n---\ncorpo\n";
+        assert_eq!(remove_frontmatter_property(note, "outro"), note);
+        // Vizinha em lista em bloco preservada ao remover outra.
+        let note = "---\ntags:\n  - um\n  - dois\nstatus: ativo\n---\ncorpo\n";
+        let removed = remove_frontmatter_property(note, "STATUS");
+        assert_eq!(removed, "---\ntags:\n  - um\n  - dois\n---\ncorpo\n");
     }
 }

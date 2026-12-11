@@ -17,6 +17,10 @@ enum Action {
         key: String,
         value: String,
     },
+    RemoveProperty {
+        rel: String,
+        key: String,
+    },
 }
 
 /// Edit state for the properties section, kept in egui memory so it survives
@@ -122,13 +126,17 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                             let field = ui.add(
                                 egui::TextEdit::singleline(&mut props_state.draft)
                                     .id(field_id)
-                                    .desired_width(ui.available_width() - 68.0)
+                                    .desired_width(ui.available_width() - 96.0)
                                     .hint_text("valor"),
                             );
+                            // O editor comita ao perder o foco ou no Enter;
+                            // Esc cancela e vence qualquer commit do mesmo
+                            // frame (perder o foco também é perdido no Esc).
+                            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                             let mut commit =
-                                field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            let mut cancel =
-                                field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                (field.lost_focus() || (field.has_focus() && enter)) && !esc;
+                            let mut cancel = esc;
                             if widgets::icon_button(
                                 ui,
                                 Icon::Check,
@@ -144,8 +152,13 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                                 .clicked()
                             {
                                 cancel = true;
+                                commit = false;
                             }
-                            if commit {
+                            if cancel {
+                                props_state.editing = None;
+                                props_state.draft.clear();
+                                props_state.error = None;
+                            } else if commit {
                                 let value = props_state.draft.trim().to_string();
                                 if markdown::is_valid_value(&value) {
                                     action = Some(Action::EditProperty {
@@ -161,11 +174,6 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                                         "Valor inválido: não pode conter quebras de linha".into(),
                                     );
                                 }
-                            }
-                            if cancel {
-                                props_state.editing = None;
-                                props_state.draft.clear();
-                                props_state.error = None;
                             }
                         } else {
                             ui.label(
@@ -191,6 +199,23 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                                         key,
                                     )))
                                 });
+                            }
+                            if widgets::icon_button(
+                                ui,
+                                Icon::Trash,
+                                11.0,
+                                p.muted,
+                                "Remover propriedade",
+                            )
+                            .clicked()
+                            {
+                                action = Some(Action::RemoveProperty {
+                                    rel: tab_rel.to_string(),
+                                    key: key.clone(),
+                                });
+                                props_state.editing = None;
+                                props_state.draft.clear();
+                                props_state.error = None;
                             }
                         }
                     });
@@ -234,7 +259,10 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
                         } else if !markdown::is_valid_value(&value) {
                             props_state.error =
                                 Some("Valor inválido: não pode conter quebras de linha".into());
-                        } else if props.iter().any(|(k, _)| k == &key) {
+                        } else if props
+                            .iter()
+                            .any(|(k, _)| k.to_lowercase() == key.to_lowercase())
+                        {
                             props_state.error =
                                 Some("Já existe uma propriedade com essa chave".into());
                         } else {
@@ -581,6 +609,8 @@ pub fn show(app: &mut NexusApp, ui: &mut Ui) {
         Some(Action::EditProperty { rel, key, value }) => {
             app.edit_frontmatter_property(&rel, &key, &value)
         }
+        // Valor vazio remove a propriedade (o core trata isso como remoção).
+        Some(Action::RemoveProperty { rel, key }) => app.edit_frontmatter_property(&rel, &key, ""),
         None => {}
     }
 }

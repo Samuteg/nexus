@@ -2870,6 +2870,20 @@ mod tests {
             fs::read_to_string(dir.join("nota.md")).unwrap(),
             "---\nstatus: pausa\nprazo: 2026-01-01\n---\ncorpo\n"
         );
+
+        // Removing a property (empty value) also persists and marks dirty.
+        app.edit_frontmatter_property("nota.md", "prazo", "");
+        assert_eq!(
+            app.tabs[0].session.working_text,
+            "---\nstatus: pausa\n---\ncorpo\n"
+        );
+        assert!(app.tabs[0].dirty(), "remoção deve deixar a nota suja");
+
+        wait_for_saves(&mut app);
+        assert_eq!(
+            fs::read_to_string(dir.join("nota.md")).unwrap(),
+            "---\nstatus: pausa\n---\ncorpo\n"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
