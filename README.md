@@ -1,48 +1,87 @@
 # NEXUS
 
-Sistema de conhecimento pessoal local-first: as notas são arquivos Markdown
-comuns em uma pasta do seu computador, sem nuvem. Um índice SQLite/FTS5 local
-(`<vault>/.nexus/index.sqlite`) acelera busca e links; a fonte da verdade
-continuam sendo os arquivos Markdown.
+Sistema de conhecimento pessoal **local-first** para Linux: suas notas são
+arquivos Markdown comuns numa pasta do seu computador (o *vault*), sem nuvem
+obrigatória. Um índice derivado em SQLite/FTS5 (`<vault>/.nexus/`) acelera
+busca, backlinks e grafo; a fonte da verdade continuam sendo os `.md`.
 
-- `app/` — workspace Cargo do aplicativo desktop em Rust + egui/eframe:
-  - `crates/nexus-core` — domínio puro (parser Markdown, relógio, tipos de tema); sem egui, sem SQLite.
-  - `crates/nexus-storage` — persistência (vault Markdown, índice, fila de salvamento, configurações).
-  - `crates/nexus-ui` — interface egui/eframe, binário `nexus`.
-- `PRODUCT.md`, `PRD.md`, `REDESIGN_PLAN.md` — produto, requisitos e plano de
-  redesenho. **Atenção:** Tauri e React nesses documentos são visão de longo
-  prazo, não a implementação atual. O app hoje é egui
-  puro, com índice derivado em memória espelhado em SQLite/FTS5
-  (`<vault>/.nexus/index.sqlite`) e snapshot JSON de recuperação
-  (`<vault>/.nexus/index.json`). Configuração em JSON.
+![Workspace do NEXUS: vault de exemplo com editor, conexões, tags e backlinks](docs/assets/nexus-workspace.png)
 
-Mapa de onde mora cada tipo de documento (`.spec/`, `docs/`, `app/docs/`):
-ver [`docs/README.md`](docs/README.md).
+## Índice de documentação
 
-## Requisitos
+Toda a documentação mora em [`docs/`](docs/README.md), com duas exceções
+justificadas abaixo (`.spec/`, do motor de especificação, e manuais em
+`app/docs/`, ao lado das ferramentas que documentam).
 
-- Rust estável (`rustup`).
-- Linux: bibliotecas de X11 ou Wayland em runtime (`libX11`, `libwayland-client`,
-  `libxkbcommon`).
+| Documento | Caminho | Para quê |
+|---|---|---|
+| Arquitetura | [`docs/architecture.md`](docs/architecture.md) | Visão técnica completa: crates, fluxo de dados, UI, build/CI, diagramas |
+| Mapa de documentação | [`docs/README.md`](docs/README.md) | Quem é dono de cada casa (`docs/`, `.spec/`, `app/docs/`) |
+| Produto | [`docs/product/PRODUCT.md`](docs/product/PRODUCT.md) | Posicionamento, público e proposta de valor |
+| Requisitos | [`docs/product/PRD.md`](docs/product/PRD.md) | PRD: objetivos, princípios e visão futura |
+| Redesenho | [`docs/product/REDESIGN_PLAN.md`](docs/product/REDESIGN_PLAN.md) | Plano de redesenho da interface |
+| Decisões de arquitetura | [`docs/decisions/ADR-0001-modularizacao-workspace.md`](docs/decisions/ADR-0001-modularizacao-workspace.md), [`ADR-0002-quebra-circular-settings-theme.md`](docs/decisions/ADR-0002-quebra-circular-settings-theme.md) | Modularização em 3 crates e quebra do ciclo settings/theme |
+| Refatoração (encerrada) | [`docs/refactoring/ETAPA-3-relatorio-final.md`](docs/refactoring/ETAPA-3-relatorio-final.md) | Relatório final da modularização |
+| Histórico de etapas | [`docs/archive/README.md`](docs/archive/README.md) | Índice das auditorias ETAPA 5–9 e Fases B.11/B.12 (arquivo morto, não é fonte de verdade) |
+| Planos de agente | [`docs/superpowers/plans/2026-11-18-modularizacao.md`](docs/superpowers/plans/2026-11-18-modularizacao.md), [`docs/superpowers/sdd/modularizacao/progress.md`](docs/superpowers/sdd/modularizacao/progress.md) | Plano de execução e progresso SDD da modularização |
+| Empacotamento Linux | [`app/docs/packaging-linux.md`](app/docs/packaging-linux.md) | Manual ao lado de `app/tools/package-linux.sh` |
+| Benchmark de escala | [`app/docs/scale-benchmark.md`](app/docs/scale-benchmark.md) | Manual ao lado de `app/tools/scale-bench.sh` |
+| Ferramentas locais | [`app/tools/README.md`](app/tools/README.md) | Inventário de `app/tools/` (nextest, machete, deny) |
+| Spec-driven | `.spec/constituicao.md`, `.spec/fundacao/`, `.spec/arquitetura/`, `.spec/encerramento/`, `.spec/verification/` | Artefatos do motor `onp-spec`: a constituição fica **nesse caminho exato** porque o motor a lê assim; `verification/` guarda as provas |
+| Changelog | [`CHANGELOG.md`](CHANGELOG.md) | Registro factual das etapas, com datas de commits reais |
+| Board Miro | [NEXUS - Documentação Técnica e de Produto](https://miro.com/app/board/uXjVEDwOEBU=/) | Mesmos diagramas da arquitetura em versão navegável no Miro |
+
+> **Atual × futuro:** Tauri, React, canvas infinito, sincronização e IA em
+> `PRD.md`/`PRODUCT.md` são visão de longo prazo. O app entregue hoje é egui
+> puro, como descrito em [`docs/architecture.md`](docs/architecture.md).
+
+## Funcionalidades atuais
+
+- Editor Markdown com modos edição/leitura, abas, syntax highlighting,
+  completion e tarefas `- [ ]` clicáveis
+- Busca full-text no vault (FTS5), tags, favoritos e painel de tarefas
+- Grafo de links, backlinks e links de saída por nota
+- Propriedades (frontmatter) no painel direito
+- Templates descobertos do vault, autosave assíncrono e lixeira do vault
+- Temas claro/escuro com acentos, fontes embarcadas e `palette` de comandos
+  (`Ctrl+F` busca em todo o vault)
+
+## Arquitetura em 30 segundos
+
+Workspace Cargo em `app/` com três crates e dependência só para dentro:
+
+| Crate | Papel |
+|---|---|
+| `nexus-core` | Domínio puro (parser Markdown, relógio, tipos de tema); sem egui, sem SQLite |
+| `nexus-storage` | Persistência (vault `.md`, índice, SQLite/FTS5, fila de salvamento, configurações) |
+| `nexus-ui` | Aplicação e interface egui/eframe; binário `nexus` |
+
+Detalhes, módulos e diagramas: [`docs/architecture.md`](docs/architecture.md).
 
 ## Compilar e executar
 
-```sh
-cd app
-cargo run
-```
+Requisitos: Rust estável (`rustup`) e, no Linux, bibliotecas de X11 ou
+Wayland em runtime (`libX11`, `libwayland-client`, `libxkbcommon`).
 
 ```sh
 cd app
-cargo test          # testes unitários
-cargo build --release
+cargo run                 # abre o app (pede um vault na tela Welcome)
+cargo run --release       # build otimizado
+cargo test --workspace    # 279 testes (1 de benchmark ignorado)
+```
+
+Outras portas de entrada:
+
+```sh
+nexus /caminho/do/vault               # abre direto num vault
+cargo run -- --screenshot /tmp/n.png  # smoke test: abre a janela e grava PNG
 ```
 
 ### Sobre o link (`app/.cargo/config.toml`)
 
 O app carrega `libX11`/`libwayland-client` em tempo de execução (`dlopen`).
-Binários musl totalmente estáticos não suportam `dlopen`, e o winit aborta com
-`Dynamic loading not supported`. A configuração suportada é:
+Binários musl totalmente estáticos não suportam `dlopen`, e o winit aborta
+com `Dynamic loading not supported`. A configuração suportada é:
 
 ```toml
 [build]
@@ -56,19 +95,50 @@ relocar (`symbol not found: rust_eh_personality`).
 ## Onde ficam os dados
 
 - **Notas:** na pasta do vault escolhido (Markdown puro).
+- **Índice derivado:** `<vault>/.nexus/` (`index.sqlite`, `index.json`,
+  lixeira). Pode ser apagado: é reconstruído a partir dos `.md`.
 - **Configuração e estado:** `$XDG_DATA_HOME/nexus/settings.json`
   (normalmente `~/.local/share/nexus/settings.json`).
-- **Vault de exemplo:** `$XDG_DATA_HOME/nexus/vault-de-exemplo`, criado apenas
-  quando o app é aberto com `--screenshot` e não há vault configurado.
+- **Vault de exemplo:** `$XDG_DATA_HOME/nexus/vault-de-exemplo`, criado
+  apenas quando o app é aberto com `--screenshot` sem vault configurado.
 
-## Verificação rápida
+## Qualidade
 
-O binário sabe tirar um screenshot de si mesmo, o que serve como smoke test de
-que a janela abre e o tema renderiza:
+Os mesmos quatro gates rodam localmente e no CI
+(`.github/workflows/ci.yml`, na raiz porque o Actions não dispara de
+subdiretório):
 
 ```sh
 cd app
-cargo run -- --screenshot /tmp/nexus.png
+cargo fmt --all -- --check
+cargo build --workspace --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-Sai com código 0 e grava o PNG; se falhar, o erro aparece no stderr.
+Empacotamento Linux (tarball em `app/dist/` ou instalação local):
+`app/tools/package-linux.sh` — manual em
+[`app/docs/packaging-linux.md`](app/docs/packaging-linux.md).
+
+## Estrutura do repositório
+
+```text
+nexus/
+├── README.md · CHANGELOG.md          # entrada pública e histórico factual
+├── docs/                             # documentação do projeto
+│   ├── architecture.md               # arquitetura e diagramas
+│   ├── product/                      # PRODUCT, PRD, REDESIGN_PLAN
+│   ├── decisions/                    # ADRs
+│   ├── refactoring/ · archive/       # relatórios e histórico encerrado
+│   ├── superpowers/                  # planos de execução de agentes
+│   └── assets/nexus-workspace.png    # screenshot do workspace
+├── .spec/                            # motor spec-driven (caminhos fixos)
+│   ├── constituicao.md               # lida pelo motor neste caminho exato
+│   ├── fundacao/ · arquitetura/ · encerramento/
+│   └── verification/                 # provas do motor
+├── .github/workflows/ci.yml          # CI (raiz: o Actions exige)
+└── app/                              # workspace Cargo
+    ├── crates/nexus-core · nexus-storage · nexus-ui
+    ├── packaging/ · assets/fonts/ · tools/
+    └── docs/                         # manuais ao lado das tools
+```

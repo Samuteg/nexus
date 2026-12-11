@@ -4,6 +4,18 @@ Registro factual das etapas de refatoração (SPEC-REFAC-001).
 Datas = commits Git reais. Nenhuma funcionalidade de produto é listada aqui;
 apenas estado da base de código.
 
+## [2026-12-11] Documentação reorganizada e README como índice
+
+- `PRODUCT.md`, `PRD.md` e `REDESIGN_PLAN.md` movidos da raiz para
+  `docs/product/` (conteúdo intacto, via `git mv`).
+- Novo `docs/architecture.md` com diagramas de arquitetura, fluxo de dados,
+  camadas da UI e pipeline de build/CI/pacote, espelhando o board Miro do
+  projeto; screenshot do workspace em `docs/assets/nexus-workspace.png`.
+- `README.md` reescrito como índice: tabela com o caminho de cada documento.
+  `docs/README.md` vira o mapa de propriedade, incluindo as exceções de
+  caminho fixo do motor spec-driven (`.spec/constituicao.md`,
+  `.spec/verification/`), que permanecem fora de `docs/`.
+
 ## [2026-11-26] Etapa dedicada — itens pendentes da auditoria
 
 - SQLite/FTS5 conectado ao aplicativo: `start_index` abre/cria e migra o banco,
