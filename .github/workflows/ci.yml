@@ -48,8 +48,9 @@ jobs:
       - name: Cache cargo registry and target (keyed by Cargo.lock)
         uses: Swatinem/rust-cache@v2
         with:
-          # Workspace cargo em app/ (chaves relativas à raiz do checkout).
-          workspaces: app -> app/target
+          # Workspace cargo em app/. O segundo segmento é resolvido RELATIVO
+          # ao root da ação (path.join(root, target) → <checkout>/app/target).
+          workspaces: app -> target
 
       - name: Format check
         run: cargo fmt --all -- --check
