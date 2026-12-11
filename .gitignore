@@ -35,3 +35,4 @@ licenses.json
 # Agent/harness state (not product data; kept locally, out of versioning)
 usage.json
 inbox/
+capture/
