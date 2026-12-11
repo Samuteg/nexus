@@ -10,7 +10,8 @@ Documento novo entra na casa do seu assunto:
 | `docs/archive/` | Histórico encerrado de etapas/auditorias; não é fonte de verdade do estado atual. Ver `archive/README.md` | `ETAPA7_1_*`, `AUDITORIA_FASE_B12` |
 | `docs/superpowers/` | Planos de execução e progresso SDD de agentes (superpowers) | `plans/2026-11-18-modularizacao.md`, `sdd/modularizacao/progress.md` |
 | `app/docs/` | Manuais operacionais que acompanham as tools do workspace em `app/` | `packaging-linux.md` (ao lado de `app/tools/package-linux.sh`), `scale-benchmark.md` |
-| Raiz do repo | Visão de produto e entrada pública: `README.md`, `PRODUCT.md`, `PRD.md`, `CHANGELOG.md`, `REDESIGN_PLAN.md` | `PRD.md`/`PRODUCT.md` descrevem também visão futura (Tauri/React); não são o estado atual do código |
+| `docs/product/` | Visão de produto: `PRODUCT.md` (posicionamento), `PRD.md` (requisitos e visão futura), `REDESIGN_PLAN.md` (plano de redesenho) | `PRD.md`/`PRODUCT.md` descrevem também visão futura (Tauri/React); não são o estado atual do código |
+| Raiz do repo | Entrada pública: `README.md` (índice de toda a documentação) e `CHANGELOG.md` (registro factual de etapas) |  |
 
 Em caso de conflito, prevalece o código em `app/crates/` (fronteiras:
 `nexus-core` independente de UI/persistência; `nexus-storage` persiste;
