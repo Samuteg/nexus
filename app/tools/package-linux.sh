@@ -84,22 +84,25 @@ fi
 if [ "$MODE" = "install" ]; then
   PREFIX="${PREFIX:-$HOME/.local}"
   # Convenção de empacotadores: DESTDIR é um prefixo de stage ANTES de PREFIX.
+  # A árvore usr/ do staging vai DIRETO para DEST (bin/, share/...), sem um
+  # segundo nível usr/: ~/.local/bin/nexus, DESTDIR=/tmp/stage --prefix /usr
+  # → /tmp/stage/usr/bin/nexus.
   DEST="${DESTDIR:-}${PREFIX}"
   echo "Instalando em $DEST ..."
   mkdir -p "$DEST"
-  cp -a "$STAGING/usr/." "$DEST/usr/"
+  cp -a "$STAGING/usr/." "$DEST/"
 
   # Atualiza caches apenas se as ferramentas existirem (best-effort).
   if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database "$DEST/usr/share/applications" 2>/dev/null || true
+    update-desktop-database "$DEST/share/applications" 2>/dev/null || true
   fi
   if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-    gtk-update-icon-cache -f "$DEST/usr/share/icons/hicolor" 2>/dev/null || true
+    gtk-update-icon-cache -f "$DEST/share/icons/hicolor" 2>/dev/null || true
   fi
   echo "Instalado:"
-  ls -l "$DEST/usr/bin/nexus" \
-        "$DEST/usr/share/applications/nexus.desktop" \
-        "$DEST/usr/share/icons/hicolor/scalable/apps/nexus.svg"
+  ls -l "$DEST/bin/nexus" \
+        "$DEST/share/applications/nexus.desktop" \
+        "$DEST/share/icons/hicolor/scalable/apps/nexus.svg"
   exit 0
 fi
 
