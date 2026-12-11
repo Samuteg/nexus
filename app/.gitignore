@@ -18,3 +18,9 @@ licenses.json
 tools/advisory-db/
 tools/audit/
 tools/bin/
+# Local machine wrappers (absolute paths / bootstrap of a specific machine; kept local only)
+/cargo
+/cargo-wrapper
+/bin/cargo
+/testpath
+/zigcc
