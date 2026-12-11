@@ -2,10 +2,10 @@
   "testCommand": "cd app && cargo test",
   "reporter": "tap",
   "testGlobs": [
-    "app/src/**/*.rs",
-    "app/tests/**"
+    "app/crates/**/src/**/*.rs",
+    "app/crates/**/tests/**/*.rs"
   ],
   "srcGlobs": [
-    "app/src/**"
+    "app/crates/**/src/**"
   ]
 }
