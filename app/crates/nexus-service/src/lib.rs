@@ -11,4 +11,7 @@
 //!
 //! Nenhuma dependência de GUI é permitida aqui (critério de aceite §5).
 
+pub mod completion;
 pub mod editor_cache;
+pub mod editor_session;
+pub mod editor_sync;

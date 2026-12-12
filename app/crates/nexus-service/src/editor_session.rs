@@ -1,9 +1,10 @@
 //! Edit Session — encapsulates all per-note editing state.
 //!
 //! Extracted from `Tab` to separate edit-session concerns from UI/tab concerns.
-//! This is a pure refactor: behavior must remain identical.
+//! Moved to `nexus-service` in F1/B4 (change of address, not of behavior):
+//! this is a pure refactor; behavior must remain identical.
 
-use super::completion::CompletionState;
+use crate::completion::CompletionState;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};

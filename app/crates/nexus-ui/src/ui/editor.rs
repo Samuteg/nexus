@@ -1194,7 +1194,9 @@ fn editor_view(app: &mut NexusApp, ui: &mut Ui, idx: usize) {
 
                     // Capture the caret for completion detection and mode sync.
                     if let Some(range) = resp.state.cursor.char_range() {
-                        tab.session.reader_sync.capture_cursor(Some(range));
+                        tab.session
+                            .reader_sync
+                            .capture_cursor(range.primary.index, Some(range.secondary.index));
                         let cursor = range.primary.index;
                         let anchor = resp
                             .galley

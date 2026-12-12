@@ -2,8 +2,13 @@
 //!
 //! Coordinates cursor and viewport state between Edit and Read modes.
 //! Maintains character offset → block mapping for seamless mode toggles.
+//!
+//! Moved to `nexus-service` in F1/B4 (change of address, not of behavior).
+//! The one toolkit touchpoint, `capture_cursor`, now takes plain offsets:
+//! the frontend converts its own cursor representation (egui `CCursorRange`
+//! → primary/secondary indices) before calling.
 
-use super::session::{CharBlockMapping, ConflictContext, CursorState, EditorReaderSync};
+use crate::editor_session::{CharBlockMapping, ConflictContext, CursorState, EditorReaderSync};
 use std::ops::Range;
 
 /// Detects if a save-time conflict exists between working text and disk text.
@@ -88,26 +93,20 @@ impl EditorReaderSync {
         if line_no >= lines.len() {
             return None;
         }
-        let line_start = super::session::char_offset_of_line(text, line_no);
+        let line_start = crate::editor_session::char_offset_of_line(text, line_no);
         let line_end = line_start + lines[line_no].len() + 1; // +1 for newline
         Some(line_start..line_end)
     }
 
-    /// Captures cursor state from egui's response.
-    /// Called from `editor_view()` after rendering the TextEdit.
-    pub fn capture_cursor(&mut self, cursor_range: Option<egui::text::CCursorRange>) {
-        if let Some(range) = cursor_range {
-            // When there's no selection, primary == secondary in egui
-            let has_selection = range.primary.index != range.secondary.index;
-            self.edit_cursor = Some(CursorState {
-                primary: range.primary.index,
-                secondary: if has_selection {
-                    Some(range.secondary.index)
-                } else {
-                    None
-                },
-            });
-        }
+    /// Captures cursor state from the frontend's cursor representation.
+    /// Called from `editor_view()` after converting the toolkit cursor to
+    /// plain offsets (primary, and the selection anchor when selected).
+    pub fn capture_cursor(&mut self, primary: usize, secondary: Option<usize>) {
+        let has_selection = secondary.is_some_and(|sec| sec != primary);
+        self.edit_cursor = Some(CursorState {
+            primary,
+            secondary: if has_selection { secondary } else { None },
+        });
     }
 
     /// Returns the line number closest to the current cursor position.
@@ -195,8 +194,7 @@ mod tests {
     #[test]
     fn test_capture_cursor() {
         let mut sync = EditorReaderSync::new();
-        let range = egui::text::CCursorRange::one(egui::text::CCursor::new(10));
-        sync.capture_cursor(Some(range));
+        sync.capture_cursor(10, Some(10));
         assert!(sync.edit_cursor.is_some());
         assert_eq!(sync.edit_cursor.unwrap().primary, 10);
     }
@@ -292,12 +290,9 @@ mod tests {
         let mut sync = EditorReaderSync::new();
         assert!(sync.cursor_pos().is_none());
 
-        // CCursorRange::two(min, max) sets primary=max, secondary=min
-        let range = egui::text::CCursorRange::two(
-            egui::text::CCursor::new(10), // min
-            egui::text::CCursor::new(42), // max - this becomes primary
-        );
-        sync.capture_cursor(Some(range));
+        // The frontend's two-caret range (min=10, max=42) converts to
+        // primary=42, secondary=Some(10) before capture.
+        sync.capture_cursor(42, Some(10));
         assert_eq!(sync.cursor_pos(), Some(42));
     }
 

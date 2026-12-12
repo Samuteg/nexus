@@ -3,6 +3,8 @@
 //! Detects completion triggers at the cursor (`[[` for wiki links, `#` for tags),
 //! builds a filtered list of suggestions from the vault index, and applies the
 //! chosen completion by replacing the trigger text in the editor buffer.
+//!
+//! Moved to `nexus-service` in F1/B4 (change of address, not of behavior).
 
 use nexus_storage::index::Index;
 use std::cmp::Ordering;
