@@ -10,3 +10,5 @@
 //! `spec-backend-nexus-service.md` (§3) e será publicada nas próximas tarefas.
 //!
 //! Nenhuma dependência de GUI é permitida aqui (critério de aceite §5).
+
+pub mod editor_cache;

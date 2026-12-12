@@ -1550,6 +1550,7 @@ dependencies = [
  "egui",
  "image",
  "nexus-core",
+ "nexus-service",
  "nexus-storage",
  "winit",
 ]
