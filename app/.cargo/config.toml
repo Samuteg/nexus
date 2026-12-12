@@ -10,3 +10,10 @@
 # Disabling `crt-static` on its own is what produces a working dynamic binary.
 [build]
 rustflags = ["-C", "target-feature=-crt-static"]
+
+# O text-system Linux do GPUI (fontconfig via yeslogic-fontconfig-sys) pede
+# `pkg-config` no build. Com dlopen ele carrega libfontconfig em runtime e o
+# build dispensa pkg-config — necessário nesta máquina e inócuo nas demais
+# (libfontconfig é dependência de runtime de qualquer desktop Linux).
+[env]
+RUST_FONTCONFIG_DLOPEN = "1"

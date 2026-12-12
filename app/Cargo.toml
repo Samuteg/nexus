@@ -5,6 +5,7 @@ members = [
     "crates/nexus-storage",
     "crates/nexus-service",
     "crates/nexus-ui",
+    "crates/nexus-gpui",
 ]
 
 [workspace.dependencies]

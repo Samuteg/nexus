@@ -1,0 +1,20 @@
+[package]
+name = "nexus-gpui"
+version = "0.1.0"
+edition = "2021"
+description = "Spike GPUI do editor NEXUS (ADR-0003, fase F2)"
+
+[[bin]]
+name = "nexus-gpui"
+path = "src/main.rs"
+
+[dependencies]
+# GPUI pinado em 2026-12-12 na rev abaixo (candidato da onda 1: é a rev que o
+# `main` do zed (7d0c075aec33f8adcf0dd800eaf02e3ab7d1a586) pinava em seu
+# Cargo.toml). Nada de versão flutuante — spike incluído (spec §4.3).
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767", default-features = false, features = ["wayland", "x11", "font-kit"] }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767", features = ["wayland", "x11"] }
+nexus-core = { path = "../nexus-core" }
+nexus-service = { path = "../nexus-service" }
+nexus-storage = { path = "../nexus-storage" }
+unicode-segmentation = "1.12"
