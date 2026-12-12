@@ -1,0 +1,4 @@
+   Compiling nexus-core v0.1.0 (/home/void/Projects/nexus/app/crates/nexus-core)
+   Compiling nexus-storage v0.1.0 (/home/void/Projects/nexus/app/crates/nexus-storage)
+   Compiling nexus v0.1.0 (/home/void/Projects/nexus/app/crates/nexus-ui)
+    Finished `release` profile [optimized] target(s) in 1m 27s
