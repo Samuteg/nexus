@@ -88,7 +88,7 @@ impl CompletionState {
 
 /// Byte offset of a character index, or `None` when the index is past the end.
 ///
-/// `egui` cursors count characters, while string slicing uses bytes. Accented
+/// Toolkit cursors count characters, while string slicing uses bytes. Accented
 /// text makes those two units differ, so every conversion goes through here.
 pub fn byte_index_of_char(text: &str, char_index: usize) -> Option<usize> {
     let mut count = 0usize;
@@ -180,7 +180,7 @@ pub struct CachedTag {
 
 /// Index-derived data used by [`items_from_data`].
 ///
-/// Building it scans the index once; the UI keeps it in egui memory and only
+/// Building it scans the index once; the UI keeps it in frame memory and only
 /// rebuilds it when the entry count changes, so keystrokes never pay for
 /// lowercasing every title/rel or cloning every tag again.
 #[derive(Clone, Debug, Default)]

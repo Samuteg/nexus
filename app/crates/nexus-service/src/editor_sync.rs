@@ -5,7 +5,7 @@
 //!
 //! Moved to `nexus-service` in F1/B4 (change of address, not of behavior).
 //! The one toolkit touchpoint, `capture_cursor`, now takes plain offsets:
-//! the frontend converts its own cursor representation (egui `CCursorRange`
+//! the frontend converts its own cursor representation (toolkit cursor
 //! → primary/secondary indices) before calling.
 
 use crate::editor_session::{CharBlockMapping, ConflictContext, CursorState, EditorReaderSync};

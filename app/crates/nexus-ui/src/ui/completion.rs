@@ -4,10 +4,10 @@
 //! cursor. Keyboard handling happens in `editor.rs` before the text widget so
 //! arrow keys and Enter never leak into the editor buffer.
 
-use crate::application::editor::completion::CompletionState;
 use crate::theme::Palette;
 use crate::ui::widgets;
 use egui::{pos2, Order, Vec2};
+use nexus_service::completion::CompletionState;
 
 /// Renders the completion popup at `anchor` (top-left of the popup).
 /// Updates `state.selected` on hover and returns `Some(index)` when clicked.

@@ -1,10 +1,10 @@
-use crate::application::editor::application::ReaderCache;
-use crate::application::editor::session::{ConflictContext, EditSession};
-use crate::application::editor::sync::detect_conflicts;
 use crate::theme::{self, Palette};
 use egui::{Context, Pos2};
 use nexus_core::markdown;
 use nexus_service::conflict::{ConflictResolver, ResolutionChoice};
+use nexus_service::editor_cache::ReaderCache;
+use nexus_service::editor_session::{ConflictContext, EditSession};
+use nexus_service::editor_sync::detect_conflicts;
 use nexus_storage::index::{self, Backlink, Index, IndexMsg, IndexWithSqlite, SearchHit};
 use nexus_storage::save_queue::{SaveJob, SaveOutcome, SaveWorker};
 use nexus_storage::settings::{self, Settings, ThemeMode, WorkspaceState};
@@ -2171,16 +2171,15 @@ impl NexusApp {
             if !text.is_empty() && text != tab.session.saved_text {
                 if let Some(tab) = self.tabs.get_mut(idx) {
                     tab.session.set_recovery_draft(path.clone());
-                    tab.session.conflict =
-                        Some(crate::application::editor::session::ConflictContext {
-                            rel: rel.clone(),
-                            local_text: tab.session.working_text.clone(),
-                            saved_text: tab.session.saved_text.clone(),
-                            disk_text: tab.session.saved_text.clone(), // placeholder
-                            disk_mtime: tab.disk_mtime.unwrap_or(SystemTime::UNIX_EPOCH),
-                            local_mtime: None,
-                            recovery_text: Some(text),
-                        });
+                    tab.session.conflict = Some(nexus_service::editor_session::ConflictContext {
+                        rel: rel.clone(),
+                        local_text: tab.session.working_text.clone(),
+                        saved_text: tab.session.saved_text.clone(),
+                        disk_text: tab.session.saved_text.clone(), // placeholder
+                        disk_mtime: tab.disk_mtime.unwrap_or(SystemTime::UNIX_EPOCH),
+                        local_mtime: None,
+                        recovery_text: Some(text),
+                    });
                 }
             } else {
                 let _ = std::fs::remove_file(path);
@@ -2877,7 +2876,7 @@ mod tests {
         active_after_removal, filter_sort_tasks, same_path, Dialog, NexusApp, TaskDueFilter,
         TaskFilter, TaskItem, TaskPriorityFilter, ToastKind,
     };
-    use crate::application::editor::application::ReaderCache;
+    use nexus_service::editor_cache::ReaderCache;
     use nexus_storage::settings::Settings;
     use nexus_storage::vault::{recovery_key, today_key};
     use std::fs;

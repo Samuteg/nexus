@@ -1,9 +1,9 @@
 //! Service events — polling, como o app atual.
 //!
-//! O app egui hoje faz polling dirigido por frame (`poll_index`, `poll_saves`,
+//! O app atual faz polling dirigido por frame (`poll_index`, `poll_saves`,
 //! `tick`). O serviço expõe o equivalente sem framework: eventos ficam em uma
 //! fila interna, gerados pelas chamadas síncronas, e o consumidor decide quando
-//! drenar (egui drena no frame; GPUI drena no `notify`). Sem callback
+//! drenar (o frontend drena no frame ou no evento de notificação). Sem callback
 //! obrigatório, sem canal obrigatório (spec-backend-nexus-service.md §3.3).
 //!
 //! P0 mínimo, conforme adendo do CTO: apenas `SaveFinished` e

@@ -203,7 +203,7 @@ pub struct CompletionSuggestion {
 /// Detecta o gatilho de completion na posição do cursor.
 ///
 /// Entrada e saída em **bytes**: internamente a detecção existente é em
-/// índices de caractere (egui conta chars); a fronteira converte, cumprindo o
+/// índices de caractere (o toolkit legado conta chars); a fronteira converte, cumprindo o
 /// adendo sem mudar o comportamento testado de [`completion::detect_trigger`].
 pub fn detect_completion(text: &str, cursor_byte: usize) -> Option<CompletionSuggestion> {
     let cursor = text[..cursor_byte.min(text.len())].chars().count();
