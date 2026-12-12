@@ -1563,6 +1563,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-service"
+version = "0.1.0"
+dependencies = [
+ "nexus-core",
+ "nexus-storage",
+]
+
+[[package]]
 name = "nexus-storage"
 version = "0.1.0"
 dependencies = [

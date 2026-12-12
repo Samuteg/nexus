@@ -1,0 +1,9 @@
+[package]
+name = "nexus-service"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+nexus-core = { path = "../nexus-core" }
+nexus-storage = { path = "../nexus-storage" }
