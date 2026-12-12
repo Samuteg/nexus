@@ -12,10 +12,10 @@ documentam. O [`README.md`](../README.md) da raiz é o índice completo.
 |---|---|---|
 | `architecture.md` | Arquitetura técnica atual (diagramas Mermaid) | Crates, fluxo de dados, camadas da UI, build/CI/pacote, estado × visão |
 | `product/` | Visão de produto | `PRODUCT.md` (posicionamento), `PRD.md` (requisitos e futuro), `REDESIGN_PLAN.md` |
-| `decisions/` | Decisões de arquitetura (ADRs) | ADR-0001 modularização em workspace; ADR-0002 quebra circular settings/theme |
+| `decisions/` | Decisões de arquitetura (ADRs) | ADR-0001 modularização em workspace; ADR-0002 quebra circular settings/theme; ADR-0003 frontend GPUI |
 | `refactoring/` | Relatórios de refatoração encerrados | `ETAPA-3-relatorio-final.md` |
 | `archive/` | Histórico encerrado de etapas/auditorias | ETAPA 5–9 e Fases B.11/B.12; índice em `archive/README.md`. Não é fonte de verdade do estado atual |
-| `superpowers/` | Planos de execução e progresso SDD de agentes | `plans/2026-11-18-modularizacao.md`, `sdd/modularizacao/progress.md` |
+| `superpowers/` | Planos de execução e progresso SDD de agentes | `plans/2026-11-18-modularizacao.md`, `sdd/modularizacao/progress.md`, `plans/2026-12-12-gpui/` (plano mestre + specs Backend/Frontend/QA da migração GPUI) |
 | `assets/` | Imagens usadas nos documentos | `nexus-workspace.png` (screenshot do workspace, usada no README e na arquitetura) |
 
 ## Fora de `docs/` (endereço fixo, não mover sem trocar a ferramenta)
