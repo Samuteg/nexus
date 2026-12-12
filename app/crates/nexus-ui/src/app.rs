@@ -1,10 +1,10 @@
 use crate::application::editor::application::ReaderCache;
 use crate::application::editor::session::{ConflictContext, EditSession};
 use crate::application::editor::sync::detect_conflicts;
-use crate::application::use_cases::{ConflictResolver, ResolutionChoice};
 use crate::theme::{self, Palette};
 use egui::{Context, Pos2};
 use nexus_core::markdown;
+use nexus_service::conflict::{ConflictResolver, ResolutionChoice};
 use nexus_storage::index::{self, Backlink, Index, IndexMsg, IndexWithSqlite, SearchHit};
 use nexus_storage::save_queue::{SaveJob, SaveOutcome, SaveWorker};
 use nexus_storage::settings::{self, Settings, ThemeMode, WorkspaceState};

@@ -2,7 +2,6 @@ use crate::app::{Command, Dialog, NexusApp, Sidebar, ViewMode};
 use crate::application::editor::completion::{self, CompletionItem, CompletionKind};
 use crate::application::editor::session::CharBlockMapping;
 use crate::application::editor::session::ConflictContext;
-use crate::application::use_cases::{ConflictResolver, ResolutionChoice};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::ui::{code_highlight, widgets};
@@ -12,6 +11,7 @@ use egui::{
     Rounding, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use nexus_core::markdown::{self, HighlightKind, InlineStyle, LinkTarget, MdBlock, TableAlignment};
+use nexus_service::conflict::{ConflictResolver, ResolutionChoice};
 use nexus_storage::index::Index;
 use std::collections::HashMap;
 use std::ops::Range;

@@ -3,13 +3,15 @@
 //! Handles three-way merge conflicts that occur during save operations.
 //! Coordinates between the editor session and user interaction for resolution.
 //!
+//! Moved to `nexus-service` in F1/B5 (change of address, not of behavior).
+//!
 //! # Resolution Strategies
 //!
 //! - **Local**: Use the user's pending changes (losing external modifications)
 //! - **External**: Use the disk version (losing local changes)
 //! - **Merged**: Three-way merge of both branches
 
-use super::super::editor::session::ConflictContext;
+use crate::editor_session::ConflictContext;
 
 /// Resolution strategy chosen by the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -6,6 +6,7 @@
 //! completa de `application/` acontece na tarefa B7.
 
 pub use nexus_service::completion;
+pub use nexus_service::conflict;
 pub use nexus_service::editor_cache;
 pub use nexus_service::editor_session as session;
 pub use nexus_service::editor_sync as sync;
