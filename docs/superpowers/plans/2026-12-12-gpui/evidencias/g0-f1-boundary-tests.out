@@ -1,0 +1,15 @@
+   Compiling nexus-service v0.1.0 (/home/void/Projects/nexus/app/crates/nexus-service)
+    Finished `test` profile [optimized + debuginfo] target(s) in 2.33s
+     Running tests/qa_g0_boundary.rs (target/debug/build/nexus-service/67fa39406020bf2b/out/qa_g0_boundary-67fa39406020bf2b)
+
+running 7 tests
+test qa_b02_completion_tag_after_multibyte ... ok
+test qa_b03_apply_edit_unicode_delta_and_selection ... ok
+test qa_b01_completion_multibyte_before_and_inside_wikilink ... ok
+test qa_b04_apply_edit_highlights_invalidated_with_multibyte ... ok
+test qa_b05_highlights_in_range_unicode_window ... ok
+test qa_b06_conflict_returns_disk_text_and_does_not_overwrite ... ok
+test qa_b07_crlf_preserved_on_open ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
