@@ -22,6 +22,7 @@ use gpui::{
 };
 use nexus_service::events::ServiceEvent;
 use nexus_service::service::{EditorService, ServiceError};
+use nexus_service::workspace_service::load_settings;
 use nexus_storage::settings::WorkspaceState;
 use nexus_storage::vault::{TreeNode, Vault};
 use std::cell::RefCell;
@@ -220,10 +221,7 @@ pub fn collect_dir_rels(nodes: &[TreeNode], out: &mut Vec<String>) {
 /// Conjunto de colapsados ao restaurar: espelha o egui — o salvo em
 /// `expanded` mais as pastas do topo (sempre expandidas) ficam abertos;
 /// o resto colapsa.
-pub fn collapsed_from_workspace(
-    tree: &[TreeNode],
-    expanded_saved: &[String],
-) -> HashSet<String> {
+pub fn collapsed_from_workspace(tree: &[TreeNode], expanded_saved: &[String]) -> HashSet<String> {
     let mut expanded: HashSet<String> = expanded_saved.iter().cloned().collect();
     for node in tree {
         if node.is_dir {
@@ -298,11 +296,7 @@ pub fn removal_plan(
     let prefix = format!("{removed}/");
     let hit = |rel: &str| rel == removed || rel.starts_with(&prefix);
     let active_rel = active.and_then(|i| rels.get(i)).cloned();
-    let survivors: Vec<String> = rels
-        .iter()
-        .filter(|rel| !hit(rel))
-        .cloned()
-        .collect();
+    let survivors: Vec<String> = rels.iter().filter(|rel| !hit(rel)).cloned().collect();
     if survivors.is_empty() {
         return (survivors, None);
     }
@@ -365,16 +359,40 @@ pub fn make_workspace_for_path(
     let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
     let demo_vault = [demo_vault_dir(), panels_demo_vault_dir()]
         .iter()
-        .any(|dir| {
-            dir.canonicalize()
-                .map(|c| c == canonical)
-                .unwrap_or(false)
-        });
+        .any(|dir| dir.canonicalize().map(|c| c == canonical).unwrap_or(false));
     let vault = Vault::open(root)?;
     Ok((
         WorkspaceView::from_vault(vault, theme, metrics_enabled, demo_vault),
         pending,
     ))
+}
+
+/// Cria um vault novo (`parent`/`name`) pelo contrato §3.3 do serviço e
+/// devolve a pasta criada, já semeada. `create_vault` não usa o vault do
+/// serviço (só pasta + sementes), então a chamada usa uma instância
+/// descartável sobre o vault de demonstração — nenhum estado real é
+/// tocado antes de abrir a pasta criada. Nome com separador ou pai
+/// inexistente viram erro tipado para a tela, nunca crash.
+pub fn create_vault_at(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let clean = name.trim();
+    if clean.is_empty()
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean == "."
+        || clean == ".."
+    {
+        return Err(service_error_message(&ServiceError::InvalidName {
+            name: name.to_string(),
+        }));
+    }
+    if !parent.is_dir() {
+        return Err(format!("pasta pai não encontrada: {}", parent.display()));
+    }
+    let demo = Vault::open(demo_vault_dir())?;
+    let service = EditorService::new(demo);
+    service
+        .create_vault(parent, clean)
+        .map_err(|err| service_error_message(&err))
 }
 
 struct Tab {
@@ -484,12 +502,7 @@ fn flatten_tree(
 }
 
 impl WorkspaceView {
-    fn from_vault(
-        vault: Vault,
-        theme: Theme,
-        metrics_enabled: bool,
-        demo_vault: bool,
-    ) -> Self {
+    fn from_vault(vault: Vault, theme: Theme, metrics_enabled: bool, demo_vault: bool) -> Self {
         let vault_name = vault.name.clone();
         let vault_root = vault.root.clone();
         let tree = vault.tree.clone();
@@ -515,9 +528,7 @@ impl WorkspaceView {
             service.borrow().workspace_state(&vault_root)
         };
         let collapsed = collapsed_from_workspace(&tree, &ws.expanded);
-        let restore_last = ws
-            .last_note
-            .filter(|rel| note_rels.contains(rel));
+        let restore_last = ws.last_note.filter(|rel| note_rels.contains(rel));
         let mut panels = PanelsState::default();
         panels.open = ws.right_open;
         panels.active = PanelKind::from_key(&ws.sidebar).unwrap_or(PanelKind::Search);
@@ -573,12 +584,7 @@ impl WorkspaceView {
     }
 
     /// Toast da casca (§2.2): empilha no máximo 3, descarta expirados.
-    pub fn push_toast(
-        &mut self,
-        kind: ToastKind,
-        text: impl Into<String>,
-        detail: Option<String>,
-    ) {
+    pub fn push_toast(&mut self, kind: ToastKind, text: impl Into<String>, detail: Option<String>) {
         let now = Instant::now();
         self.toasts.retain(|t| now.duration_since(t.at) < TOAST_TTL);
         while self.toasts.len() >= 3 {
@@ -990,9 +996,7 @@ impl WorkspaceView {
                         self.push_toast(
                             ToastKind::Error,
                             "Erro ao salvar",
-                            error.or_else(|| {
-                                Some(format!("não consegui gravar {rel}"))
-                            }),
+                            error.or_else(|| Some(format!("não consegui gravar {rel}"))),
                         );
                     }
                 }
@@ -1096,8 +1100,7 @@ impl WorkspaceView {
             }
             Err(err) => {
                 let message = service_error_message(&err);
-                self.panels.message =
-                    format!("Não consegui abrir a nota de hoje: {message}");
+                self.panels.message = format!("Não consegui abrir a nota de hoje: {message}");
                 self.push_toast(
                     ToastKind::Error,
                     "Não consegui abrir a nota de hoje",
@@ -1634,8 +1637,7 @@ impl WorkspaceView {
                     );
                 }
                 PanelKind::Today => {
-                    content =
-                        self.today_panel_content(content, &theme, panel_focused, window, cx);
+                    content = self.today_panel_content(content, &theme, panel_focused, window, cx);
                 }
             }
         }
@@ -2452,6 +2454,69 @@ impl Render for WorkspaceView {
     }
 }
 
+/// Edição de campo de texto simples do Welcome (caminho/nome): setas,
+/// Home/End, Backspace/Delete e caracteres sem modificador. Sem IME aqui —
+/// o campo do editor (com IME) é o do `EditorView`.
+fn apply_text_key(text: &mut String, cursor: &mut usize, ev: &KeyDownEvent) {
+    let cur = (*cursor).min(text.len());
+    match ev.keystroke.key.as_ref() {
+        "backspace" => {
+            if cur > 0 {
+                let prev = text[..cur]
+                    .char_indices()
+                    .next_back()
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                text.replace_range(prev..cur, "");
+                *cursor = prev;
+            }
+        }
+        "delete" => {
+            if cur < text.len() {
+                let next = text[cur..]
+                    .char_indices()
+                    .nth(1)
+                    .map(|(i, _)| cur + i)
+                    .unwrap_or(text.len());
+                text.replace_range(cur..next, "");
+            }
+        }
+        "left" => {
+            *cursor = text[..cur]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+        }
+        "right" => {
+            *cursor = text[cur..]
+                .char_indices()
+                .nth(1)
+                .map(|(i, _)| cur + i)
+                .unwrap_or(text.len());
+        }
+        "home" => *cursor = 0,
+        "end" => *cursor = text.len(),
+        _ => {
+            let ks = &ev.keystroke;
+            if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+                return;
+            }
+            if let Some(chars) = &ks.key_char {
+                let mut pos = cur;
+                for c in chars.chars() {
+                    if c.is_control() {
+                        continue;
+                    }
+                    text.insert(pos, c);
+                    pos += c.len_utf8();
+                    *cursor = pos;
+                }
+            }
+        }
+    }
+}
+
 /// Raiz do app: Welcome ou Workspace.
 pub struct RootView {
     theme: Theme,
@@ -2461,9 +2526,19 @@ pub struct RootView {
     welcome_text: String,
     welcome_cursor: usize,
     welcome_focus: FocusHandle,
+    /// Nome do vault a criar (segundo campo do Welcome, §2.1).
+    create_text: String,
+    create_cursor: usize,
+    create_focus: FocusHandle,
+    /// Qual campo recebe o teclado: false = caminho, true = nome.
+    create_field_focused: bool,
+    /// Vaults recentes do perfil (§3.6 `recent_vaults`), sem vault aberto.
+    recents: Vec<String>,
     welcome_error: String,
     pending_rel: Option<String>,
     initial_read: bool,
+    /// Abrir a nota diária logo após entrar pelo botão "hoje" de um recente.
+    pending_daily: bool,
 }
 
 impl RootView {
@@ -2482,9 +2557,15 @@ impl RootView {
             welcome_text: String::new(),
             welcome_cursor: 0,
             welcome_focus: cx.focus_handle(),
+            create_text: String::new(),
+            create_cursor: 0,
+            create_focus: cx.focus_handle(),
+            create_field_focused: false,
+            recents: load_settings().recent_vaults,
             welcome_error: String::new(),
             pending_rel,
             initial_read,
+            pending_daily: false,
         }
     }
 
@@ -2503,6 +2584,8 @@ impl RootView {
     pub fn finish_initial_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pending = self.pending_rel.take();
         let read = self.initial_read;
+        let daily = self.pending_daily;
+        self.pending_daily = false;
         if let ScreenKind::Workspace(ws) = &self.screen {
             let ws = ws.clone();
             ws.update(cx, |ws, cx| {
@@ -2513,6 +2596,16 @@ impl RootView {
                     if read {
                         ws.set_active_read(true, cx);
                     }
+                } else if let Some(rel) = ws.restore_last_note().map(|s| s.to_string()) {
+                    // Restaurar workspace (§3.6): última nota e modo leitura
+                    // salvos, quando a entrada foi pasta/vault (não arquivo).
+                    ws.open_rel(&rel, window, cx);
+                    if ws.restore_read_mode() {
+                        ws.set_active_read(true, cx);
+                    }
+                }
+                if daily {
+                    ws.open_daily_note(window, cx);
                 }
                 // Modo dev (--demo-widgets): o painel nasce focado para a
                 // captura mostrar o anel; fora dele, foco é do editor.
@@ -2551,13 +2644,58 @@ impl RootView {
             cx.notify();
             return;
         }
+        self.pending_daily = false;
         let path = expand_home(&raw);
         self.open_vault_path(path, window, cx);
     }
 
+    /// Cria vault novo (§3.3) na pasta do campo de caminho, com o nome do
+    /// segundo campo, e já abre a pasta criada.
+    fn on_create_vault(
+        &mut self,
+        _ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_parent = self.welcome_text.trim().to_string();
+        if raw_parent.is_empty() {
+            self.welcome_error = "digite a pasta onde o vault será criado".to_string();
+            cx.notify();
+            return;
+        }
+        let parent = expand_home(&raw_parent);
+        match create_vault_at(&parent, &self.create_text) {
+            Ok(folder) => {
+                self.pending_daily = false;
+                self.open_vault_path(folder, window, cx);
+            }
+            Err(e) => {
+                self.welcome_error = e;
+                cx.notify();
+            }
+        }
+    }
+
     fn on_open_demo(&mut self, _ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_daily = false;
         let file = demo_vault_dir().join("demonstracao.md");
         self.open_vault_path(file, window, cx);
+    }
+
+    /// Esquece um vault recente (§3.6): lista local + `settings.json` do
+    /// perfil (mesmo arquivo/escrita atômica do serviço e do egui).
+    fn on_forget_recent(&mut self, root: &Path, cx: &mut Context<Self>) {
+        self.recents = forget_recent_path(&self.recents, root);
+        let mut settings = load_settings();
+        settings.recent_vaults = self.recents.clone();
+        let key = root.to_string_lossy().to_string();
+        if settings.last_vault.as_deref() == Some(key.as_str()) {
+            settings.last_vault = None;
+        }
+        if let Err(err) = settings.save() {
+            eprintln!("nexus-gpui: falha ao esquecer vault recente: {err:?}");
+        }
+        cx.notify();
     }
 
     fn on_focus_welcome(
@@ -2566,7 +2704,19 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.create_field_focused = false;
         let fh = self.welcome_focus.clone();
+        window.focus(&fh, cx);
+    }
+
+    fn on_focus_create_name(
+        &mut self,
+        _ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_field_focused = true;
+        let fh = self.create_focus.clone();
         window.focus(&fh, cx);
     }
 
@@ -2574,60 +2724,10 @@ impl RootView {
         if !self.is_welcome() {
             return;
         }
-        let ks = &ev.keystroke;
-        let cursor = self.welcome_cursor.min(self.welcome_text.len());
-        match ks.key.as_ref() {
-            "backspace" => {
-                if cursor > 0 {
-                    let prev = self.welcome_text[..cursor]
-                        .char_indices()
-                        .next_back()
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
-                    self.welcome_text.replace_range(prev..cursor, "");
-                    self.welcome_cursor = prev;
-                }
-            }
-            "delete" => {
-                if cursor < self.welcome_text.len() {
-                    let next = self.welcome_text[cursor..]
-                        .char_indices()
-                        .nth(1)
-                        .map(|(i, _)| cursor + i)
-                        .unwrap_or(self.welcome_text.len());
-                    self.welcome_text.replace_range(cursor..next, "");
-                }
-            }
-            "left" => {
-                self.welcome_cursor = self.welcome_text[..cursor]
-                    .char_indices()
-                    .next_back()
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
-            }
-            "right" => {
-                self.welcome_cursor = self.welcome_text[cursor..]
-                    .char_indices()
-                    .nth(1)
-                    .map(|(i, _)| cursor + i)
-                    .unwrap_or(self.welcome_text.len());
-            }
-            "home" => self.welcome_cursor = 0,
-            "end" => self.welcome_cursor = self.welcome_text.len(),
-            _ => {
-                if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
-                    return;
-                }
-                if let Some(chars) = &ks.key_char {
-                    for c in chars.chars() {
-                        if c.is_control() {
-                            continue;
-                        }
-                        self.welcome_text.insert(cursor, c);
-                        self.welcome_cursor = cursor + c.len_utf8();
-                    }
-                }
-            }
+        if self.create_field_focused {
+            apply_text_key(&mut self.create_text, &mut self.create_cursor, ev);
+        } else {
+            apply_text_key(&mut self.welcome_text, &mut self.welcome_cursor, ev);
         }
         cx.notify();
     }
@@ -2647,6 +2747,12 @@ impl Render for RootView {
                     "{}▍{}",
                     &self.welcome_text[..cursor],
                     &self.welcome_text[cursor..]
+                );
+                let create_cursor = self.create_cursor.min(self.create_text.len());
+                let create_display = format!(
+                    "{}▍{}",
+                    &self.create_text[..create_cursor],
+                    &self.create_text[create_cursor..]
                 );
                 let mut column = div()
                     .w(px(520.0))
@@ -2677,7 +2783,36 @@ impl Render for RootView {
                             .border_1()
                             .border_color(theme.border)
                             .text_size(px(14.0))
-                            .child(display),
+                            .child(display)
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_focus_welcome)),
+                    )
+                    .child(
+                        div()
+                            .id("welcome-create-name")
+                            .h(px(38.0))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_size(px(14.0))
+                            .track_focus(&self.create_focus)
+                            .child(
+                                if self.create_text.is_empty() && !self.create_field_focused {
+                                    div()
+                                        .text_color(theme.faint)
+                                        .child("nome do novo vault (para Criar vault)")
+                                } else {
+                                    div().child(create_display)
+                                },
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(Self::on_focus_create_name),
+                            ),
                     );
                 if !self.welcome_error.is_empty() {
                     let err = self.welcome_error.clone();
@@ -2713,6 +2848,21 @@ impl Render for RootView {
                                     .px(px(14.0))
                                     .py(px(8.0))
                                     .rounded(px(8.0))
+                                    .bg(theme.accent)
+                                    .text_color(theme.on_accent)
+                                    .text_size(px(13.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .child("Criar vault")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::on_create_vault),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(8.0))
+                                    .rounded(px(8.0))
                                     .bg(theme.panel)
                                     .border_1()
                                     .border_color(theme.border)
@@ -2732,6 +2882,91 @@ impl Render for RootView {
                             .child("ou inicie pelo terminal: nexus-gpui <caminho-do-vault>"),
                     );
 
+                // Recentes do perfil (§3.6): clique abre, "hoje" abre na
+                // nota diária, "esquecer" remove do perfil.
+                if !self.recents.is_empty() {
+                    let mut section = div().flex().flex_col().gap(px(4.0)).child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.faint)
+                            .child("Recentes"),
+                    );
+                    for recent in self.recents.clone() {
+                        let root = PathBuf::from(&recent);
+                        let label = root
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| recent.clone());
+                        let sub = shorten_middle(&recent, 56);
+                        let open_path = root.clone();
+                        let daily_path = root.clone();
+                        let forget_path = root.clone();
+                        section = section.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .bg(theme.panel)
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .cursor(CursorStyle::PointingHand)
+                                        .child(div().text_size(px(13.0)).child(label))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.faint)
+                                                .child(sub),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, window, cx| {
+                                                this.pending_daily = false;
+                                                this.open_vault_path(open_path.clone(), window, cx);
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.accent_text)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .child("hoje")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, window, cx| {
+                                                this.pending_daily = true;
+                                                this.open_vault_path(
+                                                    daily_path.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.faint)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .child("esquecer")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, _window, cx| {
+                                                this.on_forget_recent(&forget_path, cx);
+                                            }),
+                                        ),
+                                ),
+                        );
+                    }
+                    column = column.child(section);
+                }
+
                 div().size_full().child(
                     div()
                         .id("nexus-gpui-welcome")
@@ -2744,10 +2979,231 @@ impl Render for RootView {
                         .font_family(FONT_SANS)
                         .track_focus(&self.welcome_focus)
                         .on_key_down(cx.listener(Self::on_welcome_key))
-                        .on_mouse_down(MouseButton::Left, cx.listener(Self::on_focus_welcome))
                         .child(column),
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn temp_parent(tag: &str) -> PathBuf {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("nexus-gpui-shell-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn dir_node(rel: &str, children: Vec<TreeNode>) -> TreeNode {
+        TreeNode {
+            name: rel.rsplit('/').next().unwrap_or(rel).to_string(),
+            rel: rel.to_string(),
+            is_dir: true,
+            children,
+        }
+    }
+
+    fn file_node(rel: &str) -> TreeNode {
+        TreeNode {
+            name: rel.rsplit('/').next().unwrap_or(rel).to_string(),
+            rel: rel.to_string(),
+            is_dir: false,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn create_vault_at_seeds_and_numbers_collisions() {
+        let parent = temp_parent("create");
+        let created = create_vault_at(&parent, "Meu Vault").unwrap();
+        assert_eq!(created, parent.join("Meu Vault"));
+        assert!(created.join("Bem-vindo ao NEXUS.md").is_file());
+        let vault = Vault::open(created.clone()).unwrap();
+        assert!(!vault.notes.is_empty());
+        // Colisão numera como o serviço (§3.3), sem sobrescrever.
+        let second = create_vault_at(&parent, "Meu Vault").unwrap();
+        assert_eq!(second, parent.join("Meu Vault 1"));
+        assert!(created.join("Bem-vindo ao NEXUS.md").is_file());
+    }
+
+    #[test]
+    fn create_vault_at_rejects_bad_name_and_missing_parent() {
+        let parent = temp_parent("create-bad");
+        assert!(create_vault_at(&parent, "").is_err());
+        assert!(create_vault_at(&parent, "   ").is_err());
+        assert!(create_vault_at(&parent, "a/b").is_err());
+        assert!(create_vault_at(&parent, "..").is_err());
+        let missing = parent.join("nao-existe");
+        assert!(create_vault_at(&missing, "Vault").is_err());
+        // Nada foi criado dentro do pai válido.
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn forget_recent_path_removes_only_the_exact_root() {
+        let recents = vec![
+            "/home/u/vault-a".to_string(),
+            "/home/u/vault-a/sub".to_string(),
+            "/home/u/vault-b".to_string(),
+        ];
+        let kept = forget_recent_path(&recents, Path::new("/home/u/vault-a"));
+        assert_eq!(
+            kept,
+            vec![
+                "/home/u/vault-a/sub".to_string(),
+                "/home/u/vault-b".to_string()
+            ]
+        );
+        // Root ausente: lista intacta.
+        assert_eq!(
+            forget_recent_path(&recents, Path::new("/elsewhere")),
+            recents
+        );
+    }
+
+    #[test]
+    fn breadcrumb_parts_builds_vault_dirs_and_current_note() {
+        // Sem aba nem pasta: só a raiz.
+        let crumbs = breadcrumb_parts("Meu Vault", None, "");
+        assert_eq!(crumbs.len(), 1);
+        assert_eq!(crumbs[0].label, "Meu Vault");
+        assert_eq!(crumbs[0].target, CrumbTarget::Root);
+
+        // Nota aberta: título sem extensão no fim, pastas clicáveis.
+        let crumbs = breadcrumb_parts("Meu Vault", Some("pasta/sub/nota.md"), "");
+        let labels: Vec<&str> = crumbs.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, vec!["Meu Vault", "pasta", "sub", "nota"]);
+        assert_eq!(crumbs[1].target, CrumbTarget::Dir("pasta".to_string()));
+        assert_eq!(crumbs[2].target, CrumbTarget::Dir("pasta/sub".to_string()));
+        assert_eq!(crumbs[3].target, CrumbTarget::Current);
+
+        // Sem aba: usa a pasta selecionada como atual.
+        let crumbs = breadcrumb_parts("Meu Vault", None, "pasta/sub");
+        assert_eq!(crumbs.len(), 3);
+        assert_eq!(crumbs[2].target, CrumbTarget::Current);
+    }
+
+    #[test]
+    fn workspace_state_round_trips_through_collapsed_helpers() {
+        let tree = vec![
+            dir_node(
+                "topo",
+                vec![dir_node(
+                    "topo/meio",
+                    vec![dir_node(
+                        "topo/meio/fundo",
+                        vec![file_node("topo/meio/fundo/n.md")],
+                    )],
+                )],
+            ),
+            file_node("raiz.md"),
+        ];
+        // Nada salvo: topo sempre aberto (regra do egui), resto colapsa.
+        let collapsed = collapsed_from_workspace(&tree, &[]);
+        assert!(!collapsed.contains("topo"));
+        assert!(collapsed.contains("topo/meio"));
+        assert!(collapsed.contains("topo/meio/fundo"));
+
+        // Expandido salvo reabre o miolo; salvar devolve só os abertos.
+        let collapsed = collapsed_from_workspace(&tree, &["topo/meio".to_string()]);
+        assert!(!collapsed.contains("topo/meio"));
+        assert!(collapsed.contains("topo/meio/fundo"));
+        let saved = expanded_for_save(&tree, &collapsed);
+        assert_eq!(saved, vec!["topo".to_string(), "topo/meio".to_string()]);
+
+        let state = build_workspace_state(
+            Some("raiz.md".to_string()),
+            saved,
+            vec!["raiz.md".to_string()],
+            vec![],
+            "search",
+            true,
+            false,
+            true,
+        );
+        assert_eq!(state.last_note.as_deref(), Some("raiz.md"));
+        assert_eq!(state.sidebar, "search");
+        assert!(!state.right_open && state.read_mode);
+    }
+
+    #[test]
+    fn retarget_rels_covers_exact_prefix_and_lookalikes() {
+        let rels = vec![
+            "pasta".to_string(),
+            "pasta/nota.md".to_string(),
+            "pasta/sub/outra.md".to_string(),
+            "pasta2/nota.md".to_string(),
+            "outra.md".to_string(),
+        ];
+        let out = retarget_rels(&rels, "pasta", "movida");
+        assert_eq!(
+            out,
+            vec![
+                "movida".to_string(),
+                "movida/nota.md".to_string(),
+                "movida/sub/outra.md".to_string(),
+                "pasta2/nota.md".to_string(),
+                "outra.md".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn removal_plan_closes_removed_tree_and_keeps_a_valid_active() {
+        let rels = vec![
+            "a.md".to_string(),
+            "pasta/b.md".to_string(),
+            "pasta/sub/c.md".to_string(),
+            "d.md".to_string(),
+        ];
+        // Lixeira da pasta: descendentes fecham junto.
+        let (survivors, active) = removal_plan(&rels, Some(3), "pasta");
+        assert_eq!(survivors, vec!["a.md".to_string(), "d.md".to_string()]);
+        assert_eq!(active, Some(1)); // d.md continua ativa, reindexada
+
+        // Ativa removida: cai para posição válida.
+        let (survivors, active) = removal_plan(&rels, Some(1), "pasta/b.md");
+        assert_eq!(survivors.len(), 3);
+        assert_eq!(active, Some(1));
+
+        // Tudo removido: nenhuma ativa.
+        let (survivors, active) = removal_plan(&rels, Some(0), "a.md");
+        assert_eq!(survivors.len(), 3);
+        let only = vec!["a.md".to_string()];
+        let (survivors, active) = removal_plan(&only, Some(0), "a.md");
+        assert!(survivors.is_empty());
+        assert_eq!(active, None);
+    }
+
+    #[test]
+    fn take_remap_consumes_first_match_only() {
+        let mut remaps = vec![
+            ("a.md".to_string(), "b.md".to_string()),
+            ("c.md".to_string(), "b.md".to_string()),
+            ("d.md".to_string(), "e.md".to_string()),
+        ];
+        assert_eq!(take_remap(&mut remaps, "b.md").as_deref(), Some("a.md"));
+        assert_eq!(remaps.len(), 2);
+        assert_eq!(take_remap(&mut remaps, "zzz.md"), None);
+        assert_eq!(remaps.len(), 2);
+        assert_eq!(take_remap(&mut remaps, "b.md").as_deref(), Some("c.md"));
+    }
+
+    #[test]
+    fn shorten_middle_keeps_head_and_tail() {
+        assert_eq!(shorten_middle("curto", 24), "curto");
+        let long = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let out = shorten_middle(long, 11);
+        assert_eq!(out.chars().count(), 11);
+        assert!(out.contains('…'));
+        assert!(out.starts_with("abcde"));
+        assert!(out.ends_with("6789"));
     }
 }

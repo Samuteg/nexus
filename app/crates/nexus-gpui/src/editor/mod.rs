@@ -331,7 +331,9 @@ impl EditorView {
                         SaveState::Saved
                     } else {
                         SaveState::Error(
-                            error.clone().unwrap_or_else(|| "falha ao salvar".to_string()),
+                            error
+                                .clone()
+                                .unwrap_or_else(|| "falha ao salvar".to_string()),
                         )
                     };
                 }

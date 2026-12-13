@@ -865,7 +865,10 @@ mod tests {
             assert_eq!(PanelKind::from_key(kind.key()), Some(*kind), "{kind:?}");
             assert_eq!(PanelKind::from_name(kind.key()), Some(*kind), "{kind:?}");
         }
-        assert_eq!(PanelKind::from_name("favoritos"), Some(PanelKind::Favorites));
+        assert_eq!(
+            PanelKind::from_name("favoritos"),
+            Some(PanelKind::Favorites)
+        );
         assert_eq!(PanelKind::from_name("hoje"), Some(PanelKind::Today));
         // `files` é a coluna esquerda (sempre Arquivos), não painel direito.
         assert_eq!(PanelKind::from_key("files"), None);
@@ -939,7 +942,9 @@ mod tests {
             Some(TodayRow::Recent("receitas.md".into()))
         );
         panels.handle_nav_key(ListNavKey::End);
-        let row = panels.selected_today_row().expect("última linha é a tarefa");
+        let row = panels
+            .selected_today_row()
+            .expect("última linha é a tarefa");
         assert_eq!(row.rel(), "hoje.md");
         assert_eq!(row.line(), panels.today_tasks[0].line);
         panels.handle_nav_key(ListNavKey::Down);
