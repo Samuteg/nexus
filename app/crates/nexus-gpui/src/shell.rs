@@ -886,32 +886,33 @@ impl WorkspaceView {
             .gap(px(6.0))
             .px(px(10.0))
             .py(px(10.0));
-        let mut row1 = div().flex().items_center().gap(px(6.0));
-        for kind in [
-            PanelKind::Search,
-            PanelKind::Tags,
-            PanelKind::Outline,
-            PanelKind::Connections,
-        ] {
-            row1 = row1.child(widgets::ghost_button(
-                match kind {
-                    PanelKind::Search => "panel-sel-search",
-                    PanelKind::Tags => "panel-sel-tags",
-                    PanelKind::Outline => "panel-sel-outline",
-                    PanelKind::Connections => "panel-sel-connections",
-                },
-                kind.label(),
-                &theme,
-                self.panels.active == kind,
-                cx.listener(move |this, _ev, window, cx| {
-                    this.panels.active = kind;
-                    this.panels.open = true;
-                    this.focus_panel(window, cx);
-                    cx.notify();
-                }),
-            ));
-        }
-        selector = selector.child(row1);
+        // Grade 2×2: os quatro rótulos não cabem numa linha só de 300px.
+        let add_kind_row = |kinds: &[PanelKind]| {
+            let mut row = div().flex().items_center().gap(px(6.0));
+            for &kind in kinds {
+                row = row.child(widgets::ghost_button(
+                    match kind {
+                        PanelKind::Search => "panel-sel-search",
+                        PanelKind::Tags => "panel-sel-tags",
+                        PanelKind::Outline => "panel-sel-outline",
+                        PanelKind::Connections => "panel-sel-connections",
+                    },
+                    kind.label(),
+                    &theme,
+                    self.panels.active == kind,
+                    cx.listener(move |this, _ev, window, cx| {
+                        this.panels.active = kind;
+                        this.panels.open = true;
+                        this.focus_panel(window, cx);
+                        cx.notify();
+                    }),
+                ));
+            }
+            row
+        };
+        selector = selector
+            .child(add_kind_row(&[PanelKind::Search, PanelKind::Tags]))
+            .child(add_kind_row(&[PanelKind::Outline, PanelKind::Connections]));
         let mut row2 = div().flex().items_center().gap(px(6.0));
         for (id, label) in [
             ("panel-sel-favorites", "Favoritos"),
@@ -1592,21 +1593,23 @@ impl Render for WorkspaceView {
             .bg(theme.bg)
             .text_color(theme.text)
             .font_family(FONT_SANS)
-            .child(sidebar);
+            .child(sidebar)
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(main_col)
+                    .child(statusbar),
+            );
+        // Painel direito na extrema direita (§2.4/§2.9), depois do editor.
         if self.demo_widgets {
             root = root.child(self.demo_panel(window, cx));
         } else if self.panels.open {
             root = root.child(self.right_panel(window, cx));
         }
-        root.child(
-            div()
-                .flex_1()
-                .h_full()
-                .flex()
-                .flex_col()
-                .child(main_col)
-                .child(statusbar),
-        )
+        root
     }
 }
 
