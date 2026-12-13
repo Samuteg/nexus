@@ -33,6 +33,7 @@ use nexus_service::service::{
 use nexus_storage::index::Index as StorageIndex;
 use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -120,13 +121,18 @@ struct LayoutState {
 pub struct EditorView {
     focus_handle: FocusHandle,
     buffer: Buffer,
+    /// Texto de trabalho ja editado: unica copia integral estacionaria no
+    /// frontend (F3). `OpenNote.text` fica vazio entre edicoes (ver
+    /// `apply_replacement`); `saved_text` compartilha esta alocacao via Rc
+    /// ate divergir na primeira edicao/salvamento.
+    text: Rc<String>,
     note: OpenNote,
     service: EditorService,
     index: Option<StorageIndex>,
     theme: Theme,
     file_name: String,
     rel: String,
-    saved_text: String,
+    saved_text: Rc<String>,
     status: String,
     layout: RefCell<LayoutState>,
     undo_stack: Vec<UndoRecord>,
@@ -139,11 +145,18 @@ pub struct EditorView {
     metrics_enabled: bool,
 }
 
+/// Divide o texto recem-lido em (trabalho, base salva) compartilhando a
+/// mesma alocacao: clonar o `Rc` nao copia os bytes da nota.
+fn text_pair(text: String) -> (Rc<String>, Rc<String>) {
+    let shared = Rc::new(text);
+    (shared.clone(), shared)
+}
+
 impl EditorView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         focus_handle: FocusHandle,
-        note: OpenNote,
+        mut note: OpenNote,
         service: EditorService,
         index: Option<StorageIndex>,
         theme: Theme,
@@ -151,12 +164,13 @@ impl EditorView {
         rel: String,
         metrics_enabled: bool,
     ) -> Self {
-        let saved_text = note.text.clone();
+        let (text, saved_text) = text_pair(std::mem::take(&mut note.text));
         let mut layout = LayoutState::default();
-        layout.lines.rebuild(&note.text);
+        layout.lines.rebuild(&text);
         Self {
             focus_handle,
-            buffer: Buffer::new(note.text.clone()),
+            buffer: Buffer::default(),
+            text,
             note,
             service,
             index,
@@ -187,7 +201,9 @@ impl EditorView {
     }
 
     fn dirty(&self) -> bool {
-        self.buffer.text != self.saved_text
+        // Atalho: sem divergencia desde a abertura/save os dois Rc apontam
+        // para a mesma alocacao (e nada foi copiado para comparar).
+        !Rc::ptr_eq(&self.text, &self.saved_text) && *self.text != *self.saved_text
     }
 
     fn wrap_width(&self) -> Pixels {
@@ -209,7 +225,8 @@ impl EditorView {
     ) -> Option<Arc<WrappedLine>> {
         let mut state = self.layout.borrow_mut();
         Self::wrapped_in_state(
-            &self.buffer,
+            &self.text,
+            &self.buffer.marked,
             &self.note,
             &self.theme,
             &mut state,
@@ -220,7 +237,8 @@ impl EditorView {
     }
 
     fn wrapped_in_state(
-        buffer: &Buffer,
+        text: &str,
+        marked: &Option<Range<usize>>,
         note: &OpenNote,
         theme: &Theme,
         state: &mut LayoutState,
@@ -228,8 +246,8 @@ impl EditorView {
         wrap_width: Pixels,
         text_system: &gpui::WindowTextSystem,
     ) -> Option<Arc<WrappedLine>> {
-        let range = state.lines.content_range(line_ix, buffer.text.len());
-        let shaped_end = if buffer.text[range.clone()].ends_with('\r') {
+        let range = state.lines.content_range(line_ix, text.len());
+        let shaped_end = if text[range.clone()].ends_with('\r') {
             range.end - 1
         } else {
             range.end
@@ -239,12 +257,12 @@ impl EditorView {
             range.start,
             shaped_len,
             note.highlights(),
-            buffer.marked.clone(),
+            marked.clone(),
             theme,
         );
         state.wrap.get_or_shape(
             line_ix,
-            &buffer.text[range.start..shaped_end],
+            &text[range.start..shaped_end],
             &runs,
             font_size(),
             wrap_width,
@@ -254,9 +272,9 @@ impl EditorView {
 
     fn shaped_len_of(&self, line_ix: usize) -> usize {
         let state = self.layout.borrow();
-        let range = state.lines.content_range(line_ix, self.buffer.text.len());
+        let range = state.lines.content_range(line_ix, self.text.len());
         let mut len = range.end - range.start;
-        if len > 0 && self.buffer.text.as_bytes().get(range.end - 1) == Some(&b'\r') {
+        if len > 0 && self.text.as_bytes().get(range.end - 1) == Some(&b'\r') {
             len -= 1;
         }
         len
@@ -311,7 +329,8 @@ impl EditorView {
         let mut lx = state.scroll_line;
         while lx < line_ix {
             let rows = Self::wrapped_in_state(
-                &self.buffer,
+                &self.text,
+                &self.buffer.marked,
                 &self.note,
                 &self.theme,
                 &mut state,
@@ -328,7 +347,8 @@ impl EditorView {
         while top >= viewport_h && state.scroll_line < line_ix {
             let scroll_line = state.scroll_line;
             let rows = Self::wrapped_in_state(
-                &self.buffer,
+                &self.text,
+                &self.buffer.marked,
                 &self.note,
                 &self.theme,
                 &mut state,
@@ -355,20 +375,20 @@ impl EditorView {
         need_visible: Option<&gpui::WindowTextSystem>,
     ) -> EditOutcome {
         let t0 = Instant::now();
-        let range = range.start.min(self.buffer.text.len())..range.end.min(self.buffer.text.len());
-        let removed = self.buffer.text[range.clone()].to_string();
-        let new_text = spliced(&self.buffer.text, &range, replacement);
+        let range = range.start.min(self.text.len())..range.end.min(self.text.len());
+        let removed = self.text[range.clone()].to_string();
+        let new_text = spliced(&self.text, &range, replacement);
         let t_splice = t0.elapsed();
         let t_svc = Instant::now();
         let highlights_before: &[HighlightSpan] = self.note.highlights();
-        let outcome = apply_edit(&self.buffer.text, &new_text, highlights_before, new_cursor);
+        let outcome = apply_edit(&self.text, &new_text, highlights_before, new_cursor);
         let svc_dur = t_svc.elapsed();
 
         let delta = outcome.delta.clone();
-        // Espelha o delta na cópia do serviço e reprocessa só o invalidado.
-        self.note
-            .text
-            .replace_range(delta.range.clone(), &delta.insertion);
+        // O texto novo mora em `self.note.text` só durante o reprocesso dos
+        // highlights (a fronteira lê o texto dali); em seguida ele volta para
+        // a nossa alocação única via `Rc`, sem cópia integral estacionária.
+        self.note.text = new_text;
         if !outcome.invalidated_highlights.is_empty() {
             let map = |old: usize| -> usize {
                 if old <= delta.range.start {
@@ -408,14 +428,14 @@ impl EditorView {
             self.redo_stack.clear();
         }
         let t_note = t_svc.elapsed();
-        self.buffer.text = new_text;
-        self.buffer.set_cursor(outcome.selection_byte);
+        self.text = Rc::new(std::mem::take(&mut self.note.text));
+        self.buffer.set_cursor(&self.text, outcome.selection_byte);
         let t_lines = Instant::now();
         {
             let mut state = self.layout.borrow_mut();
             state
                 .lines
-                .splice_edit(&range, replacement, &removed, &self.buffer.text);
+                .splice_edit(&range, replacement, &removed, &self.text);
             let last = state.lines.line_count().saturating_sub(1);
             if state.scroll_line > last {
                 state.scroll_line = last;
@@ -442,7 +462,7 @@ impl EditorView {
         self.metrics(
             "apply_edit",
             t0,
-            format!("len={} range={range:?}", self.buffer.text.len()),
+            format!("len={} range={range:?}", self.text.len()),
         );
         outcome
     }
@@ -469,7 +489,7 @@ impl EditorView {
     }
 
     fn move_to(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.buffer.set_cursor(offset);
+        self.buffer.set_cursor(&self.text, offset);
         self.goal_x = None;
         self.refresh_completion();
         self.ensure_cursor_visible(window.text_system());
@@ -483,11 +503,11 @@ impl EditorView {
         } else {
             self.buffer.selection.start
         };
-        let offset = offset.min(self.buffer.text.len());
+        let offset = offset.min(self.text.len());
         if offset < anchor {
-            self.buffer.set_selection(offset..anchor, true);
+            self.buffer.set_selection(&self.text, offset..anchor, true);
         } else {
-            self.buffer.set_selection(anchor..offset, false);
+            self.buffer.set_selection(&self.text, anchor..offset, false);
         }
         self.goal_x = None;
         self.refresh_completion();
@@ -510,7 +530,7 @@ impl EditorView {
             false,
             Some(window.text_system()),
         );
-        self.buffer.set_selection(sel, rev);
+        self.buffer.set_selection(&self.text, sel, rev);
         self.buffer.marked = None;
         self.redo_stack.push(rec);
         self.goal_x = None;
@@ -548,16 +568,13 @@ impl EditorView {
         // `[[` nem `#` na linha do cursor, nem chamamos o serviço — a busca
         // dele varre o prefixo inteiro e custaria ~dezenas de ms por tecla
         // numa nota de 13 MB (medido no bench F-08).
-        let line_start = self.buffer.text[..cursor]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let line_prefix = &self.buffer.text[line_start..cursor];
+        let line_start = self.text[..cursor].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_prefix = &self.text[line_start..cursor];
         if !line_prefix.contains("[[") && !line_prefix.contains('#') {
             self.completion = None;
             return;
         }
-        let Some(trigger) = detect_completion(&self.buffer.text, cursor) else {
+        let Some(trigger) = detect_completion(&self.text, cursor) else {
             self.completion = None;
             return;
         };
@@ -631,7 +648,7 @@ impl EditorView {
             return;
         }
         let cursor = self.buffer.cursor();
-        let prev = self.buffer.previous_boundary(cursor);
+        let prev = self.buffer.previous_boundary(&self.text, cursor);
         if prev < cursor {
             self.apply_replacement(prev..cursor, "", prev, true, Some(window.text_system()));
             self.after_text_change(window, cx);
@@ -646,7 +663,7 @@ impl EditorView {
             return;
         }
         let cursor = self.buffer.cursor();
-        let next = self.buffer.next_boundary(cursor);
+        let next = self.buffer.next_boundary(&self.text, cursor);
         if next > cursor {
             self.apply_replacement(cursor..next, "", cursor, true, Some(window.text_system()));
             self.after_text_change(window, cx);
@@ -667,7 +684,8 @@ impl EditorView {
             self.move_to(self.buffer.selection.start, window, cx);
         } else {
             self.move_to(
-                self.buffer.previous_boundary(self.buffer.cursor()),
+                self.buffer
+                    .previous_boundary(&self.text, self.buffer.cursor()),
                 window,
                 cx,
             );
@@ -678,13 +696,18 @@ impl EditorView {
         if !self.buffer.selection.is_empty() {
             self.move_to(self.buffer.selection.end, window, cx);
         } else {
-            self.move_to(self.buffer.next_boundary(self.buffer.cursor()), window, cx);
+            self.move_to(
+                self.buffer.next_boundary(&self.text, self.buffer.cursor()),
+                window,
+                cx,
+            );
         }
     }
 
     fn on_word_left(&mut self, _: &WordLeft, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(
-            self.buffer.previous_word_boundary(self.buffer.cursor()),
+            self.buffer
+                .previous_word_boundary(&self.text, self.buffer.cursor()),
             window,
             cx,
         );
@@ -692,7 +715,8 @@ impl EditorView {
 
     fn on_word_right(&mut self, _: &WordRight, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(
-            self.buffer.next_word_boundary(self.buffer.cursor()),
+            self.buffer
+                .next_word_boundary(&self.text, self.buffer.cursor()),
             window,
             cx,
         );
@@ -700,14 +724,19 @@ impl EditorView {
 
     fn on_select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
         self.select_to(
-            self.buffer.previous_boundary(self.buffer.cursor()),
+            self.buffer
+                .previous_boundary(&self.text, self.buffer.cursor()),
             window,
             cx,
         );
     }
 
     fn on_select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.buffer.next_boundary(self.buffer.cursor()), window, cx);
+        self.select_to(
+            self.buffer.next_boundary(&self.text, self.buffer.cursor()),
+            window,
+            cx,
+        );
     }
 
     fn on_select_word_left(
@@ -717,7 +746,8 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.select_to(
-            self.buffer.previous_word_boundary(self.buffer.cursor()),
+            self.buffer
+                .previous_word_boundary(&self.text, self.buffer.cursor()),
             window,
             cx,
         );
@@ -730,7 +760,8 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.select_to(
-            self.buffer.next_word_boundary(self.buffer.cursor()),
+            self.buffer
+                .next_word_boundary(&self.text, self.buffer.cursor()),
             window,
             cx,
         );
@@ -847,7 +878,7 @@ impl EditorView {
             if line_ix + 1 < count {
                 self.byte_at_visual(line_ix + 1, 0, goal, window)
             } else {
-                self.buffer.text.len()
+                self.text.len()
             }
         };
         if extend {
@@ -896,7 +927,7 @@ impl EditorView {
         let target_line = (line_ix + dir as i64 * visible).clamp(0, count - 1) as usize;
         let st = self.layout.borrow();
         let start = st.lines.starts[target_line];
-        let len = st.lines.content_range(target_line, self.buffer.text.len());
+        let len = st.lines.content_range(target_line, self.text.len());
         drop(st);
         self.move_to(
             start + start_byte_cursor.min(len.end - len.start),
@@ -913,7 +944,8 @@ impl EditorView {
     }
 
     fn on_select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
-        self.buffer.set_selection(0..self.buffer.text.len(), false);
+        self.buffer
+            .set_selection(&self.text, 0..self.text.len(), false);
         self.goal_x = None;
         self.ensure_cursor_visible(window.text_system());
         window.notify_text_selection_changed(&self.focus_handle);
@@ -928,12 +960,9 @@ impl EditorView {
     }
 
     fn on_save(&mut self, _: &SaveAction, _window: &mut Window, cx: &mut Context<Self>) {
-        match self
-            .service
-            .save(&self.rel, &self.buffer.text, &self.saved_text)
-        {
+        match self.service.save(&self.rel, &self.text, &self.saved_text) {
             Ok(()) => {
-                self.saved_text = self.buffer.text.clone();
+                self.saved_text = self.text.clone();
                 self.status = "Salvo".to_string();
             }
             Err(nexus_service::service::ServiceError::ConflictDetected { disk_text, .. }) => {
@@ -941,7 +970,7 @@ impl EditorView {
                 eprintln!(
                     "NEXUS_GPUI_METRICS conflict disk_len={} local_len={}",
                     disk_text.len(),
-                    self.buffer.text.len()
+                    self.text.len()
                 );
             }
             Err(nexus_service::service::ServiceError::Io(msg)) => {
@@ -968,7 +997,7 @@ impl EditorView {
     fn on_copy(&mut self, _: &CopyAction, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.buffer.selection.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
-                self.buffer.text[self.buffer.selection.clone()].to_string(),
+                self.text[self.buffer.selection.clone()].to_string(),
             ));
         }
     }
@@ -976,7 +1005,7 @@ impl EditorView {
     fn on_cut(&mut self, _: &CutAction, window: &mut Window, cx: &mut Context<Self>) {
         if !self.buffer.selection.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
-                self.buffer.text[self.buffer.selection.clone()].to_string(),
+                self.text[self.buffer.selection.clone()].to_string(),
             ));
             self.replace_selection("", window, cx);
         }
@@ -1043,7 +1072,7 @@ impl EditorView {
         // F-07: clique simples sobre o checkbox alterna a tarefa (e não move
         // o cursor nem inicia seleção).
         let toggle = if event.click_count == 1 && !event.modifiers.shift {
-            highlight::task_toggle_at(&self.buffer.text, self.note.highlights(), idx)
+            highlight::task_toggle_at(&self.text, self.note.highlights(), idx)
         } else {
             None
         };
@@ -1056,15 +1085,15 @@ impl EditorView {
                 true,
                 Some(window.text_system()),
             );
-            self.buffer.set_cursor(cursor);
+            self.buffer.set_cursor(&self.text, cursor);
             self.is_selecting = false;
             window.notify_text_input_changed(&self.focus_handle);
             cx.notify();
             return;
         }
         if event.click_count >= 2 {
-            let word = self.buffer.word_at(idx);
-            self.buffer.set_selection(word, false);
+            let word = self.buffer.word_at(&self.text, idx);
+            self.buffer.set_selection(&self.text, word, false);
             self.goal_x = None;
             window.notify_text_selection_changed(&self.focus_handle);
             cx.notify();
@@ -1120,7 +1149,7 @@ impl EditorView {
     /// Para o modo `--bench` do spike: vai ao fim do texto e digita `n`
     /// caracteres (edição no pior caso de varredura UTF-8/higlight).
     pub fn bench_type(&mut self, window: &mut Window, cx: &mut Context<Self>, n: usize) {
-        self.buffer.set_cursor(self.buffer.text.len());
+        self.buffer.set_cursor(&self.text, self.text.len());
         self.ensure_cursor_visible(window.text_system());
         for _ in 0..n {
             let cursor = self.buffer.cursor();
@@ -1249,8 +1278,8 @@ impl Element for EditorElement {
         let mut y = -state.scroll_sub_px;
         let mut line_ix = state.scroll_line;
         while line_ix < count {
-            let range = state.lines.content_range(line_ix, view.buffer.text.len());
-            let shaped_end = if view.buffer.text[range.clone()].ends_with('\r') {
+            let range = state.lines.content_range(line_ix, view.text.len());
+            let shaped_end = if view.text[range.clone()].ends_with('\r') {
                 range.end - 1
             } else {
                 range.end
@@ -1265,7 +1294,7 @@ impl Element for EditorElement {
             );
             let Some(wrapped) = state.wrap.get_or_shape(
                 line_ix,
-                &view.buffer.text[range.start..shaped_end],
+                &view.text[range.start..shaped_end],
                 &runs,
                 font_size(),
                 wrap_w,
@@ -1358,7 +1387,7 @@ impl Element for EditorElement {
         view.metrics(
             "prepaint",
             t0,
-            format!("visible_lines={n_lines} len={}", view.buffer.text.len()),
+            format!("visible_lines={n_lines} len={}", view.text.len()),
         );
         PrepaintState {
             lines: painted_lines,
@@ -1593,15 +1622,11 @@ impl EntityInputHandler for EditorView {
         _cx: &mut Context<Self>,
     ) -> Option<String> {
         let state = self.layout.borrow();
-        let range = state
-            .lines
-            .offset_from_utf16(&self.buffer.text, range_utf16.start)
-            ..state
-                .lines
-                .offset_from_utf16(&self.buffer.text, range_utf16.end);
+        let range = state.lines.offset_from_utf16(&self.text, range_utf16.start)
+            ..state.lines.offset_from_utf16(&self.text, range_utf16.end);
         let range = range.start.min(range.end)..range.end.max(range.start);
-        *actual_range = Some(state.lines.range_to_utf16(&self.buffer.text, &range));
-        Some(self.buffer.text[range].to_string())
+        *actual_range = Some(state.lines.range_to_utf16(&self.text, &range));
+        Some(self.text[range].to_string())
     }
 
     fn selected_text_range(
@@ -1614,7 +1639,7 @@ impl EntityInputHandler for EditorView {
         Some(UTF16Selection {
             range: state
                 .lines
-                .range_to_utf16(&self.buffer.text, &self.buffer.selection),
+                .range_to_utf16(&self.text, &self.buffer.selection),
             reversed: self.buffer.reversed,
         })
     }
@@ -1627,14 +1652,10 @@ impl EntityInputHandler for EditorView {
     ) {
         let range = {
             let state = self.layout.borrow();
-            state
-                .lines
-                .offset_from_utf16(&self.buffer.text, range_utf16.start)
-                ..state
-                    .lines
-                    .offset_from_utf16(&self.buffer.text, range_utf16.end)
+            state.lines.offset_from_utf16(&self.text, range_utf16.start)
+                ..state.lines.offset_from_utf16(&self.text, range_utf16.end)
         };
-        self.buffer.set_selection(range, false);
+        self.buffer.set_selection(&self.text, range, false);
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -1656,13 +1677,13 @@ impl EntityInputHandler for EditorView {
         self.buffer
             .marked
             .as_ref()
-            .map(|m| state.lines.range_to_utf16(&self.buffer.text, m))
+            .map(|m| state.lines.range_to_utf16(&self.text, m))
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(marked) = self.buffer.marked.clone() {
             let range = marked.clone();
-            let inserted = self.buffer.text[marked].to_string();
+            let inserted = self.text[marked].to_string();
             self.commit_ime_undo(range, &inserted);
         }
         self.buffer.marked = None;
@@ -1682,8 +1703,8 @@ impl EntityInputHandler for EditorView {
             let resolved = range_utf16
                 .as_ref()
                 .map(|r| {
-                    state.lines.offset_from_utf16(&self.buffer.text, r.start)
-                        ..state.lines.offset_from_utf16(&self.buffer.text, r.end)
+                    state.lines.offset_from_utf16(&self.text, r.start)
+                        ..state.lines.offset_from_utf16(&self.text, r.end)
                 })
                 .or(self.buffer.marked.clone())
                 .unwrap_or_else(|| self.buffer.selection.clone());
@@ -1719,8 +1740,8 @@ impl EntityInputHandler for EditorView {
             range_utf16
                 .as_ref()
                 .map(|r| {
-                    state.lines.offset_from_utf16(&self.buffer.text, r.start)
-                        ..state.lines.offset_from_utf16(&self.buffer.text, r.end)
+                    state.lines.offset_from_utf16(&self.text, r.start)
+                        ..state.lines.offset_from_utf16(&self.text, r.end)
                 })
                 .or(self.buffer.marked.clone())
                 .unwrap_or_else(|| self.buffer.selection.clone())
@@ -1728,7 +1749,7 @@ impl EntityInputHandler for EditorView {
         if self.buffer.marked.is_none() {
             self.ime_snapshot = Some(ImeSnapshot {
                 range: range.clone(),
-                removed: self.buffer.text[range.clone()].to_string(),
+                removed: self.text[range.clone()].to_string(),
                 selection_before: self.buffer.selection.clone(),
                 reversed_before: self.buffer.reversed,
             });
@@ -1748,14 +1769,14 @@ impl EntityInputHandler for EditorView {
         }
         if let Some(sel16) = new_selected_range_utf16 {
             let state = self.layout.borrow();
-            let ins_start16 = state.lines.offset_to_utf16(&self.buffer.text, range.start);
+            let ins_start16 = state.lines.offset_to_utf16(&self.text, range.start);
             let ins_len16 = new_text.encode_utf16().count();
             let a = ins_start16 + sel16.start.min(ins_len16);
             let b = ins_start16 + sel16.end.min(ins_len16);
-            let sel = state.lines.offset_from_utf16(&self.buffer.text, a)
-                ..state.lines.offset_from_utf16(&self.buffer.text, b);
+            let sel = state.lines.offset_from_utf16(&self.text, a)
+                ..state.lines.offset_from_utf16(&self.text, b);
             drop(state);
-            self.buffer.set_selection(sel, false);
+            self.buffer.set_selection(&self.text, sel, false);
         }
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
@@ -1770,12 +1791,8 @@ impl EntityInputHandler for EditorView {
     ) -> Option<Bounds<Pixels>> {
         let range = {
             let state = self.layout.borrow();
-            state
-                .lines
-                .offset_from_utf16(&self.buffer.text, range_utf16.start)
-                ..state
-                    .lines
-                    .offset_from_utf16(&self.buffer.text, range_utf16.end)
+            state.lines.offset_from_utf16(&self.text, range_utf16.start)
+                ..state.lines.offset_from_utf16(&self.text, range_utf16.end)
         };
         let _ = bounds;
         let state = self.layout.borrow();
@@ -1797,12 +1814,8 @@ impl EntityInputHandler for EditorView {
     ) -> Vec<Bounds<Pixels>> {
         let range = {
             let state = self.layout.borrow();
-            state
-                .lines
-                .offset_from_utf16(&self.buffer.text, range_utf16.start)
-                ..state
-                    .lines
-                    .offset_from_utf16(&self.buffer.text, range_utf16.end)
+            state.lines.offset_from_utf16(&self.text, range_utf16.start)
+                ..state.lines.offset_from_utf16(&self.text, range_utf16.end)
         };
         let state = self.layout.borrow();
         let painted = &state.painted;
@@ -1851,7 +1864,7 @@ impl EntityInputHandler for EditorView {
     ) -> Option<usize> {
         let byte = self.index_for_mouse(point);
         let state = self.layout.borrow();
-        Some(state.lines.offset_to_utf16(&self.buffer.text, byte))
+        Some(state.lines.offset_to_utf16(&self.text, byte))
     }
 }
 
@@ -1892,4 +1905,31 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KB::new("tab", TabAction, ctx),
         KB::new("escape", DismissAction, ctx),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_pair_shares_one_allocation_at_open() {
+        // Dedup F3 (condicionante do G1): trabalho e base salva nascem
+        // apontando para a MESMA alocação — uma copia integral so'.
+        let (work, saved) = text_pair("nota grande 🐴\nsegunda linha".to_string());
+        assert!(Rc::ptr_eq(&work, &saved));
+        assert_eq!(&*work, &*saved);
+    }
+
+    #[test]
+    fn editing_working_copy_never_mutates_saved_base() {
+        let (mut work, saved) = text_pair("antes".to_string());
+        let edited = buffer::spliced(&work, &(0..5), "depois");
+        work = Rc::new(edited);
+        assert!(!Rc::ptr_eq(&work, &saved));
+        assert_eq!(&*saved, "antes");
+        assert_eq!(&*work, "depois");
+        // Salvar volta a compartilhar a alocacao, sem copia integral.
+        let saved = work.clone();
+        assert!(Rc::ptr_eq(&work, &saved));
+    }
 }

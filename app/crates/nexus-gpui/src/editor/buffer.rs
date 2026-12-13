@@ -1,24 +1,21 @@
-//! Buffer de texto do editor do spike.
+//! Estado de cursor/seleção/composição IME da nota aberta.
 //!
-//! Decisão §4.1 (registrada aqui): **`String`**, não `ropey`. Motivo: a
-//! fronteira do `nexus-service` fala em `&str` contíguo (`apply_edit` recebe
-//! texto antigo/novo e devolve delta em bytes), então um rope teria de se
-//! materializar em `String` a cada tecla de qualquer forma. A edição por
-//! range numa `String` de 13 MB é um `memmove` de poucos ms; o veredito final
-//! com medição de frame está no relatório F2 (F-08). Se a medição reprovar,
-//! o buffer é o único lugar que troca.
-//!
-//! Todas as posições aqui são **byte offsets UTF-8** do texto-fonte (a
-//! fronteira do serviço também). Conversões UTF-16 (IME/`EntityInputHandler`)
-//! são responsabilidade do layout, que mantém prefixos por linha.
+//! **Dono único do texto (F3, condicionante do G1):** este tipo NÃO guarda o
+//! texto. A `EditorView` é dona da única cópia integral da nota em
+//! `Rc<String>` (trabalho e base salva compartilham a alocação até a primeira
+//! edição, via clones do `Rc`); o buffer só guarda intervalos e recebe o
+//! texto por parâmetro (`&str`) nas consultas de fronteira. Antes da F3 havia
+//! três cópias integrais no frontend (`OpenNote.text` + `buffer.text` +
+//! `saved_text`); com esta separação sobra uma, e o vault do serviço nem
+//! retém conteúdo estacionário (`Vault.notes` guarda só títulos).
 
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Estado de texto + seleção + composição IME de uma nota aberta.
+/// Seleção + trecho em composição IME de uma nota aberta, em byte offsets
+/// UTF-8 do texto-fonte (a fronteira do serviço também usa bytes).
 #[derive(Debug, Clone)]
 pub struct Buffer {
-    pub text: String,
     /// Seleção em bytes; vazia quando é só cursor.
     pub selection: Range<usize>,
     /// Cursor está na ponta inicial da seleção (seleção "para trás").
@@ -27,16 +24,17 @@ pub struct Buffer {
     pub marked: Option<Range<usize>>,
 }
 
-impl Buffer {
-    pub fn new(text: String) -> Self {
+impl Default for Buffer {
+    fn default() -> Self {
         Self {
-            text,
             selection: 0..0,
             reversed: false,
             marked: None,
         }
     }
+}
 
+impl Buffer {
     pub fn cursor(&self) -> usize {
         if self.reversed {
             self.selection.start
@@ -45,15 +43,15 @@ impl Buffer {
         }
     }
 
-    pub fn set_cursor(&mut self, offset: usize) {
-        let offset = clamp_boundary(&self.text, offset);
+    pub fn set_cursor(&mut self, text: &str, offset: usize) {
+        let offset = clamp_boundary(text, offset);
         self.selection = offset..offset;
         self.reversed = false;
     }
 
-    pub fn set_selection(&mut self, range: Range<usize>, reversed: bool) {
-        let start = clamp_boundary(&self.text, range.start.min(self.text.len()));
-        let end = clamp_boundary(&self.text, range.end.min(self.text.len()));
+    pub fn set_selection(&mut self, text: &str, range: Range<usize>, reversed: bool) {
+        let start = clamp_boundary(text, range.start.min(text.len()));
+        let end = clamp_boundary(text, range.end.min(text.len()));
         self.selection = start.min(end)..start.max(end);
         self.reversed = reversed;
     }
@@ -61,13 +59,13 @@ impl Buffer {
     /// Fronteira de grafema anterior (CRLF conta como um passo só, via
     /// segmentação Unicode). Janela local de 64 bytes: clusters maiores que
     /// isso são patológicos; fora da janela caímos para 0/offset.
-    pub fn previous_boundary(&self, offset: usize) -> usize {
-        let offset = offset.min(self.text.len());
+    pub fn previous_boundary(&self, text: &str, offset: usize) -> usize {
+        let offset = offset.min(text.len());
         if offset == 0 {
             return 0;
         }
-        let win_start = floor_boundary(&self.text, offset.saturating_sub(64));
-        let window = &self.text[win_start..offset];
+        let win_start = floor_boundary(text, offset.saturating_sub(64));
+        let window = &text[win_start..offset];
         window
             .grapheme_indices(true)
             .rev()
@@ -75,25 +73,25 @@ impl Buffer {
             .unwrap_or(win_start)
     }
 
-    pub fn next_boundary(&self, offset: usize) -> usize {
-        let offset = offset.min(self.text.len());
-        if offset >= self.text.len() {
-            return self.text.len();
+    pub fn next_boundary(&self, text: &str, offset: usize) -> usize {
+        let offset = offset.min(text.len());
+        if offset >= text.len() {
+            return text.len();
         }
-        let win_end = ceil_boundary(&self.text, (offset + 64).min(self.text.len()));
-        let window = &self.text[offset..win_end];
+        let win_end = ceil_boundary(text, (offset + 64).min(text.len()));
+        let window = &text[offset..win_end];
         match window.grapheme_indices(true).nth(1) {
             Some((i, _)) => offset + i,
-            None => self.text.len(),
+            None => text.len(),
         }
     }
 
     /// Palavra anterior (Ctrl+Left, convenção VS Code): recua sobre os
     /// separadores e depois sobre a palavra — para no início dela.
-    pub fn previous_word_boundary(&self, offset: usize) -> usize {
+    pub fn previous_word_boundary(&self, text: &str, offset: usize) -> usize {
         let is_word = |c: char| c.is_alphanumeric() || c == '_';
-        let mut pos = offset.min(self.text.len());
-        let mut chars = self.text[..pos].char_indices().rev().peekable();
+        let mut pos = offset.min(text.len());
+        let mut chars = text[..pos].char_indices().rev().peekable();
         while let Some((i, c)) = chars.peek() {
             if is_word(*c) {
                 break;
@@ -113,13 +111,13 @@ impl Buffer {
 
     /// Próxima palavra (Ctrl+Right): avança sobre a palavra atual e os
     /// separadores — para no início da próxima.
-    pub fn next_word_boundary(&self, offset: usize) -> usize {
+    pub fn next_word_boundary(&self, text: &str, offset: usize) -> usize {
         let is_word = |c: char| c.is_alphanumeric() || c == '_';
-        let mut pos = offset.min(self.text.len());
-        if pos >= self.text.len() {
+        let mut pos = offset.min(text.len());
+        if pos >= text.len() {
             return pos;
         }
-        let mut chars = self.text[pos..].char_indices().peekable();
+        let mut chars = text[pos..].char_indices().peekable();
         while let Some((_, c)) = chars.peek() {
             if !is_word(*c) {
                 break;
@@ -138,10 +136,10 @@ impl Buffer {
     }
 
     /// Range da palavra em torno de `offset` (para duplo clique).
-    pub fn word_at(&self, offset: usize) -> Range<usize> {
-        let offset = clamp_boundary(&self.text, offset.min(self.text.len()));
+    pub fn word_at(&self, text: &str, offset: usize) -> Range<usize> {
+        let offset = clamp_boundary(text, offset.min(text.len()));
         let is_word = |c: char| c.is_alphanumeric() || c == '_';
-        let before = &self.text[..offset];
+        let before = &text[..offset];
         let start = before
             .char_indices()
             .rev()
@@ -149,7 +147,7 @@ impl Buffer {
             .last()
             .map(|(i, _)| i)
             .unwrap_or(offset);
-        let after = &self.text[offset..];
+        let after = &text[offset..];
         let mut end = offset;
         for (i, c) in after.char_indices() {
             if !is_word(c) {
@@ -159,7 +157,7 @@ impl Buffer {
         }
         if start == end {
             // Clicou num não-palavra: seleciona o grafema clicado.
-            self.previous_boundary(offset.saturating_add(1))..self.next_boundary(offset)
+            self.previous_boundary(text, offset.saturating_add(1))..self.next_boundary(text, offset)
         } else {
             start..end
         }
@@ -210,45 +208,45 @@ pub fn ceil_boundary(text: &str, offset: usize) -> usize {
 mod tests {
     use super::*;
 
-    fn buf(text: &str) -> Buffer {
-        Buffer::new(text.to_string())
-    }
-
     #[test]
     fn crlf_is_one_grapheme_step() {
-        let b = buf("ab\r\ncd");
+        let b = Buffer::default();
+        let text = "ab\r\ncd";
         // cursor depois do \n (byte 4): anterior é antes do \r (byte 2).
-        assert_eq!(b.previous_boundary(4), 2);
-        assert_eq!(b.next_boundary(2), 4);
+        assert_eq!(b.previous_boundary(text, 4), 2);
+        assert_eq!(b.next_boundary(text, 2), 4);
     }
 
     #[test]
     fn emoji_zwj_is_not_split() {
+        let b = Buffer::default();
+        let text = "x👨‍👩‍👧y";
         // 👨‍👩‍👧 = um cluster de grafemas.
-        let b = buf("x👨‍👩‍👧y");
         let after_x = "x".len();
         let after_family = "x👨‍👩‍👧".len();
-        assert_eq!(b.next_boundary(after_x), after_family);
-        assert_eq!(b.previous_boundary(after_family), after_x);
+        assert_eq!(b.next_boundary(text, after_x), after_family);
+        assert_eq!(b.previous_boundary(text, after_family), after_x);
     }
 
     #[test]
     fn word_boundaries_skip_punctuation() {
-        let b = buf("ola, mundo novo");
+        let b = Buffer::default();
+        let text = "ola, mundo novo";
         // Ctrl+Right: início da próxima palavra. Ctrl+Left: início da palavra.
-        assert_eq!(b.next_word_boundary(0), 5);
-        assert_eq!(b.next_word_boundary(3), 5);
-        assert_eq!(b.next_word_boundary(5), 11);
-        assert_eq!(b.previous_word_boundary(10), 5);
-        assert_eq!(b.previous_word_boundary(5), 0);
-        assert_eq!(b.previous_word_boundary(11), 5);
+        assert_eq!(b.next_word_boundary(text, 0), 5);
+        assert_eq!(b.next_word_boundary(text, 3), 5);
+        assert_eq!(b.next_word_boundary(text, 5), 11);
+        assert_eq!(b.previous_word_boundary(text, 10), 5);
+        assert_eq!(b.previous_word_boundary(text, 5), 0);
+        assert_eq!(b.previous_word_boundary(text, 11), 5);
     }
 
     #[test]
     fn word_at_selects_word() {
-        let b = buf("veja [[minha-nota]] aqui");
+        let b = Buffer::default();
+        let text = "veja [[minha-nota]] aqui";
         let at = "veja [[minha".len();
-        assert_eq!(&b.text[b.word_at(at)], "minha");
+        assert_eq!(&text[b.word_at(text, at)], "minha");
     }
 
     #[test]
