@@ -31,10 +31,7 @@ use nexus_core::markdown::MdBlock;
 use nexus_service::editor_cache::ReaderCache;
 use nexus_service::events::ServiceEvent;
 use nexus_service::service::EditorService;
-use nexus_service::service::{
-    apply_edit, completion_items, detect_completion, EditOutcome, OpenNote,
-};
-use nexus_storage::index::Index as StorageIndex;
+use nexus_service::service::{apply_edit, detect_completion, EditOutcome, OpenNote};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -169,7 +166,9 @@ pub struct EditorView {
     text: Rc<String>,
     note: OpenNote,
     service: Rc<RefCell<EditorService>>,
-    index: Option<Rc<StorageIndex>>,
+    /// Completion sobre o índice real do serviço (§3.8.1), cacheada por
+    /// revisão do índice — sem índice falso no frontend.
+    completion_cache: completion::CompletionCache,
     theme: Theme,
     file_name: String,
     rel: String,
@@ -211,7 +210,6 @@ impl EditorView {
         focus_handle: FocusHandle,
         mut note: OpenNote,
         service: Rc<RefCell<EditorService>>,
-        index: Option<Rc<StorageIndex>>,
         theme: Theme,
         file_name: String,
         rel: String,
@@ -227,7 +225,7 @@ impl EditorView {
             text,
             note,
             service,
-            index,
+            completion_cache: completion::CompletionCache::new(),
             theme,
             file_name,
             rel,
@@ -346,8 +344,9 @@ impl EditorView {
                         eprintln!("NEXUS_GPUI_METRICS events_external rel={rel}");
                     }
                 }
-                // F4: o índice pertence ao serviço; o shell só liga os
-                // painéis quando eles existirem (Onda seguinte do Frontend).
+                // F4: o índice pertence ao serviço; quem consome o
+                // `IndexStateChanged` são os painéis do shell
+                // (`poll_panels`, a cada render do workspace).
                 ServiceEvent::IndexStateChanged { .. } => {}
             }
         }
@@ -748,9 +747,13 @@ impl EditorView {
             self.completion = None;
             return;
         }
-        // NOTA spike: completion_items reconstrói os dados do índice por
-        // chamada (índice aqui é o vault da pasta aberta, pequeno).
-        let items = completion_items(self.index.as_deref(), &trigger, 8);
+        // F4 fatia 4a: itens do índice REAL do serviço (títulos do
+        // `graph_snapshot` + tags), cacheados por revisão do índice —
+        // o `completion_index` falso do spike foi aposentado (§3.8.1).
+        let items = {
+            let service = self.service.borrow();
+            self.completion_cache.items(&service, &trigger, 8)
+        };
         if items.is_empty() {
             self.completion = None;
             return;

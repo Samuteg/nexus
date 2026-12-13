@@ -21,47 +21,15 @@ use gpui::{
     ScrollHandle, StatefulInteractiveElement, Window,
 };
 use nexus_service::service::EditorService;
-use nexus_storage::index::{Index as StorageIndex, IndexedNote};
 use nexus_storage::vault::{TreeNode, Vault};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 pub enum ScreenKind {
     Welcome,
     Workspace(Entity<WorkspaceView>),
-}
-
-/// Índice mínimo de completion a partir dos nomes do vault (títulos/rels;
-/// sem conteúdo) — o mesmo do spike F2.
-fn completion_index(vault: &Vault) -> StorageIndex {
-    let mut index = StorageIndex::default();
-    let mut entries: BTreeMap<String, IndexedNote> = BTreeMap::new();
-    for rel in vault.notes.keys() {
-        let title = Path::new(rel)
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| rel.clone());
-        entries.insert(
-            rel.clone(),
-            IndexedNote {
-                rel: rel.clone(),
-                title,
-                content: String::new(),
-                lower: rel.to_lowercase(),
-                tags: Vec::new(),
-                links: Vec::new(),
-                headings: Vec::new(),
-                words: 0,
-                chars: 0,
-                mtime: None,
-                tasks: Vec::new(),
-            },
-        );
-    }
-    index.entries = entries;
-    index
 }
 
 /// Vault de demonstração temporário (mesmos arquivos do spike F2).
@@ -157,7 +125,6 @@ struct Tab {
 
 pub struct WorkspaceView {
     service: Rc<RefCell<EditorService>>,
-    index: Rc<StorageIndex>,
     theme: Theme,
     vault_name: String,
     tree: Vec<TreeNode>,
@@ -238,13 +205,11 @@ fn flatten_tree(
 
 impl WorkspaceView {
     fn from_vault(vault: Vault, theme: Theme, metrics_enabled: bool) -> Self {
-        let index = Rc::new(completion_index(&vault));
         let vault_name = vault.name.clone();
         let tree = vault.tree.clone();
         let notes_count = vault.notes.len();
         Self {
             service: Rc::new(RefCell::new(EditorService::new(vault))),
-            index,
             theme,
             vault_name,
             tree,
@@ -305,7 +270,6 @@ impl WorkspaceView {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| rel.to_string());
         let service = self.service.clone();
-        let index = self.index.clone();
         let theme = self.theme.clone();
         let metrics = self.metrics_enabled;
         let rel_owned = rel.to_string();
@@ -315,7 +279,6 @@ impl WorkspaceView {
                 cx.focus_handle(),
                 note,
                 service,
-                Some(index),
                 theme,
                 title_owned,
                 rel_owned,
