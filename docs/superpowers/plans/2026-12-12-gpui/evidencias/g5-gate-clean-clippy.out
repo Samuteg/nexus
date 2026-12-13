@@ -1,0 +1,7 @@
+    Blocking waiting for file lock on build directory
+    Checking nexus-core v0.1.0 (/tmp/qa-g5-contract/app/crates/nexus-core)
+   Compiling nexus-gpui v0.1.0 (/tmp/qa-g5-contract/app/crates/nexus-gpui)
+    Checking nexus-storage v0.1.0 (/tmp/qa-g5-contract/app/crates/nexus-storage)
+    Checking nexus-service v0.1.0 (/tmp/qa-g5-contract/app/crates/nexus-service)
+    Checking nexus v0.1.0 (/tmp/qa-g5-contract/app/crates/nexus-ui)
+    Finished `dev` profile [optimized + debuginfo] target(s) in 20.68s

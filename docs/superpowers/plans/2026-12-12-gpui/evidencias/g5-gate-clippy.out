@@ -1,0 +1,27 @@
+    Checking nexus-service v0.1.0 (/home/void/Projects/nexus/app/crates/nexus-service)
+   Compiling nexus-gpui v0.1.0 (/home/void/Projects/nexus/app/crates/nexus-gpui)
+    Checking nexus v0.1.0 (/home/void/Projects/nexus/app/crates/nexus-ui)
+error[E0432]: unresolved import `crate::panels`
+  --> crates/nexus-gpui/src/shell.rs:12:12
+   |
+12 | use crate::panels::{one_line_truncate, tag_count_label, truncate_heading, PanelKind, PanelStatus, PanelsState, SECTION_BACKLINKS, SE...
+   |            ^^^^^^ could not find `panels` in the crate root
+
+error[E0433]: cannot find `panels` in the crate root
+   --> crates/nexus-gpui/src/editor/mod.rs:297:39
+    |
+297 |             .unwrap_or_else(|| crate::panels::byte_offset_of_line(&self.text, line));
+    |                                       ^^^^^^ could not find `panels` in the crate root
+
+error: unused import: `ElementId`
+  --> crates/nexus-gpui/src/shell.rs:17:41
+   |
+17 |     div, px, App, Context, CursorStyle, ElementId, Entity, FocusHandle, Focusable,
+   |                                         ^^^^^^^^^
+   |
+   = note: `-D unused-imports` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(unused_imports)]`
+
+Some errors have detailed explanations: E0432, E0433.
+For more information about an error, try `rustc --explain E0432`.
+error: could not compile `nexus-gpui` (bin "nexus-gpui") due to 3 previous errors

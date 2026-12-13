@@ -1,0 +1,12 @@
+   Compiling nexus-gpui v0.1.0 (/home/void/Projects/nexus/app/crates/nexus-gpui)
+   Compiling nexus v0.1.0 (/home/void/Projects/nexus/app/crates/nexus-ui)
+   Compiling nexus-service v0.1.0 (/home/void/Projects/nexus/app/crates/nexus-service)
+error[E0433]: cannot find `panels` in the crate root
+   --> crates/nexus-gpui/src/editor/mod.rs:297:39
+    |
+297 |             .unwrap_or_else(|| crate::panels::byte_offset_of_line(&self.text, line));
+    |                                       ^^^^^^ could not find `panels` in the crate root
+
+For more information about this error, try `rustc --explain E0433`.
+error: could not compile `nexus-gpui` (bin "nexus-gpui" test) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
