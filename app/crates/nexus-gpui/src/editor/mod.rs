@@ -270,6 +270,11 @@ impl EditorView {
         self.read_mode
     }
 
+    /// Contagem de palavras do texto de trabalho (status bar §2.2).
+    pub fn word_count(&self) -> usize {
+        self.text.split_whitespace().count()
+    }
+
     pub fn set_read_mode(&mut self, read: bool, cx: &mut Context<Self>) {
         self.read_mode = read;
         if read {
@@ -316,43 +321,63 @@ impl EditorView {
         }
     }
 
+    /// Aplica UM evento já drenado pela casca (dono único da fila quando
+    /// embutido) ao `save_state` desta nota. `IndexStateChanged` é dos
+    /// painéis e `VaultChanged` resolve as abas no shell (F4 fatia 5).
+    pub fn on_service_event(&mut self, event: &ServiceEvent) {
+        match event {
+            ServiceEvent::SaveFinished {
+                rel,
+                success,
+                error,
+            } => {
+                if rel == &self.rel {
+                    self.save_state = if *success {
+                        SaveState::Saved
+                    } else {
+                        SaveState::Error(
+                            error
+                                .clone()
+                                .unwrap_or_else(|| "falha ao salvar".to_string()),
+                        )
+                    };
+                }
+            }
+            ServiceEvent::ExternalChangeDetected { rel } => {
+                if rel == &self.rel {
+                    self.save_state = SaveState::Error("conflito externo detectado".to_string());
+                }
+                if self.metrics_enabled {
+                    eprintln!("NEXUS_GPUI_METRICS events_external rel={rel}");
+                }
+            }
+            ServiceEvent::IndexStateChanged { .. } | ServiceEvent::VaultChanged { .. } => {}
+        }
+    }
+
     /// Drena `poll_events` do servico (compartilhado entre abas) e traduz o
     /// que for desta nota para `save_state` (F3: barra de estado).
+    ///
+    /// Embutido na casca, NÃO drena: a fila é do `WorkspaceView` (fatia 5),
+    /// que distribui cada evento uma vez — drenar aqui roubaria o
+    /// `VaultChanged` das abas. Fora da casca (spike), mantém o dreno local.
     pub fn poll_service_events(&mut self) {
-        let events = self.service.borrow_mut().poll_events();
-        for event in events {
-            match event {
-                ServiceEvent::SaveFinished {
-                    rel,
-                    success,
-                    error,
-                } => {
-                    if rel == self.rel {
-                        self.save_state = if success {
-                            SaveState::Saved
-                        } else {
-                            SaveState::Error(error.unwrap_or_else(|| "falha ao salvar".to_string()))
-                        };
-                    }
-                }
-                ServiceEvent::ExternalChangeDetected { rel } => {
-                    if rel == self.rel {
-                        self.save_state =
-                            SaveState::Error("conflito externo detectado".to_string());
-                    }
-                    if self.metrics_enabled {
-                        eprintln!("NEXUS_GPUI_METRICS events_external rel={rel}");
-                    }
-                }
-                // F4: o índice pertence ao serviço; quem consome o
-                // `IndexStateChanged` são os painéis do shell
-                // (`poll_panels`, a cada render do workspace).
-                ServiceEvent::IndexStateChanged { .. } => {}
-                // F4 §3.3: quem tem abas é o shell GPUI; o contrato de
-                // settings/workspace (§3.6) não abre abas ainda.
-                ServiceEvent::VaultChanged { .. } => {}
-            }
+        if self.embedded {
+            return;
         }
+        let events = self.service.borrow_mut().poll_events();
+        for event in &events {
+            self.on_service_event(event);
+        }
+    }
+
+    /// Aponta a aba para o novo `rel` depois de renomear/mover pelo serviço
+    /// (fatia 5): o texto vivo e a base salva não mudam — o arquivo é o
+    /// mesmo, só mudou de caminho — então sujo/salvo seguem corretos.
+    pub fn retarget(&mut self, rel: &str, file_name: &str, cx: &mut Context<Self>) {
+        self.rel = rel.to_string();
+        self.file_name = file_name.to_string();
+        cx.notify();
     }
 
     fn wrap_width(&self) -> Pixels {

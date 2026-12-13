@@ -192,6 +192,8 @@ fn main() {
             if args.panels {
                 ws_view.set_panels_enabled(true);
                 ws_view.set_panel_shot_focus(true);
+                // Semente dev das capturas (favorito/recentes locais).
+                ws_view.seed_panel_demo_data();
                 if let Some(kind) = args.panel_kind {
                     ws_view.set_initial_panel(kind);
                 }

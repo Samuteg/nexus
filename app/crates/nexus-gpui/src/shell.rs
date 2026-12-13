@@ -20,12 +20,16 @@ use gpui::{
     InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render,
     ScrollHandle, StatefulInteractiveElement, Window,
 };
-use nexus_service::service::EditorService;
+use nexus_service::events::ServiceEvent;
+use nexus_service::service::{EditorService, ServiceError};
+use nexus_service::workspace_service::load_settings;
+use nexus_storage::settings::WorkspaceState;
 use nexus_storage::vault::{TreeNode, Vault};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 pub enum ScreenKind {
     Welcome,
@@ -76,6 +80,247 @@ pub fn panels_demo_vault_dir() -> PathBuf {
     dir
 }
 
+/// Mensagem em português para um erro tipado do serviço (Welcome/toasts).
+pub fn service_error_message(err: &ServiceError) -> String {
+    match err {
+        ServiceError::InvalidName { name } => {
+            if name.trim().is_empty() {
+                "Dê um nome (não pode ser vazio).".to_string()
+            } else {
+                format!("Nome inválido: {name}")
+            }
+        }
+        ServiceError::NotFound { rel } => format!("Não encontrado: {rel}"),
+        ServiceError::NotADirectory { rel } => format!("Não é uma pasta: {rel}"),
+        ServiceError::NotANote { rel } => format!("Não é uma nota: {rel}"),
+        ServiceError::InvalidPath { rel } => format!("Caminho inválido: {rel}"),
+        ServiceError::InvalidUtf8 { path } => {
+            format!("Arquivo não é texto UTF-8 válido: {}", path.display())
+        }
+        ServiceError::ConflictDetected { rel, .. } => {
+            format!("Conflito em {rel}: o disco mudou — nada foi sobrescrito.")
+        }
+        ServiceError::IndexNotReady => "O índice ainda está sendo construído.".to_string(),
+        ServiceError::Io(msg) => msg.clone(),
+    }
+}
+
+/// Título de arquivo de um `rel` (nome com extensão), como nas abas.
+pub fn rel_file_name(rel: &str) -> String {
+    Path::new(rel)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| rel.to_string())
+}
+
+// ------------------------------------------------------------ casca (§2.2)
+
+/// Toast da casca (espelha `app.rs::Toast` do egui: tipo, texto, detalhe).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastKind {
+    Success,
+    Error,
+    Info,
+    Warning,
+}
+
+#[derive(Clone, Debug)]
+pub struct Toast {
+    pub kind: ToastKind,
+    pub text: String,
+    pub detail: Option<String>,
+    pub at: Instant,
+}
+
+/// Tempo de vida de um toast (o egui usa 6 s com fade; sem reduced-motion
+/// aqui, ele some ao expirar — a limpeza acontece a cada render).
+pub const TOAST_TTL: Duration = Duration::from_secs(6);
+
+/// Truncamento pelo meio (`short` do egui): cabeça…cauda legíveis.
+pub fn shorten_middle(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let keep = max.saturating_sub(1);
+    let head = keep - keep / 2;
+    let tail = keep - head;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(count.saturating_sub(tail)).collect();
+    format!("{start}…{end}")
+}
+
+/// Destino de um miolo do breadcrumb.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CrumbTarget {
+    /// Raiz do vault: expande tudo e mostra a árvore.
+    Root,
+    /// Pasta intermediária: expande até ela na árvore.
+    Dir(String),
+    /// Item atual (nota aberta ou pasta selecionada): sem clique.
+    Current,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Crumb {
+    pub label: String,
+    pub target: CrumbTarget,
+}
+
+/// Trilha `vault › pasta › … › nota` (espelha `breadcrumb_bar` do egui);
+/// sem aba ativa, usa a pasta selecionada.
+pub fn breadcrumb_parts(
+    vault_name: &str,
+    active_rel: Option<&str>,
+    selected_dir: &str,
+) -> Vec<Crumb> {
+    let mut crumbs = vec![Crumb {
+        label: shorten_middle(vault_name, 24),
+        target: CrumbTarget::Root,
+    }];
+    let rel = active_rel
+        .filter(|r| !r.is_empty())
+        .or_else(|| (!selected_dir.is_empty()).then_some(selected_dir));
+    if let Some(rel) = rel {
+        let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        let mut acc = String::new();
+        for (i, part) in parts.iter().enumerate() {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(part);
+            let last = i + 1 == parts.len();
+            let label = if last && active_rel.is_some() {
+                shorten_middle(&widgets::note_title(part), 32)
+            } else {
+                shorten_middle(part, 24)
+            };
+            crumbs.push(Crumb {
+                label,
+                target: if last {
+                    CrumbTarget::Current
+                } else {
+                    CrumbTarget::Dir(acc.clone())
+                },
+            });
+        }
+    }
+    crumbs
+}
+
+/// Todos os `rel` de pasta da árvore (para expandir/colapsar em massa).
+pub fn collect_dir_rels(nodes: &[TreeNode], out: &mut Vec<String>) {
+    for node in nodes {
+        if node.is_dir {
+            out.push(node.rel.clone());
+            collect_dir_rels(&node.children, out);
+        }
+    }
+}
+
+/// Conjunto de colapsados ao restaurar: espelha o egui — o salvo em
+/// `expanded` mais as pastas do topo (sempre expandidas) ficam abertos;
+/// o resto colapsa.
+pub fn collapsed_from_workspace(tree: &[TreeNode], expanded_saved: &[String]) -> HashSet<String> {
+    let mut expanded: HashSet<String> = expanded_saved.iter().cloned().collect();
+    for node in tree {
+        if node.is_dir {
+            expanded.insert(node.rel.clone());
+        }
+    }
+    let mut dirs = Vec::new();
+    collect_dir_rels(tree, &mut dirs);
+    dirs.into_iter()
+        .filter(|rel| !expanded.contains(rel))
+        .collect()
+}
+
+/// Expandidos para salvar: todas as pastas menos as colapsadas, ordenado
+/// (formato do `WorkspaceState` do egui).
+pub fn expanded_for_save(tree: &[TreeNode], collapsed: &HashSet<String>) -> Vec<String> {
+    let mut dirs = Vec::new();
+    collect_dir_rels(tree, &mut dirs);
+    dirs.retain(|rel| !collapsed.contains(rel));
+    dirs.sort();
+    dirs
+}
+
+/// Monta o `WorkspaceState` a persistir (pura; a escrita é do serviço §3.6).
+#[allow(clippy::too_many_arguments)]
+pub fn build_workspace_state(
+    last_note: Option<String>,
+    expanded: Vec<String>,
+    favorites: Vec<String>,
+    recent_notes: Vec<String>,
+    sidebar: &str,
+    left_open: bool,
+    right_open: bool,
+    read_mode: bool,
+) -> WorkspaceState {
+    WorkspaceState {
+        last_note,
+        expanded,
+        favorites,
+        recent_notes,
+        sidebar: sidebar.to_string(),
+        left_open,
+        right_open,
+        read_mode,
+    }
+}
+
+/// Reaponta rels exatos ou sob o prefixo `old/` para `new` (renomear/mover
+/// nota ou pasta — mesma regra das abas do egui).
+pub fn retarget_rels(rels: &[String], old: &str, new: &str) -> Vec<String> {
+    let prefix = format!("{old}/");
+    rels.iter()
+        .map(|rel| {
+            if rel == old {
+                new.to_string()
+            } else if let Some(rest) = rel.strip_prefix(&prefix) {
+                format!("{new}/{rest}")
+            } else {
+                rel.clone()
+            }
+        })
+        .collect()
+}
+
+/// Plano de remoção de abas (lixeira): sobreviventes na ordem e o novo
+/// índice ativo (espelha `active_after_removal` do egui).
+pub fn removal_plan(
+    rels: &[String],
+    active: Option<usize>,
+    removed: &str,
+) -> (Vec<String>, Option<usize>) {
+    let prefix = format!("{removed}/");
+    let hit = |rel: &str| rel == removed || rel.starts_with(&prefix);
+    let active_rel = active.and_then(|i| rels.get(i)).cloned();
+    let survivors: Vec<String> = rels.iter().filter(|rel| !hit(rel)).cloned().collect();
+    if survivors.is_empty() {
+        return (survivors, None);
+    }
+    let survived = active_rel
+        .as_deref()
+        .and_then(|rel| survivors.iter().position(|r| r == rel));
+    let next = survived.or_else(|| Some(active.unwrap_or(0).min(survivors.len() - 1)));
+    (survivors, next)
+}
+
+/// Consome (na ordem) o primeiro remapeamento pendente que termina no
+/// `new_rel` do evento — o `VaultChanged` só carrega o caminho novo, então
+/// quem chamou o serviço registra o antigo→novo aqui (ver `handle_vault_changed`).
+pub fn take_remap(remaps: &mut Vec<(String, String)>, new_rel: &str) -> Option<String> {
+    let pos = remaps.iter().position(|(_, new)| new == new_rel)?;
+    Some(remaps.remove(pos).0)
+}
+
+/// Recentes do Welcome sem um vault (esquecer): pura, sobre os caminhos.
+pub fn forget_recent_path(recents: &[String], root: &Path) -> Vec<String> {
+    let key = root.to_string_lossy().to_string();
+    recents.iter().filter(|r| **r != key).cloned().collect()
+}
+
 fn expand_home(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") {
         if let Some(home) = std::env::var_os("HOME") {
@@ -109,11 +354,45 @@ pub fn make_workspace_for_path(
             .unwrap_or_else(|| "nota.md".to_string());
         (parent, Some(name))
     };
+    // Vault de demonstração (temporário) não toca recentes nem restaura
+    // workspace — mesma regra do `demo_vault` do egui.
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+    let demo_vault = [demo_vault_dir(), panels_demo_vault_dir()]
+        .iter()
+        .any(|dir| dir.canonicalize().map(|c| c == canonical).unwrap_or(false));
     let vault = Vault::open(root)?;
     Ok((
-        WorkspaceView::from_vault(vault, theme, metrics_enabled),
+        WorkspaceView::from_vault(vault, theme, metrics_enabled, demo_vault),
         pending,
     ))
+}
+
+/// Cria um vault novo (`parent`/`name`) pelo contrato §3.3 do serviço e
+/// devolve a pasta criada, já semeada. `create_vault` não usa o vault do
+/// serviço (só pasta + sementes), então a chamada usa uma instância
+/// descartável sobre o vault de demonstração — nenhum estado real é
+/// tocado antes de abrir a pasta criada. Nome com separador ou pai
+/// inexistente viram erro tipado para a tela, nunca crash.
+pub fn create_vault_at(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let clean = name.trim();
+    if clean.is_empty()
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean == "."
+        || clean == ".."
+    {
+        return Err(service_error_message(&ServiceError::InvalidName {
+            name: name.to_string(),
+        }));
+    }
+    if !parent.is_dir() {
+        return Err(format!("pasta pai não encontrada: {}", parent.display()));
+    }
+    let demo = Vault::open(demo_vault_dir())?;
+    let service = EditorService::new(demo);
+    service
+        .create_vault(parent, clean)
+        .map_err(|err| service_error_message(&err))
 }
 
 struct Tab {
@@ -127,13 +406,33 @@ pub struct WorkspaceView {
     service: Rc<RefCell<EditorService>>,
     theme: Theme,
     vault_name: String,
+    /// Raiz canônica do vault (chave do workspace salvo §3.6).
+    vault_root: PathBuf,
+    /// Vault de demonstração temporário: sem tocar recentes/workspace.
+    demo_vault: bool,
     tree: Vec<TreeNode>,
     notes_count: usize,
     collapsed: HashSet<String>,
+    /// Sidebar de arquivos visível (rail Arquivos alterna; persiste §3.6).
+    left_open: bool,
+    /// Pasta selecionada na árvore (breadcrumb sem aba ativa).
+    selected_dir: String,
     tabs: Vec<Tab>,
     active: Option<usize>,
     scroll: ScrollHandle,
     metrics_enabled: bool,
+    // Casca §2.2 (fatia 5): toasts, restauração de workspace e resolução
+    // de abas do `VaultChanged` (§3.3 — o serviço emite, a casca resolve).
+    toasts: Vec<Toast>,
+    /// Última nota/ler do workspace salvo, para reabrir na entrada.
+    restore_last: Option<String>,
+    restore_read: bool,
+    /// Antigo→novo das operações que ESTA casca chamou no serviço.
+    /// O evento `VaultChanged` carrega só o caminho novo (contrato §3.5);
+    /// sem este registro, renomear/mover não saberia qual aba reapontar.
+    pending_remaps: Vec<(String, String)>,
+    /// Transição Building→Ready para o toast "Índice pronto".
+    was_building: bool,
     // Painel de exemplo dev-only (--demo-widgets, F4 fatia 2): exercita
     // widgets + ListNav com dados LOCAIS até o contrato §3.1/§3.6 do
     // Backend entregar índice/favoritos reais. Não é tela de produto.
@@ -143,9 +442,8 @@ pub struct WorkspaceView {
     demo_unstarred: HashSet<usize>,
     demo_status: String,
     demo_scroll: ScrollHandle,
-    // Painéis reais da F4 fatia 4a (Search/Tags/Outline/Conexões no painel
-    // direito, sobre o índice do serviço). Favoritos/Hoje ficam reservados
-    // desabilitados até os contratos §3.6/§3.3 — sem dado falso.
+    // Painéis reais da F4 (Search/Tags/Outline/Conexões/Favoritos/Hoje no
+    // painel direito, sobre o índice e o workspace do serviço).
     panels: PanelsState,
     panel_focus: Option<FocusHandle>,
     panel_scroll: ScrollHandle,
@@ -204,28 +502,64 @@ fn flatten_tree(
 }
 
 impl WorkspaceView {
-    fn from_vault(vault: Vault, theme: Theme, metrics_enabled: bool) -> Self {
+    fn from_vault(vault: Vault, theme: Theme, metrics_enabled: bool, demo_vault: bool) -> Self {
         let vault_name = vault.name.clone();
+        let vault_root = vault.root.clone();
         let tree = vault.tree.clone();
         let notes_count = vault.notes.len();
+        let note_rels: HashSet<String> = vault.notes.keys().cloned().collect();
+        let service = Rc::new(RefCell::new(EditorService::new(vault)));
+
+        // Restaura o workspace salvo (§3.6), como o egui em `open_vault`:
+        // expandidos, painéis abertos/ativos, última nota e modo leitura.
+        // Vault de demonstração nasce do default, sem ler/gravar nada.
+        let ws = if demo_vault {
+            WorkspaceState::default()
+        } else {
+            // Recente na tela inicial (touch_recent + save pelo serviço).
+            {
+                let mut svc = service.borrow_mut();
+                let mut settings = svc.settings().clone();
+                settings.touch_recent(&vault_root);
+                if let Err(err) = svc.save_settings(&settings) {
+                    eprintln!("nexus-gpui: falha ao registrar vault recente: {err:?}");
+                }
+            }
+            service.borrow().workspace_state(&vault_root)
+        };
+        let collapsed = collapsed_from_workspace(&tree, &ws.expanded);
+        let restore_last = ws.last_note.filter(|rel| note_rels.contains(rel));
+        let mut panels = PanelsState::default();
+        panels.open = ws.right_open;
+        panels.active = PanelKind::from_key(&ws.sidebar).unwrap_or(PanelKind::Search);
+
         Self {
-            service: Rc::new(RefCell::new(EditorService::new(vault))),
+            service,
             theme,
             vault_name,
+            vault_root,
+            demo_vault,
             tree,
             notes_count,
-            collapsed: HashSet::new(),
+            collapsed,
+            left_open: ws.left_open,
+            selected_dir: String::new(),
             tabs: Vec::new(),
             active: None,
             scroll: ScrollHandle::default(),
             metrics_enabled,
+            toasts: Vec::new(),
+            restore_last,
+            restore_read: ws.read_mode,
+            pending_remaps: Vec::new(),
+            was_building: false,
             demo_widgets: false,
             demo_nav: ListNav::new(),
             demo_focus: None,
             demo_unstarred: HashSet::new(),
             demo_status: String::new(),
             demo_scroll: ScrollHandle::default(),
-            panels: PanelsState::default(),
+            panels,
             panel_focus: None,
             panel_scroll: ScrollHandle::default(),
             panel_shot_focus: false,
@@ -234,6 +568,195 @@ impl WorkspaceView {
 
     pub fn vault_name(&self) -> &str {
         &self.vault_name
+    }
+
+    /// Última nota do workspace salvo (§3.6), se ainda existir no vault.
+    pub fn restore_last_note(&self) -> Option<&str> {
+        self.restore_last.as_deref()
+    }
+
+    pub fn restore_read_mode(&self) -> bool {
+        self.restore_read
+    }
+
+    /// Toast da casca (§2.2): empilha no máximo 3, descarta expirados.
+    pub fn push_toast(&mut self, kind: ToastKind, text: impl Into<String>, detail: Option<String>) {
+        let now = Instant::now();
+        self.toasts.retain(|t| now.duration_since(t.at) < TOAST_TTL);
+        while self.toasts.len() >= 3 {
+            self.toasts.remove(0);
+        }
+        self.toasts.push(Toast {
+            kind,
+            text: text.into(),
+            detail,
+            at: now,
+        });
+    }
+
+    fn prune_toasts(&mut self) {
+        let now = Instant::now();
+        self.toasts.retain(|t| now.duration_since(t.at) < TOAST_TTL);
+    }
+
+    /// Persiste o workspace (§3.6) — só quando algo mudou, para não
+    /// reescrever `settings.json` a cada gesto (como o `remember_workspace`
+    /// do egui). Favoritos/recentes vêm do serviço, nunca duplicados aqui.
+    fn persist_workspace(&self, cx: &Context<Self>) {
+        if self.demo_vault {
+            return;
+        }
+        let current = self.service.borrow().workspace_state(&self.vault_root);
+        let built = build_workspace_state(
+            self.active_tab().map(|t| t.rel.clone()),
+            expanded_for_save(&self.tree, &self.collapsed),
+            current.favorites.clone(),
+            current.recent_notes.clone(),
+            self.panels.active.key(),
+            self.left_open,
+            self.panels.open,
+            self.active_is_read(cx),
+        );
+        if built == current {
+            return;
+        }
+        if let Err(err) = self
+            .service
+            .borrow_mut()
+            .remember_workspace(&self.vault_root.clone(), &built)
+        {
+            eprintln!("nexus-gpui: falha ao salvar workspace: {err:?}");
+        }
+    }
+
+    /// Expande a árvore até `dir` (breadcrumb §2.2): abre a pasta e os
+    /// ancestrais, seleciona e garante a sidebar visível.
+    fn expand_to_dir(&mut self, dir: &str, cx: &mut Context<Self>) {
+        let mut acc = String::new();
+        for part in dir.split('/').filter(|s| !s.is_empty()) {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(part);
+            self.collapsed.remove(&acc);
+        }
+        self.selected_dir = dir.to_string();
+        self.left_open = true;
+        self.persist_workspace(cx);
+        cx.notify();
+    }
+
+    /// Raiz do breadcrumb: expande tudo e seleciona a raiz.
+    fn expand_all(&mut self, cx: &mut Context<Self>) {
+        self.collapsed.clear();
+        self.selected_dir.clear();
+        self.left_open = true;
+        self.persist_workspace(cx);
+        cx.notify();
+    }
+
+    // ------------------------------------------ operações do serviço (§3.3)
+    //
+    // Quem chama o serviço registra aqui o antigo→novo ANTES do evento
+    // chegar: o `VaultChanged` carrega só o caminho novo (§3.5/G6), e é
+    // esse registro que permite reapontar as abas na drenagem do evento.
+    // Os diálogos §2.11 (fatia seguinte) chamam estes wrappers.
+
+    #[allow(dead_code)] // consumido pelos diálogos da fatia seguinte (§2.11)
+    pub fn service_rename(&mut self, rel: &str, new_name: &str) -> Result<String, String> {
+        let new_rel = self
+            .service
+            .borrow_mut()
+            .rename_item(rel, new_name)
+            .map_err(|err| service_error_message(&err))?;
+        if new_rel != rel {
+            self.pending_remaps.push((rel.to_string(), new_rel.clone()));
+        }
+        Ok(new_rel)
+    }
+
+    #[allow(dead_code)] // consumido pelos diálogos da fatia seguinte (§2.11)
+    pub fn service_move(&mut self, rel: &str, destination: &str) -> Result<String, String> {
+        let new_rel = self
+            .service
+            .borrow_mut()
+            .move_item(rel, destination)
+            .map_err(|err| service_error_message(&err))?;
+        if new_rel != rel {
+            self.pending_remaps.push((rel.to_string(), new_rel.clone()));
+        }
+        Ok(new_rel)
+    }
+
+    #[allow(dead_code)] // consumido pelos diálogos da fatia seguinte (§2.11)
+    pub fn service_trash(&mut self, rel: &str) -> Result<(), String> {
+        self.service
+            .borrow_mut()
+            .trash_item(rel)
+            .map_err(|err| service_error_message(&err))
+    }
+
+    /// Resolve um `VaultChanged` drenado: reaponta abas no renomear/mover
+    /// (remapeamento registrado), fecha abas na lixeira e só atualiza a
+    /// árvore em criar/duplicar/restaurar/daily. Nenhuma aba fica com
+    /// `rel` morto depois daqui.
+    fn handle_vault_changed(&mut self, rel: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_tree();
+
+        if let Some(old) = take_remap(&mut self.pending_remaps, rel) {
+            let rels: Vec<String> = self.tabs.iter().map(|t| t.rel.clone()).collect();
+            let new_rels = retarget_rels(&rels, &old, rel);
+            for (tab, new_rel) in self.tabs.iter_mut().zip(new_rels.iter()) {
+                if tab.rel != *new_rel {
+                    tab.rel = new_rel.clone();
+                    tab.title = rel_file_name(new_rel);
+                    let view = tab.view.clone();
+                    let target = new_rel.clone();
+                    let title = tab.title.clone();
+                    view.update(cx, |v, cx| v.retarget(&target, &title, cx));
+                }
+            }
+            self.panels.invalidate();
+            self.push_toast(
+                ToastKind::Info,
+                "Item renomeado ou movido",
+                Some(rel.to_string()),
+            );
+            self.persist_workspace(cx);
+            cx.notify();
+            return;
+        }
+
+        let still_exists = self
+            .service
+            .borrow()
+            .vault()
+            .absolute(rel)
+            .map(|path| path.exists())
+            .unwrap_or(false);
+        if still_exists {
+            // Criação/duplicação/restauração/daily: abas intactas.
+            self.panels.invalidate();
+            return;
+        }
+
+        // Rel não existe mais (lixeira §3.3): fecha as abas dele e dos
+        // descendentes, como o egui em `trash_item`.
+        let rels: Vec<String> = self.tabs.iter().map(|t| t.rel.clone()).collect();
+        let (survivors, new_active) = removal_plan(&rels, self.active, rel);
+        if survivors.len() != rels.len() {
+            self.tabs.retain(|tab| survivors.contains(&tab.rel));
+            self.active = new_active;
+            self.focus_active(window, cx);
+        }
+        self.panels.invalidate();
+        self.push_toast(
+            ToastKind::Success,
+            "Movido para a lixeira do vault",
+            Some(format!("{rel} (recuperável em .nexus/trash)")),
+        );
+        self.persist_workspace(cx);
+        cx.notify();
     }
 
     fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -249,6 +772,7 @@ impl WorkspaceView {
         if i < self.tabs.len() {
             self.active = Some(i);
             self.focus_active(window, cx);
+            self.persist_workspace(cx);
             cx.notify();
         }
     }
@@ -256,6 +780,7 @@ impl WorkspaceView {
     pub fn open_rel(&mut self, rel: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self.tabs.iter().position(|t| t.rel == rel) {
             self.activate_tab(i, window, cx);
+            self.push_recent(rel);
             return;
         }
         let note = match self.service.borrow().open_note(rel) {
@@ -265,10 +790,7 @@ impl WorkspaceView {
                 return;
             }
         };
-        let title = Path::new(rel)
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| rel.to_string());
+        let title = rel_file_name(rel);
         let service = self.service.clone();
         let theme = self.theme.clone();
         let metrics = self.metrics_enabled;
@@ -293,8 +815,19 @@ impl WorkspaceView {
             confirm_close: false,
         });
         self.active = Some(self.tabs.len() - 1);
+        self.push_recent(rel);
         self.focus_active(window, cx);
+        self.persist_workspace(cx);
         cx.notify();
+    }
+
+    /// Registra a abertura nos recentes do serviço (§3.6; demo não persiste).
+    fn push_recent(&mut self, rel: &str) {
+        if self.demo_vault {
+            return;
+        }
+        self.service.borrow_mut().push_recent(rel);
+        self.panels.invalidate();
     }
 
     fn close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -315,6 +848,7 @@ impl WorkspaceView {
             other => other,
         };
         self.focus_active(window, cx);
+        self.persist_workspace(cx);
         cx.notify();
     }
 
@@ -322,16 +856,9 @@ impl WorkspaceView {
         if !self.collapsed.remove(rel) {
             self.collapsed.insert(rel.to_string());
         }
+        self.selected_dir = rel.to_string();
+        self.persist_workspace(cx);
         cx.notify();
-    }
-
-    fn on_toggle_active_read(
-        &mut self,
-        _ev: &MouseDownEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_active_read(!self.active_is_read(cx), cx);
     }
 
     fn on_toggle_panels(
@@ -346,6 +873,40 @@ impl WorkspaceView {
         } else {
             self.focus_active(window, cx);
         }
+        self.persist_workspace(cx);
+        cx.notify();
+    }
+
+    /// Abre um painel (rail/top bar §2.2): ativa, mostra e foca.
+    fn show_panel_kind(&mut self, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.panels.active = kind;
+        self.panels.open = true;
+        self.focus_panel(window, cx);
+        self.persist_workspace(cx);
+        cx.notify();
+    }
+
+    /// Rail §2.2: clicar no painel já ativo fecha; senão, mostra o painel.
+    fn toggle_panel_kind(&mut self, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panels.open && self.panels.active == kind {
+            self.panels.open = false;
+            self.focus_active(window, cx);
+            self.persist_workspace(cx);
+            cx.notify();
+        } else {
+            self.show_panel_kind(kind, window, cx);
+        }
+    }
+
+    /// Rail §2.2: alterna a sidebar de arquivos (persistido §3.6).
+    fn on_rail_files(
+        &mut self,
+        _ev: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.left_open = !self.left_open;
+        self.persist_workspace(cx);
         cx.notify();
     }
 
@@ -362,6 +923,7 @@ impl WorkspaceView {
                 view.update(cx, |v, cx| v.set_read_mode(read, cx));
             }
         }
+        self.persist_workspace(cx);
         cx.notify();
     }
 
@@ -436,21 +998,145 @@ impl WorkspaceView {
         }
     }
 
-    /// Drena `poll_events` (incl. `IndexStateChanged`) e sincroniza os
-    /// painéis com o índice real. Chamada no início de cada `render`:
-    /// o estado autoritativo vem de `index_state()` no `refresh`, então
-    /// funciona mesmo quando um `EditorView` drenou a fila antes.
-    fn poll_panels(&mut self) {
+    /// Dono único da fila de eventos (§2.2): drena `poll_events` uma vez
+    /// por render e distribui — save/externo vão para a aba (`save_state`),
+    /// `VaultChanged` resolve as abas, `IndexStateChanged` só sincroniza
+    /// os painéis (que relêem `index_state()` no `refresh`). Embutido, o
+    /// `EditorView` não drena (ver `poll_service_events` do editor).
+    fn poll_service(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let events = self.service.borrow_mut().poll_events();
+        for event in events {
+            match event {
+                ServiceEvent::SaveFinished {
+                    rel,
+                    success,
+                    error,
+                } => {
+                    if let Some(tab) = self.tabs.iter().find(|t| t.rel == rel) {
+                        let view = tab.view.clone();
+                        let owned = ServiceEvent::SaveFinished {
+                            rel: rel.clone(),
+                            success,
+                            error: error.clone(),
+                        };
+                        view.update(cx, |v, _cx| v.on_service_event(&owned));
+                    }
+                    if !success {
+                        self.push_toast(
+                            ToastKind::Error,
+                            "Erro ao salvar",
+                            error.or_else(|| Some(format!("não consegui gravar {rel}"))),
+                        );
+                    }
+                }
+                ServiceEvent::ExternalChangeDetected { rel } => {
+                    if let Some(tab) = self.tabs.iter().find(|t| t.rel == rel) {
+                        let view = tab.view.clone();
+                        let owned = ServiceEvent::ExternalChangeDetected { rel: rel.clone() };
+                        view.update(cx, |v, _cx| v.on_service_event(&owned));
+                    }
+                    self.push_toast(
+                        ToastKind::Warning,
+                        "Mudança externa detectada",
+                        Some(format!("{rel} mudou no disco")),
+                    );
+                }
+                // O estado autoritativo vem de `index_state()` no refresh.
+                ServiceEvent::IndexStateChanged { .. } => {}
+                ServiceEvent::VaultChanged { rel } => {
+                    self.handle_vault_changed(&rel, window, cx);
+                }
+            }
+        }
+
         let active_rel = self.active_tab().map(|t| t.rel.clone());
-        let mut service = self.service.borrow_mut();
-        let _events = service.poll_events();
-        self.panels.refresh(&mut service, active_rel.as_deref());
+        {
+            let mut service = self.service.borrow_mut();
+            self.panels.refresh(&mut service, active_rel.as_deref());
+        }
+        let building = self.panels.is_building();
+        if self.was_building && !building {
+            self.push_toast(ToastKind::Success, "Índice pronto", None);
+        }
+        self.was_building = building;
     }
 
     fn focus_panel(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(handle) = &self.panel_focus {
             let handle = handle.clone();
             window.focus(&handle, cx);
+        }
+    }
+
+    /// Recarrega árvore/contagem do snapshot do vault no serviço (depois
+    /// de create/rename/move/trash/daily pelo serviço §3.3).
+    fn refresh_tree(&mut self) {
+        let service = self.service.borrow();
+        self.tree = service.vault().tree.clone();
+        self.notes_count = service.vault().notes.len();
+    }
+
+    /// Alterna o favorito no serviço (§3.6, persistido) e invalida os
+    /// painéis — favorito não muda a revisão do índice.
+    fn toggle_favorite_rel(&mut self, rel: &str, cx: &mut Context<Self>) {
+        self.service.borrow_mut().toggle_favorite(rel);
+        self.panels.invalidate();
+        self.persist_workspace(cx);
+        cx.notify();
+    }
+
+    pub fn is_favorite_rel(&self, rel: &str) -> bool {
+        self.panels.is_favorite(rel)
+    }
+
+    /// Garante o favorito (semente dev das capturas `--panels`, sem
+    /// duplicar se já estiver favoritado).
+    pub fn ensure_favorite(&mut self, rel: &str) {
+        let root = self.service.borrow().vault().root.clone();
+        let already = self
+            .service
+            .borrow()
+            .workspace_state(&root)
+            .favorites
+            .iter()
+            .any(|fav| fav == rel);
+        if !already {
+            self.service.borrow_mut().toggle_favorite(rel);
+        }
+        self.panels.invalidate();
+    }
+
+    /// Semente dev (capturas `--panels`): favorito + recentes locais sobre
+    /// o vault de demonstração dos painéis. Só-desenvolvimento.
+    pub fn seed_panel_demo_data(&mut self) {
+        self.ensure_favorite("receitas.md");
+        let mut service = self.service.borrow_mut();
+        service.push_recent("viagem.md");
+        service.push_recent("receitas.md");
+        drop(service);
+        self.panels.invalidate();
+    }
+
+    /// Abre (ou cria) a nota diária pelo serviço (§3.3) e a põe em aba.
+    /// Erro tipado vira mensagem no painel, nunca crash.
+    fn open_daily_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let result = self.service.borrow_mut().open_daily(None);
+        match result {
+            Ok(rel) => {
+                self.refresh_tree();
+                self.open_rel(&rel, window, cx);
+                self.push_toast(ToastKind::Success, "Nota de hoje", Some(rel));
+            }
+            Err(err) => {
+                let message = service_error_message(&err);
+                self.panels.message = format!("Não consegui abrir a nota de hoje: {message}");
+                self.push_toast(
+                    ToastKind::Error,
+                    "Não consegui abrir a nota de hoje",
+                    Some(message),
+                );
+                cx.notify();
+            }
         }
     }
 
@@ -497,6 +1183,21 @@ impl WorkspaceView {
                                 row.label
                             );
                         }
+                    }
+                }
+            }
+            PanelKind::Favorites => {
+                if let Some(rel) = self.panels.selected_favorite_rel() {
+                    self.open_rel(&rel, window, cx);
+                }
+            }
+            PanelKind::Today => {
+                if let Some(row) = self.panels.selected_today_row() {
+                    let rel = row.rel().to_string();
+                    let line = row.line();
+                    self.open_rel(&rel, window, cx);
+                    if line > 0 {
+                        self.jump_to_line(line, window, cx);
                     }
                 }
             }
@@ -864,9 +1565,8 @@ impl WorkspaceView {
             )
     }
 
-    /// Painel direito real (F4 fatia 4a): seletor Search/Tags/Estrutura/
-    /// Conexões + slots reservados Favoritos/Hoje (desabilitados até
-    /// §3.6/§3.3) + o conteúdo do painel ativo sobre o índice real.
+    /// Painel direito real (F4): seletor dos seis painéis + o conteúdo do
+    /// painel ativo sobre o índice/workspace reais do serviço.
     fn right_panel(
         &mut self,
         window: &mut Window,
@@ -896,6 +1596,8 @@ impl WorkspaceView {
                         PanelKind::Tags => "panel-sel-tags",
                         PanelKind::Outline => "panel-sel-outline",
                         PanelKind::Connections => "panel-sel-connections",
+                        PanelKind::Favorites => "panel-sel-favorites",
+                        PanelKind::Today => "panel-sel-today",
                     },
                     kind.label(),
                     &theme,
@@ -904,6 +1606,7 @@ impl WorkspaceView {
                         this.panels.active = kind;
                         this.panels.open = true;
                         this.focus_panel(window, cx);
+                        this.persist_workspace(cx);
                         cx.notify();
                     }),
                 ));
@@ -912,30 +1615,8 @@ impl WorkspaceView {
         };
         selector = selector
             .child(add_kind_row(&[PanelKind::Search, PanelKind::Tags]))
-            .child(add_kind_row(&[PanelKind::Outline, PanelKind::Connections]));
-        let mut row2 = div().flex().items_center().gap(px(6.0));
-        for (id, label) in [
-            ("panel-sel-favorites", "Favoritos"),
-            ("panel-sel-today", "Hoje"),
-        ] {
-            row2 = row2.child(widgets::button(
-                id,
-                label,
-                &theme,
-                widgets::ButtonKind::Ghost,
-                false,
-                false,
-                |_ev, _window, _cx| {},
-            ));
-        }
-        selector = selector
-            .child(row2)
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(theme.faint)
-                    .child("Favoritos e Hoje aguardam os contratos §3.6/§3.3."),
-            )
+            .child(add_kind_row(&[PanelKind::Outline, PanelKind::Connections]))
+            .child(add_kind_row(&[PanelKind::Favorites, PanelKind::Today]))
             .child(widgets::divider(&theme));
 
         // Conteúdo do painel ativo.
@@ -974,6 +1655,18 @@ impl WorkspaceView {
                         &active_rel,
                         cx,
                     );
+                }
+                PanelKind::Favorites => {
+                    content = self.favorites_panel_content(
+                        content,
+                        &theme,
+                        panel_focused,
+                        &active_rel,
+                        cx,
+                    );
+                }
+                PanelKind::Today => {
+                    content = self.today_panel_content(content, &theme, panel_focused, window, cx);
                 }
             }
         }
@@ -1025,6 +1718,7 @@ impl WorkspaceView {
         let mut panel = div()
             .id("nexus-gpui-right-panel")
             .w(px(300.0))
+            .flex_shrink(0.0)
             .h_full()
             .flex()
             .flex_col()
@@ -1339,14 +2033,281 @@ impl WorkspaceView {
         col
     }
 
+    /// Favoritos (§2.4): lista persistida do workspace; estrela desfavorita.
+    fn favorites_panel_content(
+        &mut self,
+        col: gpui::Div,
+        theme: &Theme,
+        panel_focused: bool,
+        active_rel: &Option<String>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = col.child(widgets::section_label("Favoritos", theme)).child(
+            div()
+                .text_size(px(14.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.strong)
+                .child("Notas favoritas"),
+        );
+        if self.panels.favorites_status() == PanelStatus::Empty {
+            return col.child(widgets::empty_state(
+                Icon::Star,
+                "Nenhuma nota favorita ainda",
+                "Use a estrela na aba ou na árvore para favoritar uma nota.",
+                theme,
+            ));
+        }
+        let favorites = self.panels.favorites.clone();
+        let selected = self.panels.fav_nav.selected();
+        for (i, rel) in favorites.iter().enumerate() {
+            let title = widgets::note_title(rel);
+            let rel_open = rel.clone();
+            let rel_star = rel.clone();
+            col = col.child(widgets::list_row_trailing_dyn(
+                ElementId::Name(format!("panel-fav-{i}").into()),
+                &title,
+                Some(rel.as_str()),
+                active_rel.as_deref() == Some(rel.as_str()),
+                panel_focused && i == selected,
+                Icon::StarFilled,
+                theme.warning,
+                theme,
+                cx.listener(move |this, _ev, window, cx| {
+                    this.panels.fav_nav.select(i);
+                    this.open_rel(&rel_open, window, cx);
+                }),
+                cx.listener(move |this, _ev, _window, cx| {
+                    this.toggle_favorite_rel(&rel_star, cx);
+                }),
+            ));
+        }
+        col
+    }
+
+    /// Hoje (§2.4 + tarefas do §3.1): chave do dia, botão da nota diária,
+    /// recentes navegáveis e tarefas abertas com prazo de hoje.
+    fn today_panel_content(
+        &mut self,
+        col: gpui::Div,
+        theme: &Theme,
+        panel_focused: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = col.child(widgets::section_label("Hoje", theme)).child(
+            div()
+                .text_size(px(14.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.strong)
+                .child(self.panels.today_key.clone()),
+        );
+        col = col.child(widgets::primary_button(
+            "today-open-daily",
+            "Nota de hoje",
+            theme,
+            cx.listener(|this, _ev, window, cx| {
+                this.open_daily_note(window, cx);
+            }),
+        ));
+
+        col = col.child(widgets::section_label("Recentes", theme));
+        if self.panels.recents.is_empty() {
+            col = col.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted)
+                    .child("As notas abertas aparecem aqui."),
+            );
+        }
+        let recents = self.panels.recents.clone();
+        let selected = self.panels.today_nav.selected();
+        for (i, rel) in recents.iter().enumerate() {
+            let title = widgets::note_title(rel);
+            let rel_open = rel.clone();
+            col = col.child(widgets::list_row_dyn(
+                ElementId::Name(format!("panel-today-recent-{i}").into()),
+                &title,
+                Some(rel.as_str()),
+                false,
+                panel_focused && i == selected,
+                0.0,
+                theme,
+                cx.listener(move |this, _ev, window, cx| {
+                    this.panels.today_nav.select(i);
+                    this.open_rel(&rel_open, window, cx);
+                }),
+            ));
+        }
+
+        col = col.child(widgets::section_label("Tarefas de hoje", theme));
+        if self.panels.today_tasks.is_empty() {
+            col = col.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted)
+                    .child("Nenhuma tarefa aberta com prazo para hoje."),
+            );
+        }
+        let tasks = self.panels.today_tasks.clone();
+        let base = recents.len();
+        for (j, task) in tasks.iter().enumerate() {
+            let i = base + j;
+            let rel_open = task.rel.clone();
+            let line = task.line;
+            let subtitle = widgets::note_title(&task.rel);
+            col = col.child(widgets::list_row_dyn(
+                ElementId::Name(format!("panel-today-task-{j}").into()),
+                &task.text,
+                Some(&subtitle),
+                false,
+                panel_focused && i == selected,
+                0.0,
+                theme,
+                cx.listener(move |this, _ev, window, cx| {
+                    this.panels.today_nav.select(i);
+                    this.open_rel(&rel_open, window, cx);
+                    this.jump_to_line(line, window, cx);
+                }),
+            ));
+        }
+        col
+    }
+
     fn active_tab(&self) -> Option<&Tab> {
         self.active.and_then(|i| self.tabs.get(i))
+    }
+
+    /// Rail de utilidades (§2.2): Arquivos, seletor de painéis e avisos
+    /// honestos para Assistente/Configurações (fatias seguintes).
+    fn rail(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme.clone();
+        let mut rail = div()
+            .w(px(46.0))
+            .flex_shrink(0.0)
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.0))
+            .py(px(8.0))
+            .bg(theme.panel)
+            .border_l_1()
+            .border_color(theme.border);
+        let files_color = if self.left_open {
+            theme.accent_text
+        } else {
+            theme.muted
+        };
+        rail = rail.child(
+            div()
+                .size(px(38.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.0))
+                .bg(if self.left_open {
+                    theme.accent_soft
+                } else {
+                    theme.panel
+                })
+                .child(widgets::icon_button(
+                    "rail-files",
+                    Icon::Files,
+                    16.0,
+                    files_color,
+                    &theme,
+                    cx.listener(Self::on_rail_files),
+                )),
+        );
+        rail = rail.child(div().w(px(24.0)).h(px(1.0)).bg(theme.border_soft));
+        let kinds: [(&'static str, Icon, PanelKind); 6] = [
+            ("rail-search", Icon::Search, PanelKind::Search),
+            ("rail-tags", Icon::Tag, PanelKind::Tags),
+            ("rail-outline", Icon::ListTree, PanelKind::Outline),
+            ("rail-connections", Icon::Network, PanelKind::Connections),
+            ("rail-favorites", Icon::Star, PanelKind::Favorites),
+            ("rail-today", Icon::Calendar, PanelKind::Today),
+        ];
+        for (id, icon, kind) in kinds {
+            let active = self.panels.open && self.panels.active == kind;
+            rail = rail.child(
+                div()
+                    .size(px(38.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.0))
+                    .bg(if active {
+                        theme.accent_soft
+                    } else {
+                        theme.panel
+                    })
+                    .child(widgets::icon_button(
+                        id,
+                        icon,
+                        16.0,
+                        if active {
+                            theme.accent_text
+                        } else {
+                            theme.muted
+                        },
+                        &theme,
+                        cx.listener(move |this, _ev, window, cx| {
+                            this.toggle_panel_kind(kind, window, cx)
+                        }),
+                    )),
+            );
+        }
+        rail = rail.child(div().flex_1());
+        rail = rail.child(
+            div()
+                .size(px(38.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.0))
+                .child(widgets::icon_button(
+                    "rail-assistant",
+                    Icon::Sparkles,
+                    16.0,
+                    theme.faint,
+                    &theme,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.push_toast(ToastKind::Info, "Assistente não disponível", None);
+                        cx.notify();
+                    }),
+                )),
+        );
+        rail.child(
+            div()
+                .size(px(38.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.0))
+                .child(widgets::icon_button(
+                    "rail-settings",
+                    Icon::Sliders,
+                    16.0,
+                    theme.faint,
+                    &theme,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.push_toast(
+                            ToastKind::Info,
+                            "Configurações",
+                            Some("chega na próxima fatia".to_string()),
+                        );
+                        cx.notify();
+                    }),
+                )),
+        )
     }
 }
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.poll_panels();
+        self.poll_service(window, cx);
+        self.prune_toasts();
         let theme = self.theme.clone();
 
         // Sidebar: arvore do vault.
@@ -1362,52 +2323,89 @@ impl Render for WorkspaceView {
             .flex_col();
         for row in rows {
             let is_active = !row.is_dir && active_rel.as_deref() == Some(row.rel.as_str());
-            let marker = if row.is_dir {
-                if self.collapsed.contains(&row.rel) {
-                    "▸"
-                } else {
-                    "▾"
-                }
-            } else {
-                ""
-            };
             let rel_click = row.rel.clone();
             let is_dir = row.is_dir;
             let name = row.name.clone();
-            tree_div = tree_div.child(
+            let marker = if row.is_dir {
+                let icon = if self.collapsed.contains(&row.rel) {
+                    Icon::ChevronRight
+                } else {
+                    Icon::ChevronDown
+                };
                 div()
-                    .h(px(24.0))
-                    .w_full()
+                    .w(px(14.0))
                     .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .pl(px(8.0 + row.depth as f32 * 14.0))
-                    .pr(px(8.0))
-                    .rounded(px(4.0))
-                    .bg(if is_active {
-                        theme.accent_soft
-                    } else {
-                        theme.panel
-                    })
-                    .hover(|this| this.bg(theme.hover))
-                    .text_size(px(13.0))
-                    .child(div().w(px(14.0)).text_color(theme.faint).child(marker))
-                    .child(div().child(name))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, window, cx| {
-                            if is_dir {
-                                this.toggle_dir(&rel_click, cx);
-                            } else {
-                                this.open_rel(&rel_click, window, cx);
-                            }
-                        }),
-                    ),
-            );
+                    .justify_center()
+                    .child(icon.element(12.0, theme.faint))
+            } else {
+                div().w(px(14.0))
+            };
+            let mut row_div = div()
+                .h(px(24.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .pr(px(4.0))
+                .rounded(px(4.0))
+                .bg(if is_active {
+                    theme.accent_soft
+                } else {
+                    theme.panel
+                })
+                .hover(|this| this.bg(theme.hover))
+                .text_size(px(13.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .pl(px(8.0 + row.depth as f32 * 14.0))
+                        .child(marker)
+                        .child(div().child(name))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, window, cx| {
+                                if is_dir {
+                                    this.toggle_dir(&rel_click, cx);
+                                } else {
+                                    this.open_rel(&rel_click, window, cx);
+                                }
+                            }),
+                        ),
+                );
+            if !is_dir {
+                // Estrela da árvore (§2.4): favorita/desfavorita na hora.
+                let is_fav = self.is_favorite_rel(&row.rel);
+                let rel_star = row.rel.clone();
+                let star = if is_fav { Icon::StarFilled } else { Icon::Star };
+                let star_color = if is_fav { theme.warning } else { theme.faint };
+                row_div = row_div.child(
+                    div()
+                        .size(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|this| this.bg(theme.hover))
+                        .child(star.element(13.0, star_color))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                this.toggle_favorite_rel(&rel_star, cx);
+                            }),
+                        ),
+                );
+            }
+            tree_div = tree_div.child(row_div);
         }
 
         let sidebar = div()
             .w(px(260.0))
+            .flex_shrink(0.0)
             .h_full()
             .flex()
             .flex_col()
@@ -1502,6 +2500,23 @@ impl Render for WorkspaceView {
             tabbar = tabbar.child(chip);
         }
         tabbar = tabbar.child(div().flex_1());
+        // Estrela da nota ativa: favorita/desfavorita (§3.6 persistido).
+        if let Some(tab) = self.active_tab() {
+            let rel = tab.rel.clone();
+            let fav = self.is_favorite_rel(&rel);
+            let star = if fav { Icon::StarFilled } else { Icon::Star };
+            let star_color = if fav { theme.warning } else { theme.faint };
+            tabbar = tabbar.child(widgets::icon_button(
+                "tab-favorite-star",
+                star,
+                15.0,
+                star_color,
+                &theme,
+                cx.listener(move |this, _ev, _window, cx| {
+                    this.toggle_favorite_rel(&rel, cx);
+                }),
+            ));
+        }
         tabbar = tabbar.child(
             div()
                 .px(px(10.0))
@@ -1517,26 +2532,160 @@ impl Render for WorkspaceView {
                 })
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_toggle_panels)),
         );
-        if self.active.is_some() {
-            let mode_label = if self.active_is_read(cx) {
-                "Editar"
-            } else {
-                "Ler"
-            };
-            tabbar = tabbar.child(
+        // Edição|Leitura vive no breadcrumb (§2.2), não mais aqui.
+
+        // Top bar (§2.2): marca + vault; ações rápidas de hoje/busca.
+        let topbar = div()
+            .h(px(40.0))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(12.0))
+            .bg(theme.panel)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
                 div()
+                    .text_size(px(13.0))
+                    .text_color(theme.accent_text)
+                    .child("◆ NEXUS"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted)
+                    .child(self.vault_name.clone()),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
                     .px(px(10.0))
-                    .py(px(4.0))
+                    .py(px(5.0))
                     .rounded(px(6.0))
                     .border_1()
                     .border_color(theme.border)
                     .text_size(px(12.0))
-                    .child(mode_label)
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_toggle_active_read)),
+                    .cursor(CursorStyle::PointingHand)
+                    .child(Icon::Calendar.element(13.0, theme.muted))
+                    .child("Nota de hoje")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, window, cx| this.open_daily_note(window, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(px(12.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .child(Icon::Search.element(13.0, theme.muted))
+                    .child("Buscar")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, window, cx| {
+                            this.show_panel_kind(PanelKind::Search, window, cx)
+                        }),
+                    ),
             );
-        }
 
-        let mut main_col = div().flex_1().h_full().flex().flex_col().child(tabbar);
+        // Breadcrumb (§2.2): trilha vault › pastas › nota + Edição|Leitura.
+        let read_active = self.active_is_read(cx);
+        let crumb_list =
+            breadcrumb_parts(&self.vault_name, active_rel.as_deref(), &self.selected_dir);
+        let mut breadcrumb = div()
+            .h(px(34.0))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(12.0))
+            .bg(theme.bg)
+            .border_b_1()
+            .border_color(theme.border_soft);
+        for (i, crumb) in crumb_list.iter().enumerate() {
+            if i > 0 {
+                breadcrumb =
+                    breadcrumb.child(div().text_size(px(12.0)).text_color(theme.faint).child("›"));
+            }
+            let label = crumb.label.clone();
+            let item = match &crumb.target {
+                CrumbTarget::Root => div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted)
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|this| this.text_color(theme.accent_text))
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _window, cx| this.expand_all(cx)),
+                    ),
+                CrumbTarget::Dir(dir) => {
+                    let dir = dir.clone();
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.muted)
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|this| this.text_color(theme.accent_text))
+                        .child(label)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| this.expand_to_dir(&dir, cx)),
+                        )
+                }
+                CrumbTarget::Current => div()
+                    .text_size(px(12.0))
+                    .text_color(theme.strong)
+                    .child(label),
+            };
+            breadcrumb = breadcrumb.child(item);
+        }
+        let seg = |active: bool, label: &'static str, read: bool, cx: &mut Context<Self>| {
+            div()
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .bg(if active {
+                    theme.accent_soft
+                } else {
+                    theme.panel
+                })
+                .text_size(px(12.0))
+                .text_color(if active {
+                    theme.accent_text
+                } else {
+                    theme.faint
+                })
+                .cursor(CursorStyle::PointingHand)
+                .child(label)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _window, cx| this.set_active_read(read, cx)),
+                )
+        };
+        breadcrumb = breadcrumb
+            .child(div().flex_1())
+            .child(seg(!read_active, "Edição", false, cx))
+            .child(seg(read_active, "Leitura", true, cx));
+
+        let mut main_col = div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(topbar)
+            .child(tabbar)
+            .child(breadcrumb);
         if let Some(tab) = self.active_tab() {
             let view = tab.view.clone();
             main_col = main_col.child(div().flex_1().w_full().relative().child(view));
@@ -1565,7 +2714,15 @@ impl Render for WorkspaceView {
         } else {
             theme.muted
         };
-        let statusbar = div()
+        let word_label = self
+            .active_tab()
+            .map(|tab| format!("{} palavras", tab.view.read(cx).word_count()));
+        let index_label = if self.panels.is_building() {
+            "Índice: construindo…"
+        } else {
+            "Índice: pronto"
+        };
+        let mut statusbar = div()
             .h(px(26.0))
             .w_full()
             .flex()
@@ -1577,7 +2734,17 @@ impl Render for WorkspaceView {
             .border_color(theme.border)
             .text_size(px(12.0))
             .child(div().child(state_title))
-            .child(div().text_color(state_color).child(state_label))
+            .child(div().text_color(state_color).child(state_label));
+        if let Some(words) = word_label {
+            statusbar = statusbar.child(div().text_color(theme.muted).child(words));
+        }
+        statusbar = statusbar
+            .child(
+                div()
+                    .text_color(theme.muted)
+                    .child(format!("{} notas", self.notes_count)),
+            )
+            .child(div().text_color(theme.muted).child(index_label))
             .child(div().flex_1())
             .child(
                 div()
@@ -1585,6 +2752,13 @@ impl Render for WorkspaceView {
                     .child("Ctrl+E ler/editar · Ctrl+S salvar"),
             );
 
+        let center_col = div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(main_col)
+            .child(statusbar);
         let mut root = div()
             .id("nexus-gpui-workspace")
             .flex()
@@ -1592,24 +2766,139 @@ impl Render for WorkspaceView {
             .size_full()
             .bg(theme.bg)
             .text_color(theme.text)
-            .font_family(FONT_SANS)
-            .child(sidebar)
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .child(main_col)
-                    .child(statusbar),
-            );
-        // Painel direito na extrema direita (§2.4/§2.9), depois do editor.
+            .font_family(FONT_SANS);
+        if self.left_open {
+            root = root.child(sidebar);
+        }
+        root = root.child(center_col);
+        // Painel direito depois do editor (§2.4/§2.9); o rail (§2.2) fecha
+        // a extrema direita, como o `far_rail` do egui.
         if self.demo_widgets {
             root = root.child(self.demo_panel(window, cx));
         } else if self.panels.open {
             root = root.child(self.right_panel(window, cx));
         }
-        root
+        root = root.child(self.rail(window, cx));
+
+        // Toasts (§2.2): pilha sobre o canto inferior direito; clique fecha.
+        // Pilha vazia não desenha nada; o retorno é sempre o mesmo tipo.
+        {
+            let mut stack = div()
+                .absolute()
+                .right(px(12.0))
+                .bottom(px(40.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0));
+            for (i, toast) in self.toasts.iter().enumerate() {
+                let (icon, color) = match toast.kind {
+                    ToastKind::Success => (Icon::Check, theme.positive),
+                    ToastKind::Error => (Icon::Close, theme.danger),
+                    ToastKind::Warning => (Icon::Warning, theme.warning),
+                    ToastKind::Info => (Icon::Info, theme.info),
+                };
+                let mut card = div()
+                    .w(px(300.0))
+                    .flex()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(theme.card)
+                    .border_1()
+                    .border_color(color)
+                    .cursor(CursorStyle::PointingHand)
+                    .child(icon.element(15.0, color))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_size(px(12.0)).child(toast.text.clone())),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _window, cx| {
+                            if i < this.toasts.len() {
+                                this.toasts.remove(i);
+                            }
+                            cx.notify();
+                        }),
+                    );
+                if let Some(detail) = &toast.detail {
+                    card = card.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted)
+                            .child(detail.clone()),
+                    );
+                }
+                stack = stack.child(card);
+            }
+            div().relative().size_full().child(root).child(stack)
+        }
+    }
+}
+
+/// Edição de campo de texto simples do Welcome (caminho/nome): setas,
+/// Home/End, Backspace/Delete e caracteres sem modificador. Sem IME aqui —
+/// o campo do editor (com IME) é o do `EditorView`.
+fn apply_text_key(text: &mut String, cursor: &mut usize, ev: &KeyDownEvent) {
+    let cur = (*cursor).min(text.len());
+    match ev.keystroke.key.as_ref() {
+        "backspace" => {
+            if cur > 0 {
+                let prev = text[..cur]
+                    .char_indices()
+                    .next_back()
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                text.replace_range(prev..cur, "");
+                *cursor = prev;
+            }
+        }
+        "delete" => {
+            if cur < text.len() {
+                let next = text[cur..]
+                    .char_indices()
+                    .nth(1)
+                    .map(|(i, _)| cur + i)
+                    .unwrap_or(text.len());
+                text.replace_range(cur..next, "");
+            }
+        }
+        "left" => {
+            *cursor = text[..cur]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+        }
+        "right" => {
+            *cursor = text[cur..]
+                .char_indices()
+                .nth(1)
+                .map(|(i, _)| cur + i)
+                .unwrap_or(text.len());
+        }
+        "home" => *cursor = 0,
+        "end" => *cursor = text.len(),
+        _ => {
+            let ks = &ev.keystroke;
+            if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+                return;
+            }
+            if let Some(chars) = &ks.key_char {
+                let mut pos = cur;
+                for c in chars.chars() {
+                    if c.is_control() {
+                        continue;
+                    }
+                    text.insert(pos, c);
+                    pos += c.len_utf8();
+                    *cursor = pos;
+                }
+            }
+        }
     }
 }
 
@@ -1622,9 +2911,19 @@ pub struct RootView {
     welcome_text: String,
     welcome_cursor: usize,
     welcome_focus: FocusHandle,
+    /// Nome do vault a criar (segundo campo do Welcome, §2.1).
+    create_text: String,
+    create_cursor: usize,
+    create_focus: FocusHandle,
+    /// Qual campo recebe o teclado: false = caminho, true = nome.
+    create_field_focused: bool,
+    /// Vaults recentes do perfil (§3.6 `recent_vaults`), sem vault aberto.
+    recents: Vec<String>,
     welcome_error: String,
     pending_rel: Option<String>,
     initial_read: bool,
+    /// Abrir a nota diária logo após entrar pelo botão "hoje" de um recente.
+    pending_daily: bool,
 }
 
 impl RootView {
@@ -1643,9 +2942,15 @@ impl RootView {
             welcome_text: String::new(),
             welcome_cursor: 0,
             welcome_focus: cx.focus_handle(),
+            create_text: String::new(),
+            create_cursor: 0,
+            create_focus: cx.focus_handle(),
+            create_field_focused: false,
+            recents: load_settings().recent_vaults,
             welcome_error: String::new(),
             pending_rel,
             initial_read,
+            pending_daily: false,
         }
     }
 
@@ -1664,6 +2969,8 @@ impl RootView {
     pub fn finish_initial_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pending = self.pending_rel.take();
         let read = self.initial_read;
+        let daily = self.pending_daily;
+        self.pending_daily = false;
         if let ScreenKind::Workspace(ws) = &self.screen {
             let ws = ws.clone();
             ws.update(cx, |ws, cx| {
@@ -1674,6 +2981,16 @@ impl RootView {
                     if read {
                         ws.set_active_read(true, cx);
                     }
+                } else if let Some(rel) = ws.restore_last_note().map(|s| s.to_string()) {
+                    // Restaurar workspace (§3.6): última nota e modo leitura
+                    // salvos, quando a entrada foi pasta/vault (não arquivo).
+                    ws.open_rel(&rel, window, cx);
+                    if ws.restore_read_mode() {
+                        ws.set_active_read(true, cx);
+                    }
+                }
+                if daily {
+                    ws.open_daily_note(window, cx);
                 }
                 // Modo dev (--demo-widgets): o painel nasce focado para a
                 // captura mostrar o anel; fora dele, foco é do editor.
@@ -1712,13 +3029,58 @@ impl RootView {
             cx.notify();
             return;
         }
+        self.pending_daily = false;
         let path = expand_home(&raw);
         self.open_vault_path(path, window, cx);
     }
 
+    /// Cria vault novo (§3.3) na pasta do campo de caminho, com o nome do
+    /// segundo campo, e já abre a pasta criada.
+    fn on_create_vault(
+        &mut self,
+        _ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_parent = self.welcome_text.trim().to_string();
+        if raw_parent.is_empty() {
+            self.welcome_error = "digite a pasta onde o vault será criado".to_string();
+            cx.notify();
+            return;
+        }
+        let parent = expand_home(&raw_parent);
+        match create_vault_at(&parent, &self.create_text) {
+            Ok(folder) => {
+                self.pending_daily = false;
+                self.open_vault_path(folder, window, cx);
+            }
+            Err(e) => {
+                self.welcome_error = e;
+                cx.notify();
+            }
+        }
+    }
+
     fn on_open_demo(&mut self, _ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_daily = false;
         let file = demo_vault_dir().join("demonstracao.md");
         self.open_vault_path(file, window, cx);
+    }
+
+    /// Esquece um vault recente (§3.6): lista local + `settings.json` do
+    /// perfil (mesmo arquivo/escrita atômica do serviço e do egui).
+    fn on_forget_recent(&mut self, root: &Path, cx: &mut Context<Self>) {
+        self.recents = forget_recent_path(&self.recents, root);
+        let mut settings = load_settings();
+        settings.recent_vaults = self.recents.clone();
+        let key = root.to_string_lossy().to_string();
+        if settings.last_vault.as_deref() == Some(key.as_str()) {
+            settings.last_vault = None;
+        }
+        if let Err(err) = settings.save() {
+            eprintln!("nexus-gpui: falha ao esquecer vault recente: {err:?}");
+        }
+        cx.notify();
     }
 
     fn on_focus_welcome(
@@ -1727,7 +3089,19 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.create_field_focused = false;
         let fh = self.welcome_focus.clone();
+        window.focus(&fh, cx);
+    }
+
+    fn on_focus_create_name(
+        &mut self,
+        _ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_field_focused = true;
+        let fh = self.create_focus.clone();
         window.focus(&fh, cx);
     }
 
@@ -1735,60 +3109,10 @@ impl RootView {
         if !self.is_welcome() {
             return;
         }
-        let ks = &ev.keystroke;
-        let cursor = self.welcome_cursor.min(self.welcome_text.len());
-        match ks.key.as_ref() {
-            "backspace" => {
-                if cursor > 0 {
-                    let prev = self.welcome_text[..cursor]
-                        .char_indices()
-                        .next_back()
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
-                    self.welcome_text.replace_range(prev..cursor, "");
-                    self.welcome_cursor = prev;
-                }
-            }
-            "delete" => {
-                if cursor < self.welcome_text.len() {
-                    let next = self.welcome_text[cursor..]
-                        .char_indices()
-                        .nth(1)
-                        .map(|(i, _)| cursor + i)
-                        .unwrap_or(self.welcome_text.len());
-                    self.welcome_text.replace_range(cursor..next, "");
-                }
-            }
-            "left" => {
-                self.welcome_cursor = self.welcome_text[..cursor]
-                    .char_indices()
-                    .next_back()
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
-            }
-            "right" => {
-                self.welcome_cursor = self.welcome_text[cursor..]
-                    .char_indices()
-                    .nth(1)
-                    .map(|(i, _)| cursor + i)
-                    .unwrap_or(self.welcome_text.len());
-            }
-            "home" => self.welcome_cursor = 0,
-            "end" => self.welcome_cursor = self.welcome_text.len(),
-            _ => {
-                if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
-                    return;
-                }
-                if let Some(chars) = &ks.key_char {
-                    for c in chars.chars() {
-                        if c.is_control() {
-                            continue;
-                        }
-                        self.welcome_text.insert(cursor, c);
-                        self.welcome_cursor = cursor + c.len_utf8();
-                    }
-                }
-            }
+        if self.create_field_focused {
+            apply_text_key(&mut self.create_text, &mut self.create_cursor, ev);
+        } else {
+            apply_text_key(&mut self.welcome_text, &mut self.welcome_cursor, ev);
         }
         cx.notify();
     }
@@ -1808,6 +3132,12 @@ impl Render for RootView {
                     "{}▍{}",
                     &self.welcome_text[..cursor],
                     &self.welcome_text[cursor..]
+                );
+                let create_cursor = self.create_cursor.min(self.create_text.len());
+                let create_display = format!(
+                    "{}▍{}",
+                    &self.create_text[..create_cursor],
+                    &self.create_text[create_cursor..]
                 );
                 let mut column = div()
                     .w(px(520.0))
@@ -1838,7 +3168,36 @@ impl Render for RootView {
                             .border_1()
                             .border_color(theme.border)
                             .text_size(px(14.0))
-                            .child(display),
+                            .child(display)
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_focus_welcome)),
+                    )
+                    .child(
+                        div()
+                            .id("welcome-create-name")
+                            .h(px(38.0))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_size(px(14.0))
+                            .track_focus(&self.create_focus)
+                            .child(
+                                if self.create_text.is_empty() && !self.create_field_focused {
+                                    div()
+                                        .text_color(theme.faint)
+                                        .child("nome do novo vault (para Criar vault)")
+                                } else {
+                                    div().child(create_display)
+                                },
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(Self::on_focus_create_name),
+                            ),
                     );
                 if !self.welcome_error.is_empty() {
                     let err = self.welcome_error.clone();
@@ -1874,6 +3233,21 @@ impl Render for RootView {
                                     .px(px(14.0))
                                     .py(px(8.0))
                                     .rounded(px(8.0))
+                                    .bg(theme.accent)
+                                    .text_color(theme.on_accent)
+                                    .text_size(px(13.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .child("Criar vault")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::on_create_vault),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(8.0))
+                                    .rounded(px(8.0))
                                     .bg(theme.panel)
                                     .border_1()
                                     .border_color(theme.border)
@@ -1893,6 +3267,91 @@ impl Render for RootView {
                             .child("ou inicie pelo terminal: nexus-gpui <caminho-do-vault>"),
                     );
 
+                // Recentes do perfil (§3.6): clique abre, "hoje" abre na
+                // nota diária, "esquecer" remove do perfil.
+                if !self.recents.is_empty() {
+                    let mut section = div().flex().flex_col().gap(px(4.0)).child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.faint)
+                            .child("Recentes"),
+                    );
+                    for recent in self.recents.clone() {
+                        let root = PathBuf::from(&recent);
+                        let label = root
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| recent.clone());
+                        let sub = shorten_middle(&recent, 56);
+                        let open_path = root.clone();
+                        let daily_path = root.clone();
+                        let forget_path = root.clone();
+                        section = section.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .bg(theme.panel)
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .cursor(CursorStyle::PointingHand)
+                                        .child(div().text_size(px(13.0)).child(label))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.faint)
+                                                .child(sub),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, window, cx| {
+                                                this.pending_daily = false;
+                                                this.open_vault_path(open_path.clone(), window, cx);
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.accent_text)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .child("hoje")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, window, cx| {
+                                                this.pending_daily = true;
+                                                this.open_vault_path(
+                                                    daily_path.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.faint)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .child("esquecer")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, _window, cx| {
+                                                this.on_forget_recent(&forget_path, cx);
+                                            }),
+                                        ),
+                                ),
+                        );
+                    }
+                    column = column.child(section);
+                }
+
                 div().size_full().child(
                     div()
                         .id("nexus-gpui-welcome")
@@ -1905,10 +3364,232 @@ impl Render for RootView {
                         .font_family(FONT_SANS)
                         .track_focus(&self.welcome_focus)
                         .on_key_down(cx.listener(Self::on_welcome_key))
-                        .on_mouse_down(MouseButton::Left, cx.listener(Self::on_focus_welcome))
                         .child(column),
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn temp_parent(tag: &str) -> PathBuf {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("nexus-gpui-shell-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn dir_node(rel: &str, children: Vec<TreeNode>) -> TreeNode {
+        TreeNode {
+            name: rel.rsplit('/').next().unwrap_or(rel).to_string(),
+            rel: rel.to_string(),
+            is_dir: true,
+            children,
+        }
+    }
+
+    fn file_node(rel: &str) -> TreeNode {
+        TreeNode {
+            name: rel.rsplit('/').next().unwrap_or(rel).to_string(),
+            rel: rel.to_string(),
+            is_dir: false,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn create_vault_at_seeds_and_numbers_collisions() {
+        let parent = temp_parent("create");
+        let created = create_vault_at(&parent, "Meu Vault").unwrap();
+        assert_eq!(created, parent.join("Meu Vault"));
+        assert!(created.join("Bem-vindo ao NEXUS.md").is_file());
+        let vault = Vault::open(created.clone()).unwrap();
+        assert!(!vault.notes.is_empty());
+        // Colisão numera como o serviço (§3.3), sem sobrescrever.
+        let second = create_vault_at(&parent, "Meu Vault").unwrap();
+        assert_eq!(second, parent.join("Meu Vault 1"));
+        assert!(created.join("Bem-vindo ao NEXUS.md").is_file());
+    }
+
+    #[test]
+    fn create_vault_at_rejects_bad_name_and_missing_parent() {
+        let parent = temp_parent("create-bad");
+        assert!(create_vault_at(&parent, "").is_err());
+        assert!(create_vault_at(&parent, "   ").is_err());
+        assert!(create_vault_at(&parent, "a/b").is_err());
+        assert!(create_vault_at(&parent, "..").is_err());
+        let missing = parent.join("nao-existe");
+        assert!(create_vault_at(&missing, "Vault").is_err());
+        // Nada foi criado dentro do pai válido.
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn forget_recent_path_removes_only_the_exact_root() {
+        let recents = vec![
+            "/home/u/vault-a".to_string(),
+            "/home/u/vault-a/sub".to_string(),
+            "/home/u/vault-b".to_string(),
+        ];
+        let kept = forget_recent_path(&recents, Path::new("/home/u/vault-a"));
+        assert_eq!(
+            kept,
+            vec![
+                "/home/u/vault-a/sub".to_string(),
+                "/home/u/vault-b".to_string()
+            ]
+        );
+        // Root ausente: lista intacta.
+        assert_eq!(
+            forget_recent_path(&recents, Path::new("/elsewhere")),
+            recents
+        );
+    }
+
+    #[test]
+    fn breadcrumb_parts_builds_vault_dirs_and_current_note() {
+        // Sem aba nem pasta: só a raiz.
+        let crumbs = breadcrumb_parts("Meu Vault", None, "");
+        assert_eq!(crumbs.len(), 1);
+        assert_eq!(crumbs[0].label, "Meu Vault");
+        assert_eq!(crumbs[0].target, CrumbTarget::Root);
+
+        // Nota aberta: título sem extensão no fim, pastas clicáveis.
+        let crumbs = breadcrumb_parts("Meu Vault", Some("pasta/sub/nota.md"), "");
+        let labels: Vec<&str> = crumbs.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, vec!["Meu Vault", "pasta", "sub", "nota"]);
+        assert_eq!(crumbs[1].target, CrumbTarget::Dir("pasta".to_string()));
+        assert_eq!(crumbs[2].target, CrumbTarget::Dir("pasta/sub".to_string()));
+        assert_eq!(crumbs[3].target, CrumbTarget::Current);
+
+        // Sem aba: usa a pasta selecionada como atual.
+        let crumbs = breadcrumb_parts("Meu Vault", None, "pasta/sub");
+        assert_eq!(crumbs.len(), 3);
+        assert_eq!(crumbs[2].target, CrumbTarget::Current);
+    }
+
+    #[test]
+    fn workspace_state_round_trips_through_collapsed_helpers() {
+        let tree = vec![
+            dir_node(
+                "topo",
+                vec![dir_node(
+                    "topo/meio",
+                    vec![dir_node(
+                        "topo/meio/fundo",
+                        vec![file_node("topo/meio/fundo/n.md")],
+                    )],
+                )],
+            ),
+            file_node("raiz.md"),
+        ];
+        // Nada salvo: topo sempre aberto (regra do egui), resto colapsa.
+        let collapsed = collapsed_from_workspace(&tree, &[]);
+        assert!(!collapsed.contains("topo"));
+        assert!(collapsed.contains("topo/meio"));
+        assert!(collapsed.contains("topo/meio/fundo"));
+
+        // Expandido salvo reabre o miolo; salvar devolve só os abertos.
+        let collapsed = collapsed_from_workspace(&tree, &["topo/meio".to_string()]);
+        assert!(!collapsed.contains("topo/meio"));
+        assert!(collapsed.contains("topo/meio/fundo"));
+        let saved = expanded_for_save(&tree, &collapsed);
+        assert_eq!(saved, vec!["topo".to_string(), "topo/meio".to_string()]);
+
+        let state = build_workspace_state(
+            Some("raiz.md".to_string()),
+            saved,
+            vec!["raiz.md".to_string()],
+            vec![],
+            "search",
+            true,
+            false,
+            true,
+        );
+        assert_eq!(state.last_note.as_deref(), Some("raiz.md"));
+        assert_eq!(state.sidebar, "search");
+        assert!(!state.right_open && state.read_mode);
+    }
+
+    #[test]
+    fn retarget_rels_covers_exact_prefix_and_lookalikes() {
+        let rels = vec![
+            "pasta".to_string(),
+            "pasta/nota.md".to_string(),
+            "pasta/sub/outra.md".to_string(),
+            "pasta2/nota.md".to_string(),
+            "outra.md".to_string(),
+        ];
+        let out = retarget_rels(&rels, "pasta", "movida");
+        assert_eq!(
+            out,
+            vec![
+                "movida".to_string(),
+                "movida/nota.md".to_string(),
+                "movida/sub/outra.md".to_string(),
+                "pasta2/nota.md".to_string(),
+                "outra.md".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn removal_plan_closes_removed_tree_and_keeps_a_valid_active() {
+        let rels = vec![
+            "a.md".to_string(),
+            "pasta/b.md".to_string(),
+            "pasta/sub/c.md".to_string(),
+            "d.md".to_string(),
+        ];
+        // Lixeira da pasta: descendentes fecham junto.
+        let (survivors, active) = removal_plan(&rels, Some(3), "pasta");
+        assert_eq!(survivors, vec!["a.md".to_string(), "d.md".to_string()]);
+        assert_eq!(active, Some(1)); // d.md continua ativa, reindexada
+
+        // Ativa removida: cai para posição válida.
+        let (survivors, active) = removal_plan(&rels, Some(1), "pasta/b.md");
+        assert_eq!(survivors.len(), 3);
+        assert_eq!(active, Some(1));
+
+        // Ativa removida na cabeça: cai para o índice 0 dos sobreviventes.
+        let (survivors, active) = removal_plan(&rels, Some(0), "a.md");
+        assert_eq!(survivors.len(), 3);
+        assert_eq!(active, Some(0));
+        let only = vec!["a.md".to_string()];
+        let (survivors, active) = removal_plan(&only, Some(0), "a.md");
+        assert!(survivors.is_empty());
+        assert_eq!(active, None);
+    }
+
+    #[test]
+    fn take_remap_consumes_first_match_only() {
+        let mut remaps = vec![
+            ("a.md".to_string(), "b.md".to_string()),
+            ("c.md".to_string(), "b.md".to_string()),
+            ("d.md".to_string(), "e.md".to_string()),
+        ];
+        assert_eq!(take_remap(&mut remaps, "b.md").as_deref(), Some("a.md"));
+        assert_eq!(remaps.len(), 2);
+        assert_eq!(take_remap(&mut remaps, "zzz.md"), None);
+        assert_eq!(remaps.len(), 2);
+        assert_eq!(take_remap(&mut remaps, "b.md").as_deref(), Some("c.md"));
+    }
+
+    #[test]
+    fn shorten_middle_keeps_head_and_tail() {
+        assert_eq!(shorten_middle("curto", 24), "curto");
+        let long = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let out = shorten_middle(long, 11);
+        assert_eq!(out.chars().count(), 11);
+        assert!(out.contains('…'));
+        assert!(out.starts_with("abcde"));
+        assert!(out.ends_with("6789"));
     }
 }
