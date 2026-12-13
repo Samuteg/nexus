@@ -1,0 +1,8 @@
+### gate fmt @ d868dad
+fmt_exit=0
+### gate build @ d868dad
+build_exit=0
+### gate test @ d868dad
+test_exit=0
+### gate clippy @ d868dad
+clippy_exit=0
