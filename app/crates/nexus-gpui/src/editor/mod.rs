@@ -111,6 +111,8 @@ struct ImeSnapshot {
 
 #[derive(Clone)]
 struct PaintedLine {
+    /// Índice da linha LÓGICA (para o gutter: um número por linha lógica).
+    line_ix: usize,
     start_byte: usize,
     /// Bytes moldados: na leitura limpa é o comprimento do DISPLAY; na
     /// edição, o da fonte. Quem precisa de offset da fonte traduz via
@@ -149,6 +151,9 @@ struct PaintedInfo {
     bounds: Option<Bounds<Pixels>>,
     lines: Vec<PaintedLine>,
     cursor_bounds: Option<Bounds<Pixels>>,
+    /// Largura da coluna do gutter no último prepaint (0 no modo leitura):
+    /// todo offset x de texto (mouse, IME, cursor) soma PAD_X + isto.
+    gutter_w: f32,
 }
 
 #[derive(Default)]
@@ -160,6 +165,10 @@ struct LayoutState {
     viewport_w: f32,
     viewport_h: f32,
     painted: PaintedInfo,
+    /// Cache dos rótulos do gutter moldados: (número, linha ativa?) → linha.
+    /// Sem ele, cada frame remoldaria ~40 números; o cache do text_system
+    /// ajudaria, mas este nem chega lá. Teto de 4096 entradas (limpa tudo).
+    gutter_cache: std::collections::HashMap<(String, bool), Arc<gpui::WrappedLine>>,
     /// Cache de tokens por cerca: chave (início,fim do conteúdo) →
     /// (hash do conteúdo, tokens absolutos). Sem ele, cada linha visível de
     /// uma cerca longa retokenizaria o bloco inteiro por frame — como o
@@ -460,13 +469,20 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Largura do wrap descontando paddings E a coluna do gutter (que só
+    /// existe no modo Edição, como no egui): texto, cursor e mouse
+    /// concordam em pixels nos dois modos.
     fn wrap_width(&self) -> Pixels {
-        let w = self.layout.borrow().viewport_w;
-        let w = if w > 2.0 * PAD_X {
-            w - 2.0 * PAD_X
+        let state = self.layout.borrow();
+        let w = state.viewport_w;
+        let gutter = if self.read_mode {
+            0.0
         } else {
-            800.0
+            layout::gutter_width(state.lines.line_count())
         };
+        drop(state);
+        let total_pad = 2.0 * PAD_X + gutter;
+        let w = if w > total_pad { w - total_pad } else { 800.0 };
         px(w.max(10.0))
     }
 
@@ -1698,17 +1714,20 @@ impl EditorView {
         let query_hint = self.find.query.is_empty() && !query_active;
         let replace_hint = self.find.replace.is_empty() && !replace_active;
 
-        let query_handle = self
-            .find_query_focus
-            .clone()
-            .expect("handle do campo de busca criado ao abrir");
-        let replace_handle = self
-            .find_replace_focus
-            .clone()
-            .expect("handle do campo de substituir criado ao abrir");
+        // Os dois handles nascem na primeira renderização da barra (abrir
+        // com Ctrl+F só focava um deles; o outro precisa existir p/ track).
+        if self.find_query_focus.is_none() {
+            self.find_query_focus = Some(cx.focus_handle());
+        }
+        if self.find_replace_focus.is_none() {
+            self.find_replace_focus = Some(cx.focus_handle());
+        }
+        let query_handle = self.find_query_focus.clone().expect("handle criado");
+        let replace_handle = self.find_replace_focus.clone().expect("handle criado");
 
         let mut bar = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(8.0))
             .px(px(12.0))
@@ -1965,7 +1984,8 @@ impl EditorView {
             return self.buffer.cursor();
         }
         let y_rel = f32::from(position.y) - f32::from(bounds.top());
-        let x_rel = f32::from(position.x) - f32::from(bounds.left()) - PAD_X;
+        let x_rel =
+            f32::from(position.x) - f32::from(bounds.left()) - PAD_X - state.painted.gutter_w;
         let first = &state.painted.lines[0];
         if y_rel < first.top {
             return first.start_byte;
@@ -2131,7 +2151,7 @@ fn position_for_byte(painted: &PaintedInfo, byte: usize) -> Option<Point<Pixels>
             let local = line.source_to_display((byte - line.start_byte).min(line.source_len()));
             let pos = line.wrapped.position_for_index(local, line_height())?;
             return Some(point(
-                bounds.left() + px(PAD_X) + pos.x,
+                bounds.left() + px(PAD_X + painted.gutter_w) + pos.x,
                 bounds.top() + px(line.top) + pos.y,
             ));
         }
@@ -2216,6 +2236,9 @@ struct PrepaintState {
     lines: Vec<PaintedLine>,
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
+    /// Rótulos do gutter já moldados: (topo relativo px, linha do número).
+    gutter: Vec<(f32, Arc<gpui::WrappedLine>)>,
+    gutter_w: f32,
 }
 
 impl Element for EditorElement {
@@ -2254,8 +2277,15 @@ impl Element for EditorElement {
     ) -> Self::PrepaintState {
         let view = self.view.read(cx);
         let t0 = Instant::now();
-        let wrap_w = (bounds.size.width - px(2.0 * PAD_X)).max(px(10.0));
         let mut state = view.layout.borrow_mut();
+        // Gutter só no modo Edição (como no egui); na leitura a coluna some
+        // e o wrap volta a descontar só os paddings.
+        let gutter_w = if view.read_mode {
+            0.0
+        } else {
+            layout::gutter_width(state.lines.line_count())
+        };
+        let wrap_w = (bounds.size.width - px(2.0 * PAD_X + gutter_w)).max(px(10.0));
         state.viewport_w = f32::from(bounds.size.width);
         state.viewport_h = f32::from(bounds.size.height);
         let count = state.lines.line_count();
@@ -2336,6 +2366,7 @@ impl Element for EditorElement {
             };
             let rows = visual_rows(&wrapped) as f32 * LINE_HEIGHT_PX;
             painted_lines.push(PaintedLine {
+                line_ix,
                 start_byte: range.start,
                 shaped_len: display_slice.len(),
                 top: y,
@@ -2347,6 +2378,62 @@ impl Element for EditorElement {
                 break;
             }
             line_ix += 1;
+        }
+
+        // Gutter (fatia 8): um número por linha LÓGICA visível, moldado com
+        // cache próprio e sincronizado ao scroll fractional (os topos já
+        // vêm de `line.top`, que carrega `-scroll_sub_px`). A linha do
+        // cursor vai em accent_text, as demais em faint — como no egui.
+        let mut gutter_lines: Vec<(f32, Arc<gpui::WrappedLine>)> = Vec::new();
+        if gutter_w > 0.0 {
+            let active_ix = state.lines.line_of_byte(view.buffer.cursor());
+            let rows: Vec<(usize, f32, usize)> = painted_lines
+                .iter()
+                .map(|l| (l.line_ix, l.top, visual_rows(&l.wrapped)))
+                .collect();
+            for label in layout::gutter_labels(&rows) {
+                let text = label.line_no.to_string();
+                let active = label.line_no - 1 == active_ix;
+                let key = (text.clone(), active);
+                let shaped = match state.gutter_cache.get(&key) {
+                    Some(cached) => Some(cached.clone()),
+                    None => {
+                        let run = TextRun {
+                            len: text.len(),
+                            font: gpui::font(FONT_MONO),
+                            color: if active {
+                                view.theme.accent_text
+                            } else {
+                                view.theme.faint
+                            },
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped = ts
+                            .shape_text(
+                                gpui::SharedString::from(text.clone()),
+                                px(12.0),
+                                &[run],
+                                None,
+                                None,
+                            )
+                            .ok()
+                            .and_then(|mut lines| lines.drain(..).next())
+                            .map(Arc::new);
+                        if let Some(shaped) = &shaped {
+                            if state.gutter_cache.len() > 4096 {
+                                state.gutter_cache.clear();
+                            }
+                            state.gutter_cache.insert(key, shaped.clone());
+                        }
+                        shaped
+                    }
+                };
+                if let Some(shaped) = shaped {
+                    gutter_lines.push((label.top, shaped));
+                }
+            }
         }
 
         // Cursor e seleção (coordenadas da janela, a partir do bounds).
@@ -2391,7 +2478,7 @@ impl Element for EditorElement {
                         .unwrap_or(px(0.0));
                     selection_quads.push(fill(
                         Bounds::new(
-                            point(bounds.left() + px(PAD_X) + x0, row_top),
+                            point(bounds.left() + px(PAD_X + gutter_w) + x0, row_top),
                             size((x1 - x0).max(px(1.0)), line_height()),
                         ),
                         view.theme.selection,
@@ -2407,14 +2494,14 @@ impl Element for EditorElement {
                         if let Some(pos) = line.wrapped.position_for_index(local, line_height()) {
                             // position_for_index já devolve y da fila visual.
                             if (f32::from(pos.y) / LINE_HEIGHT_PX) as usize == row {
-                                let x = bounds.left() + px(PAD_X) + pos.x;
+                                let x = bounds.left() + px(PAD_X + gutter_w) + pos.x;
                                 let top = bounds.top() + px(line.top) + pos.y;
                                 cursor_quad = Some(fill(
                                     Bounds::new(point(x, top), size(px(2.0), line_height())),
                                     view.theme.accent,
                                 ));
                                 cursor_bounds_local = Some(Bounds::new(
-                                    point(px(PAD_X) + pos.x, px(line.top) + pos.y),
+                                    point(px(PAD_X + gutter_w) + pos.x, px(line.top) + pos.y),
                                     size(px(2.0), line_height()),
                                 ));
                             }
@@ -2427,6 +2514,7 @@ impl Element for EditorElement {
             bounds: Some(bounds),
             lines: painted_lines.clone(),
             cursor_bounds: cursor_bounds_local,
+            gutter_w,
         };
         let n_lines = painted_lines.len();
         drop(state);
@@ -2439,6 +2527,8 @@ impl Element for EditorElement {
             lines: painted_lines,
             cursor: cursor_quad,
             selection: selection_quads,
+            gutter: gutter_lines,
+            gutter_w,
         }
     }
 
@@ -2461,9 +2551,19 @@ impl Element for EditorElement {
         for quad in prepaint.selection.drain(..) {
             window.paint_quad(quad);
         }
+        // Gutter: números alinhados à direita, 8px antes da coluna do texto,
+        // no topo da primeira fila visual da linha lógica (como no egui).
+        for (top, label) in prepaint.gutter.drain(..) {
+            let right = bounds.left() + px(PAD_X + prepaint.gutter_w - 8.0);
+            let origin = point(right - label.width(), bounds.top() + px(top));
+            let _ = label.paint(origin, line_height(), TextAlign::Left, None, window, cx);
+        }
         let lines = std::mem::take(&mut prepaint.lines);
         for line in &lines {
-            let origin = point(bounds.left() + px(PAD_X), bounds.top() + px(line.top));
+            let origin = point(
+                bounds.left() + px(PAD_X + prepaint.gutter_w),
+                bounds.top() + px(line.top),
+            );
             let _ = line.wrapped.paint_background(
                 origin,
                 line_height(),
@@ -2929,7 +3029,7 @@ impl EntityInputHandler for EditorView {
                     .unwrap_or(px(0.0));
                 out.push(Bounds::new(
                     point(
-                        element_bounds.left() + px(PAD_X) + x0,
+                        element_bounds.left() + px(PAD_X + painted.gutter_w) + x0,
                         element_bounds.top() + px(line.top + row as f32 * LINE_HEIGHT_PX),
                     ),
                     size((x1 - x0).max(px(1.0)), line_height()),

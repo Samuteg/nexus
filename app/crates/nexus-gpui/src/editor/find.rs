@@ -61,6 +61,9 @@ pub fn find_matches(text: &str, query: &str, case_sensitive: bool) -> Vec<Range<
 
 /// Substitui UM intervalo (bytes) pelo replacement, como o `replace_range`
 /// do egui sobre chars. Intervalo inválido/vazio devolve o texto intacto.
+/// Espelho puro do egui exercido nos testes; a UI troca pelo funil
+/// `apply_replacement` (que monta o texto via `spliced` com o mesmo efeito).
+#[allow(dead_code)]
 pub fn replace_range_text(text: &str, range: Range<usize>, replacement: &str) -> String {
     if range.start >= range.end || range.end > text.len() {
         return text.to_string();

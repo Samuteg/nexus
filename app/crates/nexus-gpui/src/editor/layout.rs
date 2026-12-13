@@ -259,6 +259,37 @@ pub fn visual_rows(wrapped: &gpui::WrappedLine) -> usize {
     wrapped.wrap_boundaries().len() + 1
 }
 
+/// Largura (px) da coluna do gutter para `line_count` linhas lógicas: o
+/// número mais largo (o da última linha) em mono de 12px (~7,2px/dígito),
+/// com margem — mínimo 36, como a faixa fixa do egui (44px ali).
+pub fn gutter_width(line_count: usize) -> f32 {
+    let digits = line_count.max(1).to_string().len() as f32;
+    (digits * 8.0 + 14.0).max(36.0)
+}
+
+/// Um rótulo do gutter: número da linha lógica e o topo (px, relativo ao
+/// elemento) da sua PRIMEIRA linha visual.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GutterLabel {
+    pub line_no: usize,
+    pub top: f32,
+}
+
+/// Um rótulo por linha LÓGICA visível, no topo da primeira fila visual —
+/// continuações do wrap ficam sem número (espelho do `gutter_rows` do
+/// egui, que lá varre as filas visuais do galley). A linha vazia final de
+/// um texto terminado em `\n` é uma linha lógica como outra qualquer e
+/// recebe número, como no egui.
+pub fn gutter_labels(lines: &[(usize, f32, usize)]) -> Vec<GutterLabel> {
+    lines
+        .iter()
+        .map(|&(line_ix, top, _rows)| GutterLabel {
+            line_no: line_ix + 1,
+            top,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +354,50 @@ mod tests {
                 text.encode_utf16().count()
             );
         }
+    }
+
+    #[test]
+    fn gutter_labels_skip_wrapped_continuations_and_number_trailing_empty_row() {
+        // (line_ix, top, visual_rows): a linha lógica 2 ocupa 2 filas visuais
+        // (topo 22, altura 44) — o número vai no topo dela, e a continuação
+        // em 44 NÃO ganha número. A linha 4 é a vazia final após o \n final.
+        let lines = [
+            (0usize, 0.0f32, 1usize),
+            (1, 22.0, 2),
+            (2, 66.0, 1),
+            (3, 88.0, 1),
+        ];
+        assert_eq!(
+            gutter_labels(&lines),
+            vec![
+                GutterLabel {
+                    line_no: 1,
+                    top: 0.0
+                },
+                GutterLabel {
+                    line_no: 2,
+                    top: 22.0
+                },
+                GutterLabel {
+                    line_no: 3,
+                    top: 66.0
+                },
+                GutterLabel {
+                    line_no: 4,
+                    top: 88.0
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn gutter_width_grows_with_digit_count() {
+        assert_eq!(gutter_width(9), 36.0, "mínimo como a faixa do egui");
+        assert_eq!(gutter_width(10), 36.0);
+        assert!(gutter_width(100) > gutter_width(99));
+        assert!(gutter_width(100_000) > gutter_width(10_000));
+        // A nota de 13,6MB tem centenas de milhares de linhas: 6 dígitos.
+        assert_eq!(gutter_width(999_999), 6.0 * 8.0 + 14.0);
     }
 
     #[test]
