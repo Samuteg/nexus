@@ -1,0 +1,485 @@
+//! Widgets mínimos do GPUI (F4, fatia 2 — spec §2.15): o subconjunto de
+//! `nexus-ui/src/ui/widgets.rs` que os painéis da fatia 4 consomem —
+//! botões, list rows (com foco visível e ícone trailing), section label,
+//! divider, kbd, tag chip, empty/loading state e `note_title`.
+//!
+//! Espelha o egui de propósito: mesmas alturas de linha (48 com subtítulo,
+//! 32 sem), mesmo anel de foco (borda accent 1px — no GPUI a borda é sempre
+//! 1px, transparente quando sem foco, para o layout não pular), mesma barra
+//! accent à esquerda da linha ativa. Clique vem do dono da view
+//! (`cx.listener`), como no shell; este módulo não conhece `EditorView`.
+//!
+//! Ficam para as fatias dos painéis: tooltips com view própria, spinner de
+//! `loading_state` (aqui é só ícone+textos), navegação virtualizada e o
+//! `ListNav` de foco compartilhado (ver `list_nav.rs`).
+
+use crate::icons::Icon;
+use crate::theme::Theme;
+use gpui::{
+    div, px, App, CursorStyle, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Styled, Window,
+};
+
+/// Altura de uma linha com subtítulo (espelha o egui: 48).
+pub const ROW_HEIGHT_WITH_SUBTITLE: f32 = 48.0;
+/// Altura de uma linha de uma linha só (espelha o egui: 32).
+pub const ROW_HEIGHT_SINGLE: f32 = 32.0;
+
+fn transparent() -> Hsla {
+    gpui::Rgba {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    }
+    .into()
+}
+
+/// Título de uma nota a partir do rel (espelha `widgets::note_title` do egui).
+pub fn note_title(rel: &str) -> String {
+    rel.rsplit('/')
+        .next()
+        .unwrap_or(rel)
+        .trim_end_matches(".md")
+        .trim_end_matches(".markdown")
+        .to_string()
+}
+
+// ------------------------------------------------------------------ buttons
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonKind {
+    Primary,
+    Ghost,
+    Subtle,
+    Danger,
+}
+
+/// `(fundo, texto, borda)` de um botão — função pura para teste e reuso.
+pub fn button_colors(
+    kind: ButtonKind,
+    theme: &Theme,
+    active: bool,
+    enabled: bool,
+) -> (Hsla, Hsla, Hsla) {
+    if !enabled {
+        return match kind {
+            ButtonKind::Primary | ButtonKind::Danger => (theme.hover, theme.faint, transparent()),
+            ButtonKind::Ghost => (transparent(), theme.faint, theme.border_soft),
+            ButtonKind::Subtle => (transparent(), theme.faint, transparent()),
+        };
+    }
+    match kind {
+        ButtonKind::Primary => (theme.accent, theme.on_accent, transparent()),
+        ButtonKind::Danger => (theme.danger, theme.on_accent, transparent()),
+        ButtonKind::Ghost => {
+            if active {
+                (theme.accent_soft, theme.strong, theme.border_soft)
+            } else {
+                (transparent(), theme.muted, theme.border_soft)
+            }
+        }
+        ButtonKind::Subtle => (transparent(), theme.accent_text, transparent()),
+    }
+}
+
+fn button_hover_bg(kind: ButtonKind, theme: &Theme, active: bool, enabled: bool) -> Hsla {
+    if !enabled {
+        return button_colors(kind, theme, active, false).0;
+    }
+    match kind {
+        ButtonKind::Primary => theme.accent,
+        ButtonKind::Danger => theme.danger,
+        ButtonKind::Ghost if active => theme.accent_soft,
+        ButtonKind::Ghost | ButtonKind::Subtle => theme.hover,
+    }
+}
+
+/// Botão completo dos painéis. Desabilitado não recebe clique.
+pub fn button(
+    id: &'static str,
+    label: impl Into<gpui::SharedString>,
+    theme: &Theme,
+    kind: ButtonKind,
+    active: bool,
+    enabled: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (bg, fg, border) = button_colors(kind, theme, active, enabled);
+    let hover_bg = button_hover_bg(kind, theme, active, enabled);
+    let weight = match kind {
+        ButtonKind::Primary | ButtonKind::Danger => FontWeight::SEMIBOLD,
+        _ => FontWeight::MEDIUM,
+    };
+    let mut btn = div()
+        .id(id)
+        .h(px(32.0))
+        .px(px(12.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_size(px(13.0))
+        .font_weight(weight)
+        .text_color(fg)
+        .child(label.into());
+    if enabled {
+        btn = btn
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |s| s.bg(hover_bg))
+            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                on_click(ev, window, cx)
+            });
+    }
+    btn
+}
+
+pub fn primary_button(
+    id: &'static str,
+    label: impl Into<gpui::SharedString>,
+    theme: &Theme,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    button(id, label, theme, ButtonKind::Primary, false, true, on_click)
+}
+
+pub fn ghost_button(
+    id: &'static str,
+    label: impl Into<gpui::SharedString>,
+    theme: &Theme,
+    active: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    button(id, label, theme, ButtonKind::Ghost, active, true, on_click)
+}
+
+pub fn subtle_button(
+    id: &'static str,
+    label: impl Into<gpui::SharedString>,
+    theme: &Theme,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    button(id, label, theme, ButtonKind::Subtle, false, true, on_click)
+}
+
+/// Botão só-ícone (caixa de `size + 10` px, ícone no centro, fundo no hover).
+pub fn icon_button(
+    id: &'static str,
+    icon: Icon,
+    size_px: f32,
+    color: Hsla,
+    theme: &Theme,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let box_px = size_px + 10.0;
+    div()
+        .id(id)
+        .size(px(box_px))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .cursor(CursorStyle::PointingHand)
+        .hover(|s| s.bg(theme.hover))
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            on_click(ev, window, cx)
+        })
+        .child(icon.element(size_px, color))
+}
+
+// ------------------------------------------------------------------ labels
+
+/// Rótulo de seção dos painéis (maiúsculas vêm do chamador, como no egui).
+pub fn section_label(text: impl Into<gpui::SharedString>, theme: &Theme) -> Div {
+    div()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.muted)
+        .child(text.into())
+}
+
+pub fn divider(theme: &Theme) -> Div {
+    div().h(px(1.0)).w_full().bg(theme.border_soft)
+}
+
+/// Tecla estilizada (dicas de atalho dos rodapés de painel).
+pub fn kbd(label: impl Into<gpui::SharedString>, theme: &Theme) -> Div {
+    div()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(theme.border_soft)
+        .bg(theme.panel)
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.muted)
+        .child(label.into())
+}
+
+/// Chip de tag (`#nome`), como o do painel Tags e das propriedades.
+pub fn tag_chip(tag: &str, theme: &Theme) -> Div {
+    div()
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded(px(10.0))
+        .bg(theme.accent_soft)
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.accent_text)
+        .child(format!("#{}", tag.trim_start_matches('#')))
+}
+
+// ------------------------------------------------------------------ states
+
+/// Estado vazio centrado (ícone, título, corpo), como no egui.
+pub fn empty_state(
+    icon: Icon,
+    title: impl Into<gpui::SharedString>,
+    body: impl Into<gpui::SharedString>,
+    theme: &Theme,
+) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(16.0))
+        .py(px(20.0))
+        .child(icon.element(28.0, theme.faint))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.strong)
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(theme.muted)
+                .child(body.into()),
+        )
+}
+
+/// Estado de carregamento mínimo (ícone + título + corpo).
+/// O spinner animado de verdade fica para a fatia do painel que o exibir.
+pub fn loading_state(
+    title: impl Into<gpui::SharedString>,
+    body: impl Into<gpui::SharedString>,
+    theme: &Theme,
+) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(12.0))
+        .py(px(14.0))
+        .child(Icon::Clock.element(18.0, theme.accent_text))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.muted)
+                        .child(body.into()),
+                ),
+        )
+}
+
+// ------------------------------------------------------------------ list rows
+
+fn row_texts(title: &str, subtitle: Option<&str>, active: bool, theme: &Theme) -> Div {
+    let mut col = div().flex_1().flex().flex_col().justify_center().child(
+        div()
+            .text_size(px(13.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if active { theme.strong } else { theme.text })
+            .child(title.to_string()),
+    );
+    if let Some(sub) = subtitle {
+        col = col.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme.faint)
+                .child(sub.to_string()),
+        );
+    }
+    col
+}
+
+fn row_bar(active: bool, theme: &Theme, height: f32) -> Div {
+    div()
+        .w(px(2.5))
+        .h(px((height - 12.0).max(4.0)))
+        .rounded(px(2.0))
+        .bg(if active { theme.accent } else { transparent() })
+}
+
+fn row_container(theme: &Theme, active: bool, focused: bool, height: f32) -> Div {
+    let mut row = div()
+        .h(px(height))
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(if focused { theme.accent } else { transparent() });
+    if active {
+        row = row.bg(theme.active);
+    } else {
+        row = row.hover(|s| s.bg(theme.hover));
+    }
+    row
+}
+
+/// Linha de lista dos painéis (48px com subtítulo, 32px sem).
+/// `focused` desenha o anel accent (lista dona do teclado — ver list_nav).
+pub fn list_row(
+    id: &'static str,
+    title: &str,
+    subtitle: Option<&str>,
+    active: bool,
+    focused: bool,
+    theme: &Theme,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let height = if subtitle.is_some() {
+        ROW_HEIGHT_WITH_SUBTITLE
+    } else {
+        ROW_HEIGHT_SINGLE
+    };
+    div()
+        .id(id)
+        .cursor(CursorStyle::PointingHand)
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            on_click(ev, window, cx)
+        })
+        .child(
+            row_container(theme, active, focused, height)
+                .child(row_bar(active, theme, height))
+                .child(row_texts(title, subtitle, active, theme)),
+        )
+}
+
+/// Linha com ícone trailing clicável (estrela de Favoritos, fechar…).
+/// Clique da linha e do ícone são irmãos, nunca o mesmo alvo.
+#[allow(clippy::too_many_arguments)]
+pub fn list_row_trailing(
+    id: &'static str,
+    title: &str,
+    subtitle: Option<&str>,
+    active: bool,
+    focused: bool,
+    trailing: Icon,
+    trailing_color: Hsla,
+    theme: &Theme,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    on_trailing: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let height = if subtitle.is_some() {
+        ROW_HEIGHT_WITH_SUBTITLE
+    } else {
+        ROW_HEIGHT_SINGLE
+    };
+    let hover = theme.hover;
+    div()
+        .id(id)
+        .w_full()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    on_click(ev, window, cx)
+                })
+                .child(
+                    row_container(theme, active, focused, height)
+                        .child(row_bar(active, theme, height))
+                        .child(row_texts(title, subtitle, active, theme)),
+                ),
+        )
+        .child(
+            div()
+                .size(px(30.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |s| s.bg(hover))
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    on_trailing(ev, window, cx)
+                })
+                .child(trailing.element(15.0, trailing_color)),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn note_title_mirrors_the_egui_widget() {
+        assert_eq!(note_title("raiz.md"), "raiz");
+        assert_eq!(note_title("pasta/sub/nota.md"), "nota");
+        assert_eq!(note_title("pasta/nota.markdown"), "nota");
+        assert_eq!(note_title("sem-extensao"), "sem-extensao");
+        assert_eq!(note_title("com.md.bak.md"), "com.md.bak");
+    }
+
+    #[test]
+    fn row_heights_match_the_egui_list_rows() {
+        assert_eq!(ROW_HEIGHT_WITH_SUBTITLE, 48.0);
+        assert_eq!(ROW_HEIGHT_SINGLE, 32.0);
+    }
+
+    #[test]
+    fn button_colors_by_kind_and_state() {
+        let theme = Theme::dark();
+        let (bg, fg, border) = button_colors(ButtonKind::Primary, &theme, false, true);
+        assert_eq!(bg, theme.accent);
+        assert_eq!(fg, theme.on_accent);
+        assert_eq!(border, transparent());
+
+        let (bg, fg, _) = button_colors(ButtonKind::Ghost, &theme, true, true);
+        assert_eq!(bg, theme.accent_soft);
+        assert_eq!(fg, theme.strong);
+
+        let (bg, fg, border) = button_colors(ButtonKind::Ghost, &theme, false, true);
+        assert_eq!(bg, transparent());
+        assert_eq!(fg, theme.muted);
+        assert_eq!(border, theme.border_soft);
+
+        // Desabilitado: nenhum kind mantém a cor de destaque.
+        for kind in [
+            ButtonKind::Primary,
+            ButtonKind::Danger,
+            ButtonKind::Ghost,
+            ButtonKind::Subtle,
+        ] {
+            let (bg, fg, _) = button_colors(kind, &theme, true, false);
+            assert_ne!(bg, theme.accent, "{kind:?} desabilitado com fundo accent");
+            assert_eq!(fg, theme.faint, "{kind:?} desabilitado sem texto faint");
+        }
+    }
+}

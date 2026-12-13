@@ -4,7 +4,13 @@
 //! entre as abas — um dono só do vault.
 
 use crate::editor::EditorView;
+use crate::icons::Icon;
+use crate::list_nav::{
+    ListActivate, ListDismiss, ListDown, ListEnd, ListHome, ListNav, ListNavKey, ListUp,
+    LIST_KEY_CONTEXT,
+};
 use crate::theme::{Theme, FONT_SANS};
+use crate::widgets;
 use gpui::prelude::*;
 use gpui::{
     div, px, App, Context, CursorStyle, Entity, FocusHandle, Focusable, InteractiveElement,
@@ -136,6 +142,40 @@ pub struct WorkspaceView {
     active: Option<usize>,
     scroll: ScrollHandle,
     metrics_enabled: bool,
+    // Painel de exemplo dev-only (--demo-widgets, F4 fatia 2): exercita
+    // widgets + ListNav com dados LOCAIS até o contrato §3.1/§3.6 do
+    // Backend entregar índice/favoritos reais. Não é tela de produto.
+    demo_widgets: bool,
+    demo_nav: ListNav,
+    demo_focus: Option<FocusHandle>,
+    demo_unstarred: HashSet<usize>,
+    demo_status: String,
+    demo_scroll: ScrollHandle,
+}
+
+/// Favoritos de exemplo do painel dev (título, rel).
+const DEMO_FAVORITES: [(&str, &str); 3] = [
+    ("Segunda nota", "segunda nota.md"),
+    ("Outra nota", "outra nota.md"),
+    ("Demonstração", "demonstracao.md"),
+];
+
+/// Tags de exemplo do painel dev (nome sem `#`, legenda).
+const DEMO_TAGS: [(&str, &str); 3] = [
+    ("projeto", "3 notas"),
+    ("ideia", "2 notas"),
+    ("pessoal", "1 nota"),
+];
+
+fn demo_row_id(favorites: bool, i: usize) -> &'static str {
+    match (favorites, i) {
+        (true, 0) => "demo-fav-0",
+        (true, 1) => "demo-fav-1",
+        (true, _) => "demo-fav-2",
+        (false, 0) => "demo-tag-0",
+        (false, 1) => "demo-tag-1",
+        (false, _) => "demo-tag-2",
+    }
 }
 
 struct TreeRow {
@@ -182,6 +222,12 @@ impl WorkspaceView {
             active: None,
             scroll: ScrollHandle::default(),
             metrics_enabled,
+            demo_widgets: false,
+            demo_nav: ListNav::new(),
+            demo_focus: None,
+            demo_unstarred: HashSet::new(),
+            demo_status: String::new(),
+            demo_scroll: ScrollHandle::default(),
         }
     }
 
@@ -315,13 +361,339 @@ impl WorkspaceView {
         }
     }
 
+    /// Liga o painel dev de widgets/ListNav (--demo-widgets).
+    pub fn set_demo_widgets(&mut self, on: bool) {
+        self.demo_widgets = on;
+    }
+
+    /// Cria (uma vez) o FocusHandle do painel dev. Chamado quando a janela
+    /// existe (`finish_initial_open`), não no construtor.
+    pub fn ensure_demo_focus(&mut self, cx: &mut Context<Self>) {
+        if self.demo_focus.is_none() {
+            self.demo_focus = Some(cx.focus_handle());
+        }
+    }
+
+    /// Foca o painel dev (só no modo dev, para a captura nascer com o anel
+    /// visível). Fora dele, quem foca lista é o clique na linha.
+    pub fn focus_demo_panel_if_enabled(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.demo_widgets {
+            if let Some(handle) = &self.demo_focus {
+                let handle = handle.clone();
+                window.focus(&handle, cx);
+            }
+        }
+    }
+
+    fn demo_activate_selected(&mut self) {
+        if let Some((title, _rel)) = DEMO_FAVORITES.get(self.demo_nav.selected()) {
+            self.demo_status = format!("abriu {title} (exemplo)");
+        }
+    }
+
+    fn on_demo_list_move(&mut self, key: ListNavKey, window: &mut Window, cx: &mut Context<Self>) {
+        let outcome = self.demo_nav.handle_key(DEMO_FAVORITES.len(), key, true);
+        if outcome.activate {
+            self.demo_activate_selected();
+        }
+        if outcome.dismiss {
+            // Esc fecha o painel dev e devolve o foco ao editor.
+            self.demo_widgets = false;
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_demo_up(&mut self, _: &ListUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_demo_list_move(ListNavKey::Up, window, cx);
+    }
+
+    fn on_demo_down(&mut self, _: &ListDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_demo_list_move(ListNavKey::Down, window, cx);
+    }
+
+    fn on_demo_home(&mut self, _: &ListHome, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_demo_list_move(ListNavKey::Home, window, cx);
+    }
+
+    fn on_demo_end(&mut self, _: &ListEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_demo_list_move(ListNavKey::End, window, cx);
+    }
+
+    fn on_demo_activate(&mut self, _: &ListActivate, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_demo_list_move(ListNavKey::Activate, window, cx);
+    }
+
+    fn on_demo_dismiss(&mut self, _: &ListDismiss, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_demo_list_move(ListNavKey::Dismiss, window, cx);
+    }
+
+    /// Painel de exemplo da fatia 2: Favoritos (lista com ListNav+foco),
+    /// Tags (chips+linhas), botões, linha de status e rodapé de atalhos.
+    /// Dados 100% locais — ver o aviso no cabeçalho do painel.
+    fn demo_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl gpui::IntoElement {
+        let theme = self.theme.clone();
+        let panel_focused = self
+            .demo_focus
+            .as_ref()
+            .is_some_and(|h| h.is_focused(window));
+        let selected = self.demo_nav.selected();
+
+        let mut favorites_col = div().flex().flex_col().gap(px(4.0));
+        for (i, (title, rel)) in DEMO_FAVORITES.iter().enumerate() {
+            let starred = !self.demo_unstarred.contains(&i);
+            let star_icon = if starred {
+                Icon::StarFilled
+            } else {
+                Icon::Star
+            };
+            let star_color = if starred { theme.warning } else { theme.faint };
+            let focused = panel_focused && i == selected;
+            let active = self.active_tab().is_some_and(|t| t.rel == *rel);
+            favorites_col = favorites_col.child(widgets::list_row_trailing(
+                demo_row_id(true, i),
+                title,
+                Some(rel),
+                active,
+                focused,
+                star_icon,
+                star_color,
+                &theme,
+                cx.listener(move |this, _ev, window, cx| {
+                    this.demo_nav.select(i);
+                    this.demo_activate_selected();
+                    if let Some(handle) = &this.demo_focus {
+                        let handle = handle.clone();
+                        window.focus(&handle, cx);
+                    }
+                    cx.notify();
+                }),
+                cx.listener(move |this, _ev, _window, cx| {
+                    if !this.demo_unstarred.insert(i) {
+                        this.demo_unstarred.remove(&i);
+                    }
+                    cx.notify();
+                }),
+            ));
+        }
+
+        let mut tags_col = div().flex().flex_col().gap(px(4.0));
+        for (i, (tag, count)) in DEMO_TAGS.iter().enumerate() {
+            let label = format!("#{tag}");
+            tags_col = tags_col.child(widgets::list_row(
+                demo_row_id(false, i),
+                &label,
+                Some(count),
+                false,
+                false,
+                &theme,
+                cx.listener({
+                    let label = label.clone();
+                    move |this, _ev, _window, cx| {
+                        this.demo_status = format!("busca por {label} (exemplo)");
+                        cx.notify();
+                    }
+                }),
+            ));
+        }
+
+        let status = if self.demo_status.is_empty() {
+            "selecione uma linha e tecle Enter".to_string()
+        } else {
+            self.demo_status.clone()
+        };
+
+        let mut panel = div()
+            .id("nexus-gpui-demo-panel")
+            .w(px(300.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme.panel)
+            .border_l_1()
+            .border_color(theme.border)
+            .key_context(LIST_KEY_CONTEXT)
+            .on_action(cx.listener(Self::on_demo_up))
+            .on_action(cx.listener(Self::on_demo_down))
+            .on_action(cx.listener(Self::on_demo_home))
+            .on_action(cx.listener(Self::on_demo_end))
+            .on_action(cx.listener(Self::on_demo_activate))
+            .on_action(cx.listener(Self::on_demo_dismiss));
+        if let Some(handle) = &self.demo_focus {
+            panel = panel.track_focus(handle);
+        }
+        panel
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(theme.border_soft)
+                    .child(widgets::section_label(
+                        "EXEMPLO DE PAINEL — F4 FATIA 2",
+                        &theme,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.strong)
+                            .child("Favoritos + Tags"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.faint)
+                            .child(
+                                "dados locais de exemplo — índice/favoritos reais dependem do contrato §3.1/§3.6",
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("nexus-gpui-demo-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.demo_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(10.0))
+                    .child(widgets::ghost_button(
+                        "demo-search",
+                        "Buscar no vault… (exemplo)",
+                        &theme,
+                        false,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.demo_status = "busca de exemplo (sem índice ainda)".to_string();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(widgets::section_label("Favoritos", &theme))
+                    .child(favorites_col)
+                    .child(widgets::section_label("Tags", &theme))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(widgets::tag_chip("projeto", &theme))
+                            .child(widgets::tag_chip("ideia", &theme))
+                            .child(widgets::tag_chip("pessoal", &theme)),
+                    )
+                    .child(tags_col)
+                    .child(widgets::divider(&theme))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(widgets::primary_button(
+                                "demo-open",
+                                "Abrir selecionado",
+                                &theme,
+                                cx.listener(|this, _ev, _window, cx| {
+                                    this.demo_activate_selected();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(widgets::ghost_button(
+                                "demo-today",
+                                "Hoje",
+                                &theme,
+                                false,
+                                cx.listener(|this, _ev, _window, cx| {
+                                    this.demo_status = "nota de hoje (exemplo)".to_string();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.muted)
+                            .child(status),
+                    )
+                    .child(widgets::section_label("Estados", &theme))
+                    .child(widgets::loading_state(
+                        "Indexando o vault…",
+                        "loading_state de exemplo",
+                        &theme,
+                    ))
+                    .child(widgets::empty_state(
+                        Icon::Network,
+                        "Sem conexões",
+                        "empty_state de exemplo",
+                        &theme,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .border_t_1()
+                    .border_color(theme.border_soft)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(widgets::kbd("↑↓", &theme))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.faint)
+                                    .child("navegar"),
+                            )
+                            .child(widgets::kbd("Enter", &theme))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.faint)
+                                    .child("abrir"),
+                            )
+                            .child(widgets::kbd("Esc", &theme))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.faint)
+                                    .child("fechar"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(widgets::kbd("Home/End", &theme))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.faint)
+                                    .child("primeiro/último"),
+                            ),
+                    ),
+            )
+    }
+
     fn active_tab(&self) -> Option<&Tab> {
         self.active.and_then(|i| self.tabs.get(i))
     }
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
 
         // Sidebar: arvore do vault.
@@ -545,7 +917,7 @@ impl Render for WorkspaceView {
                     .child("Ctrl+E ler/editar · Ctrl+S salvar"),
             );
 
-        div()
+        let mut root = div()
             .id("nexus-gpui-workspace")
             .flex()
             .flex_row()
@@ -553,16 +925,19 @@ impl Render for WorkspaceView {
             .bg(theme.bg)
             .text_color(theme.text)
             .font_family(FONT_SANS)
-            .child(sidebar)
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .child(main_col)
-                    .child(statusbar),
-            )
+            .child(sidebar);
+        if self.demo_widgets {
+            root = root.child(self.demo_panel(window, cx));
+        }
+        root.child(
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(main_col)
+                .child(statusbar),
+        )
     }
 }
 
@@ -615,20 +990,23 @@ impl RootView {
     }
 
     pub fn finish_initial_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(rel) = self.pending_rel.take() else {
-            return;
-        };
+        let pending = self.pending_rel.take();
         let read = self.initial_read;
         if let ScreenKind::Workspace(ws) = &self.screen {
             let ws = ws.clone();
             ws.update(cx, |ws, cx| {
-                ws.open_rel(&rel, window, cx);
-                if read {
-                    ws.set_active_read(true, cx);
+                ws.ensure_demo_focus(cx);
+                if let Some(rel) = &pending {
+                    ws.open_rel(rel, window, cx);
+                    if read {
+                        ws.set_active_read(true, cx);
+                    }
                 }
+                // Modo dev (--demo-widgets): o painel nasce focado para a
+                // captura mostrar o anel; fora dele, foco é do editor.
+                ws.focus_demo_panel_if_enabled(window, cx);
             });
         }
-        let _ = window;
     }
 
     pub fn bench_first_tab(&mut self, _window: &mut Window, cx: &mut Context<Self>, n: usize) {

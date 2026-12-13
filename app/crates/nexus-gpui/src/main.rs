@@ -3,7 +3,7 @@
 //! F2: spike do editor. F3: casca P0 mínima (Welcome + workspace com
 //! sidebar/abas/estado, modo leitura).
 //!
-//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>]`
+//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets]`
 //! - Sem caminho, abre o Welcome (ou a demo, com `--bench`).
 //! - Caminho para pasta abre o vault; para arquivo `.md`, o vault da pasta
 //!   pai com a nota aberta em aba (igual ao `nexus <vault>` do egui).
@@ -15,9 +15,17 @@
 //! - Métricas de frame/edição em stderr com `NEXUS_GPUI_METRICS=1` (ou `--bench`).
 
 mod editor;
+// Conjunto mínimo da F4 fatia 2: ícones/widgets/ListNav para os painéis da
+// fatia 4 — parte ainda sem consumidor fora dos testes (mesmo espírito do
+// #[allow(dead_code)] do icons.rs do egui).
+#[allow(dead_code)]
+mod icons;
+#[allow(dead_code)]
 mod list_nav;
 mod shell;
 mod theme;
+#[allow(dead_code)]
+mod widgets;
 
 use gpui::prelude::*;
 use gpui::{px, size, App, Bounds, KeyBinding, Window, WindowBounds, WindowOptions};
@@ -60,6 +68,7 @@ struct Cli {
     theme_name: String,
     shot: Option<PathBuf>,
     read: bool,
+    demo_widgets: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -69,12 +78,18 @@ fn parse_cli() -> Cli {
     let mut theme_name = std::env::var("NEXUS_GPUI_THEME").unwrap_or_else(|_| "dark".to_string());
     let mut shot: Option<PathBuf> = None;
     let mut read = false;
+    let mut demo_widgets = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--bench" {
             bench = true;
+        } else if arg == "--demo-widgets" {
+            // Dev/smoke (F4 fatia 2): painel de exemplo de widgets/ListNav
+            // com dados locais sobre o vault de demonstração. Não é tela
+            // de produto — serve para captura --shot pelos testes/QA.
+            demo_widgets = true;
         } else if arg == "--read" {
             read = true;
         } else if arg == "--shot" {
@@ -100,6 +115,7 @@ fn parse_cli() -> Cli {
         theme_name,
         shot,
         read,
+        demo_widgets,
     }
 }
 
@@ -130,7 +146,7 @@ fn main() {
                 None
             }
         },
-        None if args.bench => {
+        None if args.bench || args.demo_widgets => {
             let file = shell::demo_vault_dir().join("demonstracao.md");
             match shell::make_workspace_for_path(&file, theme.clone(), metrics_enabled) {
                 Ok(done) => Some(done),
@@ -146,7 +162,10 @@ fn main() {
         opened_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     }
     let (screen, pending_rel, title) = match initial_ws {
-        Some((ws_view, pending)) => {
+        Some((mut ws_view, pending)) => {
+            if args.demo_widgets {
+                ws_view.set_demo_widgets(true);
+            }
             let title = ws_view.vault_name().to_string();
             (Some(ws_view), pending, title)
         }
