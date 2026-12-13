@@ -13,19 +13,22 @@ pub mod completion;
 pub mod highlight;
 pub mod layout;
 
-use crate::theme::{Theme, FONT_SANS};
+use crate::theme::{Theme, FONT_MONO, FONT_SANS};
 use buffer::{spliced, Buffer, UndoRecord};
 use completion::CompletionPopup;
 use gpui::prelude::*;
 use gpui::{
     actions, div, fill, point, px, size, App, Bounds, ClipboardItem, Context, CursorStyle, Element,
-    ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
+    ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight,
     GlobalElementId, InteractiveElement, IntoElement, KeyBinding, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render,
-    ScrollDelta, ScrollEvent, Style, TextAlign, UTF16Selection, Window, WrappedLine,
+    ScrollDelta, ScrollEvent, Style, TextAlign, TextRun, UTF16Selection, Window, WrappedLine,
 };
 use layout::{visual_rows, LineIndex, WrapCache};
 use nexus_core::markdown::HighlightSpan;
+use nexus_core::markdown::MdBlock;
+use nexus_service::editor_cache::ReaderCache;
+use nexus_service::events::ServiceEvent;
 use nexus_service::service::EditorService;
 use nexus_service::service::{
     apply_edit, completion_items, detect_completion, EditOutcome, OpenNote,
@@ -70,6 +73,7 @@ actions!(
         EnterAction,
         TabAction,
         DismissAction,
+        ToggleReadAction,
     ]
 );
 
@@ -118,6 +122,15 @@ struct LayoutState {
     painted: PaintedInfo,
 }
 
+/// Estado persistido do salvamento (F3); `Dirty` e derivado de
+/// `text != saved_text` em `save_state_label`.
+#[derive(Clone, PartialEq, Debug)]
+pub enum SaveState {
+    Saved,
+    Saving,
+    Error(String),
+}
+
 pub struct EditorView {
     focus_handle: FocusHandle,
     buffer: Buffer,
@@ -127,13 +140,17 @@ pub struct EditorView {
     /// ate divergir na primeira edicao/salvamento.
     text: Rc<String>,
     note: OpenNote,
-    service: EditorService,
-    index: Option<StorageIndex>,
+    service: Rc<RefCell<EditorService>>,
+    index: Option<Rc<StorageIndex>>,
     theme: Theme,
     file_name: String,
     rel: String,
     saved_text: Rc<String>,
-    status: String,
+    save_state: SaveState,
+    embedded: bool,
+    read_mode: bool,
+    reader: ReaderCache,
+    read_blocks: Rc<Vec<(usize, MdBlock)>>,
     layout: RefCell<LayoutState>,
     undo_stack: Vec<UndoRecord>,
     redo_stack: Vec<UndoRecord>,
@@ -147,6 +164,14 @@ pub struct EditorView {
 
 /// Divide o texto recem-lido em (trabalho, base salva) compartilhando a
 /// mesma alocacao: clonar o `Rc` nao copia os bytes da nota.
+/// Contexto imutavel da moldagem de uma linha (evita funcao com 8 args).
+struct WrapCtx<'a> {
+    text: &'a str,
+    marked: &'a Option<Range<usize>>,
+    note: &'a OpenNote,
+    theme: &'a Theme,
+}
+
 fn text_pair(text: String) -> (Rc<String>, Rc<String>) {
     let shared = Rc::new(text);
     (shared.clone(), shared)
@@ -157,12 +182,13 @@ impl EditorView {
     pub fn new(
         focus_handle: FocusHandle,
         mut note: OpenNote,
-        service: EditorService,
-        index: Option<StorageIndex>,
+        service: Rc<RefCell<EditorService>>,
+        index: Option<Rc<StorageIndex>>,
         theme: Theme,
         file_name: String,
         rel: String,
         metrics_enabled: bool,
+        embedded: bool,
     ) -> Self {
         let (text, saved_text) = text_pair(std::mem::take(&mut note.text));
         let mut layout = LayoutState::default();
@@ -178,7 +204,11 @@ impl EditorView {
             file_name,
             rel,
             saved_text,
-            status: String::new(),
+            save_state: SaveState::Saved,
+            embedded,
+            read_mode: false,
+            reader: ReaderCache::new(),
+            read_blocks: Rc::new(Vec::new()),
             layout: RefCell::new(layout),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -206,6 +236,69 @@ impl EditorView {
         !Rc::ptr_eq(&self.text, &self.saved_text) && *self.text != *self.saved_text
     }
 
+    pub fn is_dirty(&self) -> bool {
+        self.dirty()
+    }
+
+    pub fn is_read_mode(&self) -> bool {
+        self.read_mode
+    }
+
+    pub fn set_read_mode(&mut self, read: bool, cx: &mut Context<Self>) {
+        self.read_mode = read;
+        if read {
+            self.buffer.marked = None;
+            self.completion = None;
+        }
+        cx.notify();
+    }
+
+    pub fn save_state_label(&self) -> String {
+        match &self.save_state {
+            SaveState::Saving => "Saving".to_string(),
+            SaveState::Error(msg) => format!("Error: {msg}"),
+            SaveState::Saved => {
+                if self.dirty() {
+                    "Dirty".to_string()
+                } else {
+                    "Saved".to_string()
+                }
+            }
+        }
+    }
+
+    /// Drena `poll_events` do servico (compartilhado entre abas) e traduz o
+    /// que for desta nota para `save_state` (F3: barra de estado).
+    pub fn poll_service_events(&mut self) {
+        let events = self.service.borrow_mut().poll_events();
+        for event in events {
+            match event {
+                ServiceEvent::SaveFinished {
+                    rel,
+                    success,
+                    error,
+                } => {
+                    if rel == self.rel {
+                        self.save_state = if success {
+                            SaveState::Saved
+                        } else {
+                            SaveState::Error(error.unwrap_or_else(|| "falha ao salvar".to_string()))
+                        };
+                    }
+                }
+                ServiceEvent::ExternalChangeDetected { rel } => {
+                    if rel == self.rel {
+                        self.save_state =
+                            SaveState::Error("conflito externo detectado".to_string());
+                    }
+                    if self.metrics_enabled {
+                        eprintln!("NEXUS_GPUI_METRICS events_external rel={rel}");
+                    }
+                }
+            }
+        }
+    }
+
     fn wrap_width(&self) -> Pixels {
         let w = self.layout.borrow().viewport_w;
         let w = if w > 2.0 * PAD_X {
@@ -225,10 +318,12 @@ impl EditorView {
     ) -> Option<Arc<WrappedLine>> {
         let mut state = self.layout.borrow_mut();
         Self::wrapped_in_state(
-            &self.text,
-            &self.buffer.marked,
-            &self.note,
-            &self.theme,
+            WrapCtx {
+                text: &self.text,
+                marked: &self.buffer.marked,
+                note: &self.note,
+                theme: &self.theme,
+            },
             &mut state,
             line_ix,
             wrap_width,
@@ -237,15 +332,13 @@ impl EditorView {
     }
 
     fn wrapped_in_state(
-        text: &str,
-        marked: &Option<Range<usize>>,
-        note: &OpenNote,
-        theme: &Theme,
+        ctx: WrapCtx,
         state: &mut LayoutState,
         line_ix: usize,
         wrap_width: Pixels,
         text_system: &gpui::WindowTextSystem,
     ) -> Option<Arc<WrappedLine>> {
+        let text = ctx.text;
         let range = state.lines.content_range(line_ix, text.len());
         let shaped_end = if text[range.clone()].ends_with('\r') {
             range.end - 1
@@ -256,9 +349,9 @@ impl EditorView {
         let runs = highlight::runs_for_line(
             range.start,
             shaped_len,
-            note.highlights(),
-            marked.clone(),
-            theme,
+            ctx.note.highlights(),
+            ctx.marked.clone(),
+            ctx.theme,
         );
         state.wrap.get_or_shape(
             line_ix,
@@ -329,10 +422,12 @@ impl EditorView {
         let mut lx = state.scroll_line;
         while lx < line_ix {
             let rows = Self::wrapped_in_state(
-                &self.text,
-                &self.buffer.marked,
-                &self.note,
-                &self.theme,
+                WrapCtx {
+                    text: &self.text,
+                    marked: &self.buffer.marked,
+                    note: &self.note,
+                    theme: &self.theme,
+                },
                 &mut state,
                 lx,
                 wrap_w,
@@ -347,10 +442,12 @@ impl EditorView {
         while top >= viewport_h && state.scroll_line < line_ix {
             let scroll_line = state.scroll_line;
             let rows = Self::wrapped_in_state(
-                &self.text,
-                &self.buffer.marked,
-                &self.note,
-                &self.theme,
+                WrapCtx {
+                    text: &self.text,
+                    marked: &self.buffer.marked,
+                    note: &self.note,
+                    theme: &self.theme,
+                },
                 &mut state,
                 scroll_line,
                 wrap_w,
@@ -473,6 +570,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_mode {
+            return;
+        }
         let range = self.buffer.selection.clone();
         let cursor = range.start + replacement.len();
         self.apply_replacement(
@@ -489,6 +589,9 @@ impl EditorView {
     }
 
     fn move_to(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_mode {
+            return;
+        }
         self.buffer.set_cursor(&self.text, offset);
         self.goal_x = None;
         self.refresh_completion();
@@ -498,6 +601,9 @@ impl EditorView {
     }
 
     fn select_to(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_mode {
+            return;
+        }
         let anchor = if self.buffer.reversed {
             self.buffer.selection.end
         } else {
@@ -517,6 +623,9 @@ impl EditorView {
     }
 
     fn do_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_mode {
+            return;
+        }
         let Some(rec) = self.undo_stack.pop() else {
             return;
         };
@@ -539,6 +648,9 @@ impl EditorView {
     }
 
     fn do_redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_mode {
+            return;
+        }
         let Some(rec) = self.redo_stack.pop() else {
             return;
         };
@@ -584,7 +696,7 @@ impl EditorView {
         }
         // NOTA spike: completion_items reconstrói os dados do índice por
         // chamada (índice aqui é o vault da pasta aberta, pequeno).
-        let items = completion_items(self.index.as_ref(), &trigger, 8);
+        let items = completion_items(self.index.as_deref(), &trigger, 8);
         if items.is_empty() {
             self.completion = None;
             return;
@@ -643,6 +755,9 @@ impl EditorView {
     // ---- ações de teclado ----
 
     fn on_backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_mode {
+            return;
+        }
         if !self.buffer.selection.is_empty() {
             self.replace_selection("", window, cx);
             return;
@@ -658,6 +773,9 @@ impl EditorView {
     }
 
     fn on_delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_mode {
+            return;
+        }
         if !self.buffer.selection.is_empty() {
             self.replace_selection("", window, cx);
             return;
@@ -960,13 +1078,20 @@ impl EditorView {
     }
 
     fn on_save(&mut self, _: &SaveAction, _window: &mut Window, cx: &mut Context<Self>) {
-        match self.service.save(&self.rel, &self.text, &self.saved_text) {
+        self.save_state = SaveState::Saving;
+        let result = self
+            .service
+            .borrow_mut()
+            .save(&self.rel, &self.text, &self.saved_text);
+        match result {
             Ok(()) => {
                 self.saved_text = self.text.clone();
-                self.status = "Salvo".to_string();
+                self.save_state = SaveState::Saved;
             }
             Err(nexus_service::service::ServiceError::ConflictDetected { disk_text, .. }) => {
-                self.status = "Conflito externo: o disco mudou (não sobrescrevi)".to_string();
+                self.save_state = SaveState::Error(
+                    "conflito externo: o disco mudou (não sobrescrevi)".to_string(),
+                );
                 eprintln!(
                     "NEXUS_GPUI_METRICS conflict disk_len={} local_len={}",
                     disk_text.len(),
@@ -974,17 +1099,14 @@ impl EditorView {
                 );
             }
             Err(nexus_service::service::ServiceError::Io(msg)) => {
-                self.status = format!("Falha ao salvar: {msg}");
+                self.save_state = SaveState::Error(format!("falha ao salvar: {msg}"));
             }
             Err(e) => {
-                self.status = format!("Falha ao salvar: {e:?}");
+                self.save_state = SaveState::Error(format!("falha ao salvar: {e:?}"));
                 eprintln!("NEXUS_GPUI_METRICS save_error={e:?}");
             }
         }
-        let events = self.service.poll_events();
-        if !events.is_empty() {
-            eprintln!("NEXUS_GPUI_METRICS events={events:?}");
-        }
+        self.poll_service_events();
         cx.notify();
     }
 
@@ -1003,6 +1125,9 @@ impl EditorView {
     }
 
     fn on_cut(&mut self, _: &CutAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_mode {
+            return;
+        }
         if !self.buffer.selection.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.text[self.buffer.selection.clone()].to_string(),
@@ -1012,6 +1137,9 @@ impl EditorView {
     }
 
     fn on_enter(&mut self, _: &EnterAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_mode {
+            return;
+        }
         if self.completion.is_some() {
             self.accept_completion(None, window, cx);
         } else {
@@ -1025,6 +1153,16 @@ impl EditorView {
 
     fn on_dismiss(&mut self, _: &DismissAction, _window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_completion(cx);
+    }
+
+    fn on_toggle_read(
+        &mut self,
+        _: &ToggleReadAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = !self.read_mode;
+        self.set_read_mode(next, cx);
     }
 
     // ---- mouse / scroll ----
@@ -1066,6 +1204,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_mode {
+            return;
+        }
         self.is_selecting = true;
         window.request_virtual_keyboard();
         let idx = self.index_for_mouse(event.position);
@@ -1148,19 +1289,18 @@ impl EditorView {
 
     /// Para o modo `--bench` do spike: vai ao fim do texto e digita `n`
     /// caracteres (edição no pior caso de varredura UTF-8/higlight).
-    pub fn bench_type(&mut self, window: &mut Window, cx: &mut Context<Self>, n: usize) {
+    pub fn bench_type(
+        &mut self,
+        text_system: &gpui::WindowTextSystem,
+        cx: &mut Context<Self>,
+        n: usize,
+    ) {
         self.buffer.set_cursor(&self.text, self.text.len());
-        self.ensure_cursor_visible(window.text_system());
+        self.ensure_cursor_visible(text_system);
         for _ in 0..n {
             let cursor = self.buffer.cursor();
             let t0 = Instant::now();
-            self.apply_replacement(
-                cursor..cursor,
-                "x",
-                cursor + 1,
-                false,
-                Some(window.text_system()),
-            );
+            self.apply_replacement(cursor..cursor, "x", cursor + 1, false, Some(text_system));
             self.metrics("bench_key", t0, String::new());
         }
         cx.notify();
@@ -1216,6 +1356,61 @@ fn row_byte_range(wrapped: &WrappedLine, row: usize, shaped_len: usize) -> (usiz
     let start = at(0.0, y);
     let end = at(99999.0, y + LINE_HEIGHT_PX / 2.0);
     (start, end.max(start))
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ReadKind {
+    Code,
+    Quote,
+    Heading,
+}
+
+fn read_kind_for_line(blocks: &[(usize, MdBlock)], line_start: usize) -> Option<ReadKind> {
+    for (i, (start, block)) in blocks.iter().enumerate() {
+        let end = blocks.get(i + 1).map(|(s, _)| *s).unwrap_or(usize::MAX);
+        if line_start >= *start && line_start < end {
+            return match block {
+                MdBlock::Code { .. } => Some(ReadKind::Code),
+                MdBlock::Quote { .. } => Some(ReadKind::Quote),
+                MdBlock::Heading { .. } => Some(ReadKind::Heading),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// Estilo do modo leitura (F3) sobre os blocos do ReaderCache: codigo em
+/// mono com fundo, citacao muda com fundo, titulo em negrito. O restante
+/// (negrito, links, tarefas) continua dos highlights do servico.
+fn apply_read_block_style(
+    runs: &mut [TextRun],
+    blocks: &[(usize, MdBlock)],
+    line_start: usize,
+    theme: &Theme,
+) {
+    match read_kind_for_line(blocks, line_start) {
+        Some(ReadKind::Code) => {
+            for run in runs.iter_mut() {
+                run.font.family = FONT_MONO.into();
+                if run.background_color.is_none() {
+                    run.background_color = Some(theme.code_bg);
+                }
+            }
+        }
+        Some(ReadKind::Quote) => {
+            for run in runs.iter_mut() {
+                run.color = theme.muted;
+                run.background_color = Some(theme.quote_bg);
+            }
+        }
+        Some(ReadKind::Heading) => {
+            for run in runs.iter_mut() {
+                run.font.weight = FontWeight::BOLD;
+            }
+        }
+        None => {}
+    }
 }
 
 struct EditorElement {
@@ -1285,13 +1480,16 @@ impl Element for EditorElement {
                 range.end
             };
             let shaped_len = shaped_end - range.start;
-            let runs = highlight::runs_for_line(
+            let mut runs = highlight::runs_for_line(
                 range.start,
                 shaped_len,
                 view.note.highlights(),
                 view.buffer.marked.clone(),
                 &view.theme,
             );
+            if view.read_mode {
+                apply_read_block_style(&mut runs, &view.read_blocks, range.start, &view.theme);
+            }
             let Some(wrapped) = state.wrap.get_or_shape(
                 line_ix,
                 &view.text[range.start..shaped_end],
@@ -1317,7 +1515,11 @@ impl Element for EditorElement {
         }
 
         // Cursor e seleção (coordenadas da janela, a partir do bounds).
-        let selection_range = view.buffer.selection.clone();
+        let selection_range = if view.read_mode {
+            0..0
+        } else {
+            view.buffer.selection.clone()
+        };
         let mut selection_quads = Vec::new();
         let mut cursor_quad = None;
         let mut cursor_bounds_local: Option<Bounds<Pixels>> = None;
@@ -1352,7 +1554,7 @@ impl Element for EditorElement {
                         view.theme.selection,
                     ));
                 }
-                if selection_range.is_empty() {
+                if selection_range.is_empty() && !view.read_mode {
                     let cursor = view.buffer.cursor();
                     if cursor >= abs_start
                         && cursor <= abs_end.min(line.start_byte + line.shaped_len)
@@ -1440,6 +1642,10 @@ impl Element for EditorElement {
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.poll_service_events();
+        if self.read_mode {
+            self.read_blocks = self.reader.blocks(&self.rel, &self.text);
+        }
         let theme = self.theme.clone();
         let dirty = self.dirty();
         let mut header_left = div()
@@ -1455,14 +1661,20 @@ impl Render for EditorView {
                     .text_color(theme.warning),
             );
         }
-        if !self.status.is_empty() {
-            header_left = header_left.child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(theme.muted)
-                    .child(self.status.clone()),
-            );
-        }
+        let state_label = self.save_state_label();
+        let state_color = if state_label.starts_with("Error") {
+            theme.danger
+        } else if state_label == "Dirty" {
+            theme.warning
+        } else {
+            theme.muted
+        };
+        header_left = header_left.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(state_color)
+                .child(state_label),
+        );
 
         let mut root = div()
             .id("nexus-gpui-editor-root")
@@ -1474,7 +1686,11 @@ impl Render for EditorView {
             .font_family(FONT_SANS)
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle(cx))
-            .cursor(CursorStyle::IBeam)
+            .cursor(if self.read_mode {
+                CursorStyle::Arrow
+            } else {
+                CursorStyle::IBeam
+            })
             .on_action(cx.listener(Self::on_backspace))
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_left))
@@ -1505,12 +1721,14 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_enter))
             .on_action(cx.listener(Self::on_tab))
             .on_action(cx.listener(Self::on_dismiss))
+            .on_action(cx.listener(Self::on_toggle_read))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll(cx.listener(Self::on_scroll))
-            .child(
+            .on_scroll(cx.listener(Self::on_scroll));
+        if !self.embedded {
+            root = root.child(
                 div()
                     .h(px(38.0))
                     .w_full()
@@ -1522,13 +1740,11 @@ impl Render for EditorView {
                     .border_b_1()
                     .border_color(theme.border)
                     .child(header_left)
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme.faint)
-                            .child("Ctrl+S salvar · Ctrl+Z desfazer · [[ completion"),
-                    ),
+                    .child(div().text_size(px(12.0)).text_color(theme.faint).child(
+                        "Ctrl+S salvar · Ctrl+Z desfazer · [[ completion · Ctrl+E ler/editar",
+                    )),
             );
+        }
 
         let mut container = div()
             .relative()
@@ -1547,7 +1763,7 @@ impl Render for EditorView {
                 if x > max_x {
                     x = max_x;
                 }
-                let header_h = 38.0;
+                let header_h = if self.embedded { 0.0 } else { 38.0 };
                 let mut y = f32::from(cb.bottom()) + 6.0;
                 // cb é relativo ao elemento (abaixo do header); o viewport é
                 // da janela: compensa o header e, se não couber, abre acima.
@@ -1650,6 +1866,9 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_mode {
+            return;
+        }
         let range = {
             let state = self.layout.borrow();
             state.lines.offset_from_utf16(&self.text, range_utf16.start)
@@ -1698,6 +1917,9 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_mode {
+            return;
+        }
         let (range, was_marked) = {
             let state = self.layout.borrow();
             let resolved = range_utf16
@@ -1735,6 +1957,9 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_mode {
+            return;
+        }
         let range = {
             let state = self.layout.borrow();
             range_utf16
@@ -1904,6 +2129,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KB::new("enter", EnterAction, ctx),
         KB::new("tab", TabAction, ctx),
         KB::new("escape", DismissAction, ctx),
+        KB::new("ctrl-e", ToggleReadAction, ctx),
     ]
 }
 

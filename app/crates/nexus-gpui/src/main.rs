@@ -1,26 +1,29 @@
-//! `nexus-gpui` — spike F2 do frontend GPUI (ADR-0003).
+//! `nexus-gpui` — frontend GPUI do NEXUS (ADR-0003).
 //!
-//! Janela única com o editor P0 sobre o `nexus-service`. Fora do spike:
-//! casca, sidebar, grafo, temas além do mínimo (F3/F4).
+//! F2: spike do editor. F3: casca P0 mínima (Welcome + workspace com
+//! sidebar/abas/estado, modo leitura).
 //!
-//! Uso: `nexus-gpui [caminho.md] [--bench] [--quit-after-ms=N] [--theme=dark|light]`
-//! - Sem caminho, abre uma nota de demonstração temporária.
-//! - `--bench`: após abrir, digita 20 caracteres no fim e sai (medição F-08).
+//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>]`
+//! - Sem caminho, abre o Welcome (ou a demo, com `--bench`).
+//! - Caminho para pasta abre o vault; para arquivo `.md`, o vault da pasta
+//!   pai com a nota aberta em aba (igual ao `nexus <vault>` do egui).
+//! - `--bench`: digita 20 caracteres no fim da aba ativa e sai (medição F-08).
+//! - `--shot <png>`: após o primeiro frame, captura a janela e sai. No Linux
+//!   do pin atual o GPUI não expõe leitura de volta da janela ao app, então
+//!   a captura usa o compositor Wayland (`grim`) quando disponível —
+//!   ferramenta de smoke visual, como o `--screenshot` do egui.
 //! - Métricas de frame/edição em stderr com `NEXUS_GPUI_METRICS=1` (ou `--bench`).
 
 mod editor;
+mod shell;
 mod theme;
 
-use editor::EditorView;
 use gpui::prelude::*;
-use gpui::{px, size, App, Bounds, Focusable, KeyBinding, Window, WindowBounds, WindowOptions};
+use gpui::{px, size, App, Bounds, KeyBinding, Window, WindowBounds, WindowOptions};
 use gpui_platform::application;
-use nexus_service::service::EditorService;
-use nexus_storage::index::{Index as StorageIndex, IndexedNote};
-use nexus_storage::vault::Vault;
+use shell::{RootView, ScreenKind};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 gpui::actions!(nexus_gpui_main, [QuitBinding]);
@@ -49,87 +52,53 @@ fn load_fonts(cx: &App) -> bool {
     }
 }
 
-fn demo_note() -> PathBuf {
-    let dir = std::env::temp_dir().join("nexus-gpui-spike");
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("demonstracao.md");
-    if !path.exists() {
-        let sample = "# Spike do editor GPUI\n\n\
-            Abra com **negrito**, *itálico*, `código`, [link](https://example.com) e [[outra nota]].\n\n\
-            - [ ] tarefa aberta\n- [x] tarefa feita\n\n```rust\nfn main() { println!(\"olá\"); }\n```\n\nLinha longa para testar quebra de texto na largura da janela — o wrap ajusta sem rolar na horizontal.\n\nDigite [[ para ver o completion e Ctrl+S para salvar.\n";
-        let _ = std::fs::write(&path, sample);
-        let _ = std::fs::write(
-            dir.join("outra nota.md"),
-            "# Outra nota\n\nNota vizinha para aparecer no completion [[.\n",
-        );
-        let _ = std::fs::write(
-            dir.join("segunda nota.md"),
-            "# Segunda nota\n\nOutra vizinha do completion.\n",
-        );
-    }
-    path
-}
-
-/// Índice mínimo de completion a partir dos nomes do vault da pasta aberta
-/// (títulos/rels; sem conteúdo — igual ao caminho de índices do egui quando
-/// não há índice persistido, e suficiente para o popup do spike).
-fn completion_index(vault: &Vault) -> StorageIndex {
-    let mut index = StorageIndex::default();
-    let mut entries: BTreeMap<String, IndexedNote> = BTreeMap::new();
-    for rel in vault.notes.keys() {
-        let title = Path::new(rel)
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| rel.clone());
-        entries.insert(
-            rel.clone(),
-            IndexedNote {
-                rel: rel.clone(),
-                title,
-                content: String::new(),
-                lower: rel.to_lowercase(),
-                tags: Vec::new(),
-                links: Vec::new(),
-                headings: Vec::new(),
-                words: 0,
-                chars: 0,
-                mtime: None,
-                tasks: Vec::new(),
-            },
-        );
-    }
-    index.entries = entries;
-    index
-}
-
 struct Cli {
-    path: PathBuf,
+    positional: Option<PathBuf>,
     bench: bool,
     quit_after_ms: Option<u64>,
     theme_name: String,
+    shot: Option<PathBuf>,
+    read: bool,
 }
 
 fn parse_cli() -> Cli {
-    let mut path: Option<PathBuf> = None;
+    let mut positional: Option<PathBuf> = None;
     let mut bench = false;
     let mut quit_after_ms = None;
     let mut theme_name = std::env::var("NEXUS_GPUI_THEME").unwrap_or_else(|_| "dark".to_string());
-    for arg in std::env::args().skip(1) {
+    let mut shot: Option<PathBuf> = None;
+    let mut read = false;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
         if arg == "--bench" {
             bench = true;
+        } else if arg == "--read" {
+            read = true;
+        } else if arg == "--shot" {
+            if let Some(next) = args.get(i + 1) {
+                shot = Some(PathBuf::from(next));
+                i += 1;
+            }
+        } else if let Some(v) = arg.strip_prefix("--shot=") {
+            shot = Some(PathBuf::from(v));
         } else if let Some(v) = arg.strip_prefix("--quit-after-ms=") {
             quit_after_ms = v.parse().ok();
         } else if let Some(v) = arg.strip_prefix("--theme=") {
             theme_name = v.to_string();
-        } else if !arg.starts_with("--") {
-            path = Some(PathBuf::from(arg));
+        } else if !arg.starts_with("--") && positional.is_none() {
+            positional = Some(PathBuf::from(arg));
         }
+        i += 1;
     }
     Cli {
-        path: path.unwrap_or_else(demo_note),
+        positional,
         bench,
         quit_after_ms,
         theme_name,
+        shot,
+        read,
     }
 }
 
@@ -137,32 +106,56 @@ fn main() {
     let args = parse_cli();
     let started = std::time::Instant::now();
     let metrics_enabled = args.bench || std::env::var_os("NEXUS_GPUI_METRICS").is_some();
+    let theme = theme::Theme::by_name(&args.theme_name);
 
-    // O serviço lê o disco; o vault do spike é a pasta do arquivo aberto
-    // (é o que dá rel/índice para save e completion sem casca).
-    let vault_root = args
-        .path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let vault = match Vault::open(vault_root.clone()) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!(
-                "nexus-gpui: não consegui abrir o vault {}: {e}",
-                vault_root.display()
-            );
-            std::process::exit(1);
+    if let Some(shot) = &args.shot {
+        if let Some(dir) = shot.parent() {
+            if !dir.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(dir);
+            }
         }
+    }
+
+    // Tela inicial: caminho vira workspace (pasta ou arquivo); erro de
+    // caminho cai no Welcome com a mensagem pronta.
+    let mut welcome_error = String::new();
+    let mut opened_bytes: u64 = 0;
+    let initial_ws = match &args.positional {
+        Some(path) => match shell::make_workspace_for_path(path, theme.clone(), metrics_enabled) {
+            Ok(done) => Some(done),
+            Err(e) => {
+                eprintln!("nexus-gpui: {e}");
+                welcome_error = e;
+                None
+            }
+        },
+        None if args.bench => {
+            let file = shell::demo_vault_dir().join("demonstracao.md");
+            match shell::make_workspace_for_path(&file, theme.clone(), metrics_enabled) {
+                Ok(done) => Some(done),
+                Err(e) => {
+                    welcome_error = e;
+                    None
+                }
+            }
+        }
+        None => None,
     };
-    let file_name = args
-        .path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "nota.md".to_string());
-    let rel = file_name.clone();
-    let index = completion_index(&vault);
+    if let Some(path) = &args.positional {
+        opened_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    }
+    let (screen, pending_rel, title) = match initial_ws {
+        Some((ws_view, pending)) => {
+            let title = ws_view.vault_name().to_string();
+            (Some(ws_view), pending, title)
+        }
+        None => (None, None, "NEXUS".to_string()),
+    };
+
+    let shot_path = args.shot.clone();
+    let bench = args.bench;
+    let quit_after_ms = args.quit_after_ms;
+    let initial_read = args.read;
 
     application().run(move |cx: &mut App| {
         if !load_fonts(cx) {
@@ -173,65 +166,82 @@ fn main() {
         cx.bind_keys(bindings);
         cx.on_action(|_: &QuitBinding, cx: &mut App| cx.quit());
 
-        let service = EditorService::new(vault);
-        let note = match service.open_note_at(&args.path) {
-            Ok(n) => n,
-            Err(e) => {
-                eprintln!("nexus-gpui: erro ao abrir {}: {e:?}", args.path.display());
-                cx.quit();
-                return;
-            }
+        let theme_for_view = theme.clone();
+        let (screen_kind, pending) = match screen {
+            Some(ws_view) => (ScreenKind::Workspace(cx.new(|_| ws_view)), pending_rel),
+            None => (ScreenKind::Welcome, None),
         };
         if metrics_enabled {
             eprintln!(
                 "NEXUS_GPUI_METRICS opened_us={} bytes={} gpui_rev={GPUI_REV}",
                 started.elapsed().as_micros(),
-                note.text.len()
+                opened_bytes
             );
         }
-        let theme = theme::Theme::by_name(&args.theme_name);
         let bounds = Bounds::centered(None, size(px(1120.0), px(760.0)), cx);
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(gpui::TitlebarOptions {
-                    title: Some(file_name.to_string().into()),
+                    title: Some(title.into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
             move |window: &mut Window, cx: &mut App| {
                 let view = cx.new(|cx| {
-                    EditorView::new(
-                        cx.focus_handle(),
-                        note,
-                        service,
-                        Some(index),
-                        theme,
-                        file_name,
-                        rel,
+                    let mut root = RootView::new(
+                        theme_for_view,
                         metrics_enabled,
-                    )
+                        screen_kind,
+                        pending,
+                        initial_read,
+                        cx,
+                    );
+                    if !welcome_error.is_empty() {
+                        root.set_welcome_error(welcome_error.clone());
+                    }
+                    root
                 });
-                let fh = view.read(cx).focus_handle(cx);
-                window.focus(&fh, cx);
+                view.update(cx, |root, cx| {
+                    root.finish_initial_open(window, cx);
+                    if root.is_welcome() {
+                        let fh = root.welcome_focus_handle();
+                        window.focus(&fh, cx);
+                    }
+                });
                 view
             },
         );
 
-        if args.bench {
-            let quit_after_bench = args.quit_after_ms;
+        if let Some(shot) = shot_path.clone() {
             cx.spawn(async move |cx| {
                 let window = match opening.await {
                     Ok(w) => w,
                     Err(_) => return,
                 };
-                // Deixa o primeiro frame pintar e mede a abertura a frio.
+                let _ = window;
+                // Deixa a casca pintar alguns frames antes da captura.
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                let out = std::process::Command::new("grim").arg(&shot).status();
+                let ok = matches!(out, Ok(s) if s.success());
+                eprintln!("NEXUS_GPUI_METRICS shot={} grim_ok={}", shot.display(), ok);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        } else if bench {
+            cx.spawn(async move |cx| {
+                let window = match opening.await {
+                    Ok(w) => w,
+                    Err(_) => return,
+                };
                 cx.background_executor()
                     .timer(Duration::from_millis(400))
                     .await;
                 let bench_result = window.update(cx, |view, window, cx| {
-                    view.bench_type(window, cx, 20);
+                    view.bench_first_tab(window, cx, 20);
                 });
                 if let Err(e) = bench_result {
                     eprintln!("nexus-gpui bench: {e}");
@@ -239,14 +249,14 @@ fn main() {
                 if metrics_enabled {
                     eprintln!("NEXUS_GPUI_METRICS bench_done");
                 }
-                let wait = quit_after_bench.unwrap_or(200);
+                let wait = quit_after_ms.unwrap_or(200);
                 cx.background_executor()
                     .timer(Duration::from_millis(wait))
                     .await;
                 cx.update(|cx| cx.quit());
             })
             .detach();
-        } else if let Some(ms) = args.quit_after_ms {
+        } else if let Some(ms) = quit_after_ms {
             cx.spawn(async move |cx| {
                 let _ = opening.await;
                 cx.background_executor()
