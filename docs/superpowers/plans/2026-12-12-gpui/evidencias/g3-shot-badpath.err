@@ -1,0 +1,2 @@
+nexus-gpui: caminho não encontrado: /tmp/qa-f3-NAO-EXISTE
+NEXUS_GPUI_METRICS shot=/tmp/qa-f3-shots/badpath.png grim_ok=true

@@ -1,0 +1,67 @@
+NEXUS_GPUI_METRICS opened_us=10324 bytes=13613991 gpui_rev=66c3bc717f3930b216031296cecaadd5b5f78767
+NEXUS_GPUI_METRICS prepaint_us=9002 visible_lines=21 len=13613991
+NEXUS_GPUI_METRICS prepaint_us=1818 visible_lines=21 len=13613991
+NEXUS_GPUI_METRICS prepaint_us=5999 visible_lines=21 len=13613991
+NEXUS_GPUI_METRICS prepaint_us=3257 visible_lines=20 len=13613991
+NEXUS_GPUI_METRICS phases_us splice=32755 svc=15997 note=183 lines=1 rest=201 total=49140
+NEXUS_GPUI_METRICS apply_edit_us=49215 len=13613992 range=13613991..13613991
+NEXUS_GPUI_METRICS bench_key_us=49243 
+NEXUS_GPUI_METRICS phases_us splice=10362 svc=9617 note=133 lines=1 rest=167 total=21425
+NEXUS_GPUI_METRICS apply_edit_us=21486 len=13613993 range=13613992..13613992
+NEXUS_GPUI_METRICS bench_key_us=21506 
+NEXUS_GPUI_METRICS phases_us splice=9990 svc=8976 note=217 lines=1 rest=177 total=20496
+NEXUS_GPUI_METRICS apply_edit_us=20547 len=13613994 range=13613993..13613993
+NEXUS_GPUI_METRICS bench_key_us=20567 
+NEXUS_GPUI_METRICS phases_us splice=9430 svc=9068 note=156 lines=1 rest=139 total=18798
+NEXUS_GPUI_METRICS apply_edit_us=18849 len=13613995 range=13613994..13613994
+NEXUS_GPUI_METRICS bench_key_us=18869 
+NEXUS_GPUI_METRICS phases_us splice=2988 svc=9476 note=141 lines=1 rest=137 total=12745
+NEXUS_GPUI_METRICS apply_edit_us=12797 len=13613996 range=13613995..13613995
+NEXUS_GPUI_METRICS bench_key_us=12817 
+NEXUS_GPUI_METRICS phases_us splice=2313 svc=9127 note=136 lines=1 rest=145 total=11724
+NEXUS_GPUI_METRICS apply_edit_us=11774 len=13613997 range=13613996..13613996
+NEXUS_GPUI_METRICS bench_key_us=11795 
+NEXUS_GPUI_METRICS phases_us splice=2253 svc=10313 note=263 lines=1 rest=272 total=13105
+NEXUS_GPUI_METRICS apply_edit_us=13172 len=13613998 range=13613997..13613997
+NEXUS_GPUI_METRICS bench_key_us=13197 
+NEXUS_GPUI_METRICS phases_us splice=2446 svc=8697 note=131 lines=1 rest=135 total=11412
+NEXUS_GPUI_METRICS apply_edit_us=11460 len=13613999 range=13613998..13613998
+NEXUS_GPUI_METRICS bench_key_us=11480 
+NEXUS_GPUI_METRICS phases_us splice=2479 svc=9323 note=200 lines=2 rest=209 total=12216
+NEXUS_GPUI_METRICS apply_edit_us=12280 len=13614000 range=13613999..13613999
+NEXUS_GPUI_METRICS bench_key_us=12306 
+NEXUS_GPUI_METRICS phases_us splice=2237 svc=9331 note=137 lines=2 rest=152 total=11861
+NEXUS_GPUI_METRICS apply_edit_us=11912 len=13614001 range=13614000..13614000
+NEXUS_GPUI_METRICS bench_key_us=11932 
+NEXUS_GPUI_METRICS phases_us splice=2217 svc=8753 note=201 lines=3 rest=388 total=11565
+NEXUS_GPUI_METRICS apply_edit_us=11625 len=13614002 range=13614001..13614001
+NEXUS_GPUI_METRICS bench_key_us=11646 
+NEXUS_GPUI_METRICS phases_us splice=3203 svc=8717 note=134 lines=1 rest=149 total=12208
+NEXUS_GPUI_METRICS apply_edit_us=12257 len=13614003 range=13614002..13614002
+NEXUS_GPUI_METRICS bench_key_us=12277 
+NEXUS_GPUI_METRICS phases_us splice=2230 svc=9467 note=163 lines=1 rest=148 total=12011
+NEXUS_GPUI_METRICS apply_edit_us=12063 len=13614004 range=13614003..13614003
+NEXUS_GPUI_METRICS bench_key_us=12083 
+NEXUS_GPUI_METRICS phases_us splice=2220 svc=9242 note=139 lines=1 rest=142 total=11747
+NEXUS_GPUI_METRICS apply_edit_us=11899 len=13614005 range=13614004..13614004
+NEXUS_GPUI_METRICS bench_key_us=11926 
+NEXUS_GPUI_METRICS phases_us splice=2239 svc=8640 note=96 lines=1 rest=127 total=11105
+NEXUS_GPUI_METRICS apply_edit_us=11146 len=13614006 range=13614005..13614005
+NEXUS_GPUI_METRICS bench_key_us=11166 
+NEXUS_GPUI_METRICS phases_us splice=2469 svc=9215 note=134 lines=2 rest=140 total=11962
+NEXUS_GPUI_METRICS apply_edit_us=12013 len=13614007 range=13614006..13614006
+NEXUS_GPUI_METRICS bench_key_us=12033 
+NEXUS_GPUI_METRICS phases_us splice=2274 svc=9330 note=138 lines=1 rest=146 total=11891
+NEXUS_GPUI_METRICS apply_edit_us=11942 len=13614008 range=13614007..13614007
+NEXUS_GPUI_METRICS bench_key_us=11962 
+NEXUS_GPUI_METRICS phases_us splice=2273 svc=8876 note=240 lines=2 rest=482 total=11877
+NEXUS_GPUI_METRICS apply_edit_us=11941 len=13614009 range=13614008..13614008
+NEXUS_GPUI_METRICS bench_key_us=11966 
+NEXUS_GPUI_METRICS phases_us splice=8785 svc=9408 note=139 lines=1 rest=170 total=18506
+NEXUS_GPUI_METRICS apply_edit_us=18576 len=13614010 range=13614009..13614009
+NEXUS_GPUI_METRICS bench_key_us=18597 
+NEXUS_GPUI_METRICS phases_us splice=2295 svc=8839 note=103 lines=2 rest=409 total=13982
+NEXUS_GPUI_METRICS apply_edit_us=14067 len=13614011 range=13614010..13614010
+NEXUS_GPUI_METRICS bench_key_us=14095 
+NEXUS_GPUI_METRICS bench_done
+NEXUS_GPUI_METRICS prepaint_us=253 visible_lines=1 len=13614011

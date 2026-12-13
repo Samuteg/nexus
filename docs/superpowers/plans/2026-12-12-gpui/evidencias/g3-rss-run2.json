@@ -1,0 +1,161 @@
+{
+  "cmd": [
+    "/home/void/Projects/nexus/app/target/release/nexus-gpui",
+    "/home/void/OpenBot/Shared/nexus-f0-large-note.md",
+    "--quit-after-ms=9000"
+  ],
+  "exit": 0,
+  "samples": [
+    {
+      "t_s": 0.0,
+      "rss_kib": 492,
+      "pss_kib": 261,
+      "vmhwm_kib": 492
+    },
+    {
+      "t_s": 0.41,
+      "rss_kib": 260608,
+      "pss_kib": 256523,
+      "vmhwm_kib": 264412
+    },
+    {
+      "t_s": 0.82,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 1.22,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 1.63,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 2.04,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 2.45,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 2.85,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 3.26,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 3.66,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 4.07,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 4.48,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 4.89,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 5.29,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 5.7,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 6.11,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 6.52,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 6.92,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 7.33,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 7.74,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 8.14,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 8.55,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 8.96,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    },
+    {
+      "t_s": 9.37,
+      "rss_kib": 133076,
+      "pss_kib": 128732,
+      "vmhwm_kib": 337184
+    }
+  ],
+  "plateau_rss_kib_median": 133076,
+  "plateau_rss_kib_min": 133076,
+  "plateau_rss_kib_max": 133076,
+  "plateau_pss_kib_median": 128732,
+  "peak_vmhwm_kib": 337184,
+  "opened_us": 9826,
+  "stderr_tail": "=7438 visible_lines=21 len=13613991\nNEXUS_GPUI_METRICS prepaint_us=1840 visible_lines=21 len=13613991\nNEXUS_GPUI_METRICS prepaint_us=7506 visible_lines=21 len=13613991\nNEXUS_GPUI_METRICS prepaint_us=5076 visible_lines=20 len=13613991\nNEXUS_GPUI_METRICS prepaint_us=7073 visible_lines=20 len=13613991\n"
+}
