@@ -6,7 +6,7 @@
 //! `new()` para responder `workspace_state`/`recent_notes` sem reler disco a
 //! cada chamada, e move o arquivo quando o frontend diz que mudou.
 //!
-//! `WorkspaceState` é o formato que o egui já persiste por vault
+//! `WorkspaceState` é o formato que a referência já persiste por vault
 //! (`last_note`, `expanded`, `favorites`, `recent_notes`, `sidebar`,
 //! `left_open`, `right_open`, `read_mode`); nada aqui inventa campos.
 
@@ -14,7 +14,7 @@ use crate::service::{EditorService, ServiceError};
 use nexus_storage::settings::{self, Settings, WorkspaceState};
 use std::path::{Path, PathBuf};
 
-/// Carrega as settings do perfil padrão (mesma chamada do egui).
+/// Carrega as settings do perfil padrão (mesma chamada da referência).
 pub fn load_settings() -> Settings {
     Settings::load()
 }
@@ -53,7 +53,7 @@ impl EditorService {
     }
 
     /// Alterna o favorito do vault aberto e devolve a lista nova, ordenada
-    /// como o egui (só ao inserir) e já persistida.
+    /// como a referência (só ao inserir) e já persistida.
     pub fn toggle_favorite(&mut self, rel: &str) -> Vec<String> {
         let ws = self.workspace_entry();
         if let Some(pos) = ws.favorites.iter().position(|f| f == rel) {
@@ -108,7 +108,6 @@ impl EditorService {
     }
 
     /// Marca `rel` como expandido na sidebar do vault aberto.
-    #[allow(dead_code)] // consumido pelas operações de vault (§3.3)
     pub(crate) fn workspace_expand(&mut self, rel: &str) {
         if rel.is_empty() {
             return;
@@ -124,7 +123,6 @@ impl EditorService {
     /// Reescreve os caminhos guardados no workspace do vault aberto:
     /// `Some(new)` devolve o novo prefixo (rename/move), `None` remove
     /// (lixeira). Cobre favoritos, recentes, expandidos e `last_note`.
-    #[allow(dead_code)] // consumido pelas operações de vault (§3.3)
     pub(crate) fn rewrite_workspace_paths(&mut self, old: &str, new: Option<&str>) {
         let ws = self.workspace_entry();
         let map = |path: &str| -> Option<String> {

@@ -12,7 +12,8 @@
 //! - [`service::EditorService`] — `open_note`/`open_note_at` (erros tipados,
 //!   CRLF preservado), `save` (conflito nunca sobrescreve:
 //!   `ServiceError::ConflictDetected` com o texto do disco) e `poll_events`
-//!   (`SaveFinished`, `ExternalChangeDetected`, `IndexStateChanged`).
+//!   (`SaveFinished`, `ExternalChangeDetected`, `IndexStateChanged`,
+//!   `VaultChanged`).
 //! - [`service::apply_edit`] — devolve DELTA obrigatório
 //!   (`EditOutcome`: delta em bytes + inserção, highlights invalidados,
 //!   seleção pós-edição em bytes).
@@ -24,6 +25,12 @@
 //!   `note_meta`, `tasks`, `index_state` (Ready/Building + revision).
 //! - [`graph_service`] (F4 §3.2) — `connections`, `graph_snapshot`
 //!   (signature/truncated) e `orphans`.
+//! - [`workspace_service`] (F4 §3.6) — settings e workspace no formato do
+//!   `nexus-storage`: `load_settings`/`save_settings`, `workspace_state`,
+//!   `remember_workspace`, favoritos e recentes.
+//! - [`vault_service`] (F4 §3.3) — operações de vault: criar vault/nota/pasta,
+//!   renomear/duplicar/mover, lixeira completa, nota diária, templates e link
+//!   quebrado; toda operação devolve o `rel` e emite `VaultChanged`.
 //! - [`editor_cache::ReaderCache`] + [`editor_cache::domain`] — cache de
 //!   leitura e modelos de domínio.
 //!
@@ -39,4 +46,5 @@ pub mod events;
 pub mod graph_service;
 pub mod index_service;
 pub mod service;
+pub mod vault_service;
 pub mod workspace_service;

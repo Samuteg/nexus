@@ -6,9 +6,12 @@
 //! drenar (o frontend drena no frame ou no evento de notificação). Sem callback
 //! obrigatório, sem canal obrigatório (spec-backend-nexus-service.md §3.3).
 //!
-//! P0 (`SaveFinished`, `ExternalChangeDetected`) e a extensão autorizada da
-//! F4: `IndexStateChanged`. Conflito de gravação não é evento — é o erro
-//! `ServiceError::ConflictDetected` retornado por [`crate::service::EditorService::save`].
+//! P0 (`SaveFinished`, `ExternalChangeDetected`) e as extensões autorizadas da
+//! F4: `IndexStateChanged` (§3.1/§3.5) e `VaultChanged` (§3.3) — este último
+//! oficializa a variante rascunhada na spec e deixa as abas com o frontend.
+//! Conflito de gravação não é evento — é o erro
+//! `ServiceError::ConflictDetected` retornado por
+//! [`crate::service::EditorService::save`].
 
 /// Evento de serviço para o frontend consumir via
 /// [`EditorService::poll_events`](crate::service::EditorService::poll_events).

@@ -417,8 +417,6 @@ impl EditorService {
 
     // ------------------------------------------ settings/workspace (internos)
 
-    // Usado pelas operações de vault (§3.3).
-    #[allow(dead_code)]
     pub(crate) fn vault_mut(&mut self) -> &mut Vault {
         &mut self.vault
     }
@@ -465,6 +463,17 @@ impl EditorService {
 
     pub(crate) fn push_event(&mut self, event: ServiceEvent) {
         self.events.push_back(event);
+    }
+
+    /// Re-sincroniza o índice (memória + SQLite) com o vault e muda a revisão.
+    ///
+    /// Usado pelas operações de vault (§3.3): depois de criar/renomear/mover/
+    /// remover, busca, metadados e conexões enxergam o resultado.
+    pub(crate) fn resync_index_from_vault(&mut self) {
+        if let Some(index) = self.index.as_mut() {
+            index.open_and_sync(&self.vault);
+        }
+        self.bump_revision();
     }
 
     pub(crate) fn begin_build(&mut self, total: usize) {
