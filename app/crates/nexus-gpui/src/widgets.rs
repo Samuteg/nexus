@@ -521,7 +521,7 @@ pub fn list_row_trailing_dyn(
             div()
                 .size(px(30.0))
                 .flex()
-                .items-center()
+                .items_center()
                 .justify_center()
                 .rounded(px(6.0))
                 .cursor(CursorStyle::PointingHand)

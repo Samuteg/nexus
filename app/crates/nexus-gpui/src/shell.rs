@@ -20,12 +20,15 @@ use gpui::{
     InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render,
     ScrollHandle, StatefulInteractiveElement, Window,
 };
+use nexus_service::events::ServiceEvent;
 use nexus_service::service::{EditorService, ServiceError};
+use nexus_storage::settings::WorkspaceState;
 use nexus_storage::vault::{TreeNode, Vault};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 pub enum ScreenKind {
     Welcome,
@@ -109,6 +112,221 @@ pub fn rel_file_name(rel: &str) -> String {
         .unwrap_or_else(|| rel.to_string())
 }
 
+// ------------------------------------------------------------ casca (§2.2)
+
+/// Toast da casca (espelha `app.rs::Toast` do egui: tipo, texto, detalhe).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastKind {
+    Success,
+    Error,
+    Info,
+    Warning,
+}
+
+#[derive(Clone, Debug)]
+pub struct Toast {
+    pub kind: ToastKind,
+    pub text: String,
+    pub detail: Option<String>,
+    pub at: Instant,
+}
+
+/// Tempo de vida de um toast (o egui usa 6 s com fade; sem reduced-motion
+/// aqui, ele some ao expirar — a limpeza acontece a cada render).
+pub const TOAST_TTL: Duration = Duration::from_secs(6);
+
+/// Truncamento pelo meio (`short` do egui): cabeça…cauda legíveis.
+pub fn shorten_middle(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let keep = max.saturating_sub(1);
+    let head = keep - keep / 2;
+    let tail = keep - head;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(count.saturating_sub(tail)).collect();
+    format!("{start}…{end}")
+}
+
+/// Destino de um miolo do breadcrumb.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CrumbTarget {
+    /// Raiz do vault: expande tudo e mostra a árvore.
+    Root,
+    /// Pasta intermediária: expande até ela na árvore.
+    Dir(String),
+    /// Item atual (nota aberta ou pasta selecionada): sem clique.
+    Current,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Crumb {
+    pub label: String,
+    pub target: CrumbTarget,
+}
+
+/// Trilha `vault › pasta › … › nota` (espelha `breadcrumb_bar` do egui);
+/// sem aba ativa, usa a pasta selecionada.
+pub fn breadcrumb_parts(
+    vault_name: &str,
+    active_rel: Option<&str>,
+    selected_dir: &str,
+) -> Vec<Crumb> {
+    let mut crumbs = vec![Crumb {
+        label: shorten_middle(vault_name, 24),
+        target: CrumbTarget::Root,
+    }];
+    let rel = active_rel
+        .filter(|r| !r.is_empty())
+        .or_else(|| (!selected_dir.is_empty()).then_some(selected_dir));
+    if let Some(rel) = rel {
+        let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        let mut acc = String::new();
+        for (i, part) in parts.iter().enumerate() {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(part);
+            let last = i + 1 == parts.len();
+            let label = if last && active_rel.is_some() {
+                shorten_middle(&widgets::note_title(part), 32)
+            } else {
+                shorten_middle(part, 24)
+            };
+            crumbs.push(Crumb {
+                label,
+                target: if last {
+                    CrumbTarget::Current
+                } else {
+                    CrumbTarget::Dir(acc.clone())
+                },
+            });
+        }
+    }
+    crumbs
+}
+
+/// Todos os `rel` de pasta da árvore (para expandir/colapsar em massa).
+pub fn collect_dir_rels(nodes: &[TreeNode], out: &mut Vec<String>) {
+    for node in nodes {
+        if node.is_dir {
+            out.push(node.rel.clone());
+            collect_dir_rels(&node.children, out);
+        }
+    }
+}
+
+/// Conjunto de colapsados ao restaurar: espelha o egui — o salvo em
+/// `expanded` mais as pastas do topo (sempre expandidas) ficam abertos;
+/// o resto colapsa.
+pub fn collapsed_from_workspace(
+    tree: &[TreeNode],
+    expanded_saved: &[String],
+) -> HashSet<String> {
+    let mut expanded: HashSet<String> = expanded_saved.iter().cloned().collect();
+    for node in tree {
+        if node.is_dir {
+            expanded.insert(node.rel.clone());
+        }
+    }
+    let mut dirs = Vec::new();
+    collect_dir_rels(tree, &mut dirs);
+    dirs.into_iter()
+        .filter(|rel| !expanded.contains(rel))
+        .collect()
+}
+
+/// Expandidos para salvar: todas as pastas menos as colapsadas, ordenado
+/// (formato do `WorkspaceState` do egui).
+pub fn expanded_for_save(tree: &[TreeNode], collapsed: &HashSet<String>) -> Vec<String> {
+    let mut dirs = Vec::new();
+    collect_dir_rels(tree, &mut dirs);
+    dirs.retain(|rel| !collapsed.contains(rel));
+    dirs.sort();
+    dirs
+}
+
+/// Monta o `WorkspaceState` a persistir (pura; a escrita é do serviço §3.6).
+#[allow(clippy::too_many_arguments)]
+pub fn build_workspace_state(
+    last_note: Option<String>,
+    expanded: Vec<String>,
+    favorites: Vec<String>,
+    recent_notes: Vec<String>,
+    sidebar: &str,
+    left_open: bool,
+    right_open: bool,
+    read_mode: bool,
+) -> WorkspaceState {
+    WorkspaceState {
+        last_note,
+        expanded,
+        favorites,
+        recent_notes,
+        sidebar: sidebar.to_string(),
+        left_open,
+        right_open,
+        read_mode,
+    }
+}
+
+/// Reaponta rels exatos ou sob o prefixo `old/` para `new` (renomear/mover
+/// nota ou pasta — mesma regra das abas do egui).
+pub fn retarget_rels(rels: &[String], old: &str, new: &str) -> Vec<String> {
+    let prefix = format!("{old}/");
+    rels.iter()
+        .map(|rel| {
+            if rel == old {
+                new.to_string()
+            } else if let Some(rest) = rel.strip_prefix(&prefix) {
+                format!("{new}/{rest}")
+            } else {
+                rel.clone()
+            }
+        })
+        .collect()
+}
+
+/// Plano de remoção de abas (lixeira): sobreviventes na ordem e o novo
+/// índice ativo (espelha `active_after_removal` do egui).
+pub fn removal_plan(
+    rels: &[String],
+    active: Option<usize>,
+    removed: &str,
+) -> (Vec<String>, Option<usize>) {
+    let prefix = format!("{removed}/");
+    let hit = |rel: &str| rel == removed || rel.starts_with(&prefix);
+    let active_rel = active.and_then(|i| rels.get(i)).cloned();
+    let survivors: Vec<String> = rels
+        .iter()
+        .filter(|rel| !hit(rel))
+        .cloned()
+        .collect();
+    if survivors.is_empty() {
+        return (survivors, None);
+    }
+    let survived = active_rel
+        .as_deref()
+        .and_then(|rel| survivors.iter().position(|r| r == rel));
+    let next = survived.or_else(|| Some(active.unwrap_or(0).min(survivors.len() - 1)));
+    (survivors, next)
+}
+
+/// Consome (na ordem) o primeiro remapeamento pendente que termina no
+/// `new_rel` do evento — o `VaultChanged` só carrega o caminho novo, então
+/// quem chamou o serviço registra o antigo→novo aqui (ver `handle_vault_changed`).
+pub fn take_remap(remaps: &mut Vec<(String, String)>, new_rel: &str) -> Option<String> {
+    let pos = remaps.iter().position(|(_, new)| new == new_rel)?;
+    Some(remaps.remove(pos).0)
+}
+
+/// Recentes do Welcome sem um vault (esquecer): pura, sobre os caminhos.
+pub fn forget_recent_path(recents: &[String], root: &Path) -> Vec<String> {
+    let key = root.to_string_lossy().to_string();
+    recents.iter().filter(|r| **r != key).cloned().collect()
+}
+
 fn expand_home(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") {
         if let Some(home) = std::env::var_os("HOME") {
@@ -142,9 +360,19 @@ pub fn make_workspace_for_path(
             .unwrap_or_else(|| "nota.md".to_string());
         (parent, Some(name))
     };
+    // Vault de demonstração (temporário) não toca recentes nem restaura
+    // workspace — mesma regra do `demo_vault` do egui.
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+    let demo_vault = [demo_vault_dir(), panels_demo_vault_dir()]
+        .iter()
+        .any(|dir| {
+            dir.canonicalize()
+                .map(|c| c == canonical)
+                .unwrap_or(false)
+        });
     let vault = Vault::open(root)?;
     Ok((
-        WorkspaceView::from_vault(vault, theme, metrics_enabled),
+        WorkspaceView::from_vault(vault, theme, metrics_enabled, demo_vault),
         pending,
     ))
 }
@@ -160,13 +388,33 @@ pub struct WorkspaceView {
     service: Rc<RefCell<EditorService>>,
     theme: Theme,
     vault_name: String,
+    /// Raiz canônica do vault (chave do workspace salvo §3.6).
+    vault_root: PathBuf,
+    /// Vault de demonstração temporário: sem tocar recentes/workspace.
+    demo_vault: bool,
     tree: Vec<TreeNode>,
     notes_count: usize,
     collapsed: HashSet<String>,
+    /// Sidebar de arquivos visível (rail Arquivos alterna; persiste §3.6).
+    left_open: bool,
+    /// Pasta selecionada na árvore (breadcrumb sem aba ativa).
+    selected_dir: String,
     tabs: Vec<Tab>,
     active: Option<usize>,
     scroll: ScrollHandle,
     metrics_enabled: bool,
+    // Casca §2.2 (fatia 5): toasts, restauração de workspace e resolução
+    // de abas do `VaultChanged` (§3.3 — o serviço emite, a casca resolve).
+    toasts: Vec<Toast>,
+    /// Última nota/ler do workspace salvo, para reabrir na entrada.
+    restore_last: Option<String>,
+    restore_read: bool,
+    /// Antigo→novo das operações que ESTA casca chamou no serviço.
+    /// O evento `VaultChanged` carrega só o caminho novo (contrato §3.5);
+    /// sem este registro, renomear/mover não saberia qual aba reapontar.
+    pending_remaps: Vec<(String, String)>,
+    /// Transição Building→Ready para o toast "Índice pronto".
+    was_building: bool,
     // Painel de exemplo dev-only (--demo-widgets, F4 fatia 2): exercita
     // widgets + ListNav com dados LOCAIS até o contrato §3.1/§3.6 do
     // Backend entregar índice/favoritos reais. Não é tela de produto.
@@ -236,28 +484,71 @@ fn flatten_tree(
 }
 
 impl WorkspaceView {
-    fn from_vault(vault: Vault, theme: Theme, metrics_enabled: bool) -> Self {
+    fn from_vault(
+        vault: Vault,
+        theme: Theme,
+        metrics_enabled: bool,
+        demo_vault: bool,
+    ) -> Self {
         let vault_name = vault.name.clone();
+        let vault_root = vault.root.clone();
         let tree = vault.tree.clone();
         let notes_count = vault.notes.len();
+        let note_rels: HashSet<String> = vault.notes.keys().cloned().collect();
+        let service = Rc::new(RefCell::new(EditorService::new(vault)));
+
+        // Restaura o workspace salvo (§3.6), como o egui em `open_vault`:
+        // expandidos, painéis abertos/ativos, última nota e modo leitura.
+        // Vault de demonstração nasce do default, sem ler/gravar nada.
+        let ws = if demo_vault {
+            WorkspaceState::default()
+        } else {
+            // Recente na tela inicial (touch_recent + save pelo serviço).
+            {
+                let mut svc = service.borrow_mut();
+                let mut settings = svc.settings().clone();
+                settings.touch_recent(&vault_root);
+                if let Err(err) = svc.save_settings(&settings) {
+                    eprintln!("nexus-gpui: falha ao registrar vault recente: {err:?}");
+                }
+            }
+            service.borrow().workspace_state(&vault_root)
+        };
+        let collapsed = collapsed_from_workspace(&tree, &ws.expanded);
+        let restore_last = ws
+            .last_note
+            .filter(|rel| note_rels.contains(rel));
+        let mut panels = PanelsState::default();
+        panels.open = ws.right_open;
+        panels.active = PanelKind::from_key(&ws.sidebar).unwrap_or(PanelKind::Search);
+
         Self {
-            service: Rc::new(RefCell::new(EditorService::new(vault))),
+            service,
             theme,
             vault_name,
+            vault_root,
+            demo_vault,
             tree,
             notes_count,
-            collapsed: HashSet::new(),
+            collapsed,
+            left_open: ws.left_open,
+            selected_dir: String::new(),
             tabs: Vec::new(),
             active: None,
             scroll: ScrollHandle::default(),
             metrics_enabled,
+            toasts: Vec::new(),
+            restore_last,
+            restore_read: ws.read_mode,
+            pending_remaps: Vec::new(),
+            was_building: false,
             demo_widgets: false,
             demo_nav: ListNav::new(),
             demo_focus: None,
             demo_unstarred: HashSet::new(),
             demo_status: String::new(),
             demo_scroll: ScrollHandle::default(),
-            panels: PanelsState::default(),
+            panels,
             panel_focus: None,
             panel_scroll: ScrollHandle::default(),
             panel_shot_focus: false,
@@ -266,6 +557,204 @@ impl WorkspaceView {
 
     pub fn vault_name(&self) -> &str {
         &self.vault_name
+    }
+
+    pub fn vault_root(&self) -> &Path {
+        &self.vault_root
+    }
+
+    /// Última nota do workspace salvo (§3.6), se ainda existir no vault.
+    pub fn restore_last_note(&self) -> Option<&str> {
+        self.restore_last.as_deref()
+    }
+
+    pub fn restore_read_mode(&self) -> bool {
+        self.restore_read
+    }
+
+    /// Toast da casca (§2.2): empilha no máximo 3, descarta expirados.
+    pub fn push_toast(
+        &mut self,
+        kind: ToastKind,
+        text: impl Into<String>,
+        detail: Option<String>,
+    ) {
+        let now = Instant::now();
+        self.toasts.retain(|t| now.duration_since(t.at) < TOAST_TTL);
+        while self.toasts.len() >= 3 {
+            self.toasts.remove(0);
+        }
+        self.toasts.push(Toast {
+            kind,
+            text: text.into(),
+            detail,
+            at: now,
+        });
+    }
+
+    fn prune_toasts(&mut self) {
+        let now = Instant::now();
+        self.toasts.retain(|t| now.duration_since(t.at) < TOAST_TTL);
+    }
+
+    /// Persiste o workspace (§3.6) — só quando algo mudou, para não
+    /// reescrever `settings.json` a cada gesto (como o `remember_workspace`
+    /// do egui). Favoritos/recentes vêm do serviço, nunca duplicados aqui.
+    fn persist_workspace(&self, cx: &Context<Self>) {
+        if self.demo_vault {
+            return;
+        }
+        let current = self.service.borrow().workspace_state(&self.vault_root);
+        let built = build_workspace_state(
+            self.active_tab().map(|t| t.rel.clone()),
+            expanded_for_save(&self.tree, &self.collapsed),
+            current.favorites.clone(),
+            current.recent_notes.clone(),
+            self.panels.active.key(),
+            self.left_open,
+            self.panels.open,
+            self.active_is_read(cx),
+        );
+        if built == current {
+            return;
+        }
+        if let Err(err) = self
+            .service
+            .borrow_mut()
+            .remember_workspace(&self.vault_root.clone(), &built)
+        {
+            eprintln!("nexus-gpui: falha ao salvar workspace: {err:?}");
+        }
+    }
+
+    /// Expande a árvore até `dir` (breadcrumb §2.2): abre a pasta e os
+    /// ancestrais, seleciona e garante a sidebar visível.
+    fn expand_to_dir(&mut self, dir: &str, cx: &mut Context<Self>) {
+        let mut acc = String::new();
+        for part in dir.split('/').filter(|s| !s.is_empty()) {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(part);
+            self.collapsed.remove(&acc);
+        }
+        self.selected_dir = dir.to_string();
+        self.left_open = true;
+        self.persist_workspace(cx);
+        cx.notify();
+    }
+
+    /// Raiz do breadcrumb: expande tudo e seleciona a raiz.
+    fn expand_all(&mut self, cx: &mut Context<Self>) {
+        self.collapsed.clear();
+        self.selected_dir.clear();
+        self.left_open = true;
+        self.persist_workspace(cx);
+        cx.notify();
+    }
+
+    // ------------------------------------------ operações do serviço (§3.3)
+    //
+    // Quem chama o serviço registra aqui o antigo→novo ANTES do evento
+    // chegar: o `VaultChanged` carrega só o caminho novo (§3.5/G6), e é
+    // esse registro que permite reapontar as abas na drenagem do evento.
+    // Os diálogos §2.11 (fatia seguinte) chamam estes wrappers.
+
+    #[allow(dead_code)] // consumido pelos diálogos da fatia seguinte (§2.11)
+    pub fn service_rename(&mut self, rel: &str, new_name: &str) -> Result<String, String> {
+        let new_rel = self
+            .service
+            .borrow_mut()
+            .rename_item(rel, new_name)
+            .map_err(|err| service_error_message(&err))?;
+        if new_rel != rel {
+            self.pending_remaps.push((rel.to_string(), new_rel.clone()));
+        }
+        Ok(new_rel)
+    }
+
+    #[allow(dead_code)] // consumido pelos diálogos da fatia seguinte (§2.11)
+    pub fn service_move(&mut self, rel: &str, destination: &str) -> Result<String, String> {
+        let new_rel = self
+            .service
+            .borrow_mut()
+            .move_item(rel, destination)
+            .map_err(|err| service_error_message(&err))?;
+        if new_rel != rel {
+            self.pending_remaps.push((rel.to_string(), new_rel.clone()));
+        }
+        Ok(new_rel)
+    }
+
+    #[allow(dead_code)] // consumido pelos diálogos da fatia seguinte (§2.11)
+    pub fn service_trash(&mut self, rel: &str) -> Result<(), String> {
+        self.service
+            .borrow_mut()
+            .trash_item(rel)
+            .map_err(|err| service_error_message(&err))
+    }
+
+    /// Resolve um `VaultChanged` drenado: reaponta abas no renomear/mover
+    /// (remapeamento registrado), fecha abas na lixeira e só atualiza a
+    /// árvore em criar/duplicar/restaurar/daily. Nenhuma aba fica com
+    /// `rel` morto depois daqui.
+    fn handle_vault_changed(&mut self, rel: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_tree();
+
+        if let Some(old) = take_remap(&mut self.pending_remaps, rel) {
+            let rels: Vec<String> = self.tabs.iter().map(|t| t.rel.clone()).collect();
+            let new_rels = retarget_rels(&rels, &old, rel);
+            for (tab, new_rel) in self.tabs.iter_mut().zip(new_rels.iter()) {
+                if tab.rel != *new_rel {
+                    tab.rel = new_rel.clone();
+                    tab.title = rel_file_name(new_rel);
+                    let view = tab.view.clone();
+                    let target = new_rel.clone();
+                    let title = tab.title.clone();
+                    view.update(cx, |v, cx| v.retarget(&target, &title, cx));
+                }
+            }
+            self.panels.invalidate();
+            self.push_toast(
+                ToastKind::Info,
+                "Item renomeado ou movido",
+                Some(rel.to_string()),
+            );
+            self.persist_workspace(cx);
+            cx.notify();
+            return;
+        }
+
+        let still_exists = self
+            .service
+            .borrow()
+            .vault()
+            .absolute(rel)
+            .map(|path| path.exists())
+            .unwrap_or(false);
+        if still_exists {
+            // Criação/duplicação/restauração/daily: abas intactas.
+            self.panels.invalidate();
+            return;
+        }
+
+        // Rel não existe mais (lixeira §3.3): fecha as abas dele e dos
+        // descendentes, como o egui em `trash_item`.
+        let rels: Vec<String> = self.tabs.iter().map(|t| t.rel.clone()).collect();
+        let (survivors, new_active) = removal_plan(&rels, self.active, rel);
+        if survivors.len() != rels.len() {
+            self.tabs.retain(|tab| survivors.contains(&tab.rel));
+            self.active = new_active;
+            self.focus_active(window, cx);
+        }
+        self.panels.invalidate();
+        self.push_toast(
+            ToastKind::Success,
+            "Movido para a lixeira do vault",
+            Some(format!("{rel} (recuperável em .nexus/trash)")),
+        );
+        self.persist_workspace(cx);
+        cx.notify();
     }
 
     fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -281,6 +770,7 @@ impl WorkspaceView {
         if i < self.tabs.len() {
             self.active = Some(i);
             self.focus_active(window, cx);
+            self.persist_workspace(cx);
             cx.notify();
         }
     }
@@ -288,6 +778,7 @@ impl WorkspaceView {
     pub fn open_rel(&mut self, rel: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self.tabs.iter().position(|t| t.rel == rel) {
             self.activate_tab(i, window, cx);
+            self.push_recent(rel);
             return;
         }
         let note = match self.service.borrow().open_note(rel) {
@@ -297,10 +788,7 @@ impl WorkspaceView {
                 return;
             }
         };
-        let title = Path::new(rel)
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| rel.to_string());
+        let title = rel_file_name(rel);
         let service = self.service.clone();
         let theme = self.theme.clone();
         let metrics = self.metrics_enabled;
@@ -325,8 +813,19 @@ impl WorkspaceView {
             confirm_close: false,
         });
         self.active = Some(self.tabs.len() - 1);
+        self.push_recent(rel);
         self.focus_active(window, cx);
+        self.persist_workspace(cx);
         cx.notify();
+    }
+
+    /// Registra a abertura nos recentes do serviço (§3.6; demo não persiste).
+    fn push_recent(&mut self, rel: &str) {
+        if self.demo_vault {
+            return;
+        }
+        self.service.borrow_mut().push_recent(rel);
+        self.panels.invalidate();
     }
 
     fn close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -347,6 +846,7 @@ impl WorkspaceView {
             other => other,
         };
         self.focus_active(window, cx);
+        self.persist_workspace(cx);
         cx.notify();
     }
 
@@ -354,16 +854,9 @@ impl WorkspaceView {
         if !self.collapsed.remove(rel) {
             self.collapsed.insert(rel.to_string());
         }
+        self.selected_dir = rel.to_string();
+        self.persist_workspace(cx);
         cx.notify();
-    }
-
-    fn on_toggle_active_read(
-        &mut self,
-        _ev: &MouseDownEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_active_read(!self.active_is_read(cx), cx);
     }
 
     fn on_toggle_panels(
@@ -378,6 +871,7 @@ impl WorkspaceView {
         } else {
             self.focus_active(window, cx);
         }
+        self.persist_workspace(cx);
         cx.notify();
     }
 
@@ -394,6 +888,7 @@ impl WorkspaceView {
                 view.update(cx, |v, cx| v.set_read_mode(read, cx));
             }
         }
+        self.persist_workspace(cx);
         cx.notify();
     }
 
@@ -468,15 +963,69 @@ impl WorkspaceView {
         }
     }
 
-    /// Drena `poll_events` (incl. `IndexStateChanged`) e sincroniza os
-    /// painéis com o índice real. Chamada no início de cada `render`:
-    /// o estado autoritativo vem de `index_state()` no `refresh`, então
-    /// funciona mesmo quando um `EditorView` drenou a fila antes.
-    fn poll_panels(&mut self) {
+    /// Dono único da fila de eventos (§2.2): drena `poll_events` uma vez
+    /// por render e distribui — save/externo vão para a aba (`save_state`),
+    /// `VaultChanged` resolve as abas, `IndexStateChanged` só sincroniza
+    /// os painéis (que relêem `index_state()` no `refresh`). Embutido, o
+    /// `EditorView` não drena (ver `poll_service_events` do editor).
+    fn poll_service(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let events = self.service.borrow_mut().poll_events();
+        for event in events {
+            match event {
+                ServiceEvent::SaveFinished {
+                    rel,
+                    success,
+                    error,
+                } => {
+                    if let Some(tab) = self.tabs.iter().find(|t| t.rel == rel) {
+                        let view = tab.view.clone();
+                        let owned = ServiceEvent::SaveFinished {
+                            rel: rel.clone(),
+                            success,
+                            error: error.clone(),
+                        };
+                        view.update(cx, |v, _cx| v.on_service_event(&owned));
+                    }
+                    if !success {
+                        self.push_toast(
+                            ToastKind::Error,
+                            "Erro ao salvar",
+                            error.or_else(|| {
+                                Some(format!("não consegui gravar {rel}"))
+                            }),
+                        );
+                    }
+                }
+                ServiceEvent::ExternalChangeDetected { rel } => {
+                    if let Some(tab) = self.tabs.iter().find(|t| t.rel == rel) {
+                        let view = tab.view.clone();
+                        let owned = ServiceEvent::ExternalChangeDetected { rel: rel.clone() };
+                        view.update(cx, |v, _cx| v.on_service_event(&owned));
+                    }
+                    self.push_toast(
+                        ToastKind::Warning,
+                        "Mudança externa detectada",
+                        Some(format!("{rel} mudou no disco")),
+                    );
+                }
+                // O estado autoritativo vem de `index_state()` no refresh.
+                ServiceEvent::IndexStateChanged { .. } => {}
+                ServiceEvent::VaultChanged { rel } => {
+                    self.handle_vault_changed(&rel, window, cx);
+                }
+            }
+        }
+
         let active_rel = self.active_tab().map(|t| t.rel.clone());
-        let mut service = self.service.borrow_mut();
-        let _events = service.poll_events();
-        self.panels.refresh(&mut service, active_rel.as_deref());
+        {
+            let mut service = self.service.borrow_mut();
+            self.panels.refresh(&mut service, active_rel.as_deref());
+        }
+        let building = self.panels.is_building();
+        if self.was_building && !building {
+            self.push_toast(ToastKind::Success, "Índice pronto", None);
+        }
+        self.was_building = building;
     }
 
     fn focus_panel(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -499,6 +1048,7 @@ impl WorkspaceView {
     fn toggle_favorite_rel(&mut self, rel: &str, cx: &mut Context<Self>) {
         self.service.borrow_mut().toggle_favorite(rel);
         self.panels.invalidate();
+        self.persist_workspace(cx);
         cx.notify();
     }
 
@@ -537,14 +1087,22 @@ impl WorkspaceView {
     /// Abre (ou cria) a nota diária pelo serviço (§3.3) e a põe em aba.
     /// Erro tipado vira mensagem no painel, nunca crash.
     fn open_daily_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.service.borrow_mut().open_daily(None) {
+        let result = self.service.borrow_mut().open_daily(None);
+        match result {
             Ok(rel) => {
                 self.refresh_tree();
                 self.open_rel(&rel, window, cx);
+                self.push_toast(ToastKind::Success, "Nota de hoje", Some(rel));
             }
             Err(err) => {
+                let message = service_error_message(&err);
                 self.panels.message =
-                    format!("Não consegui abrir a nota de hoje: {}", service_error_message(&err));
+                    format!("Não consegui abrir a nota de hoje: {message}");
+                self.push_toast(
+                    ToastKind::Error,
+                    "Não consegui abrir a nota de hoje",
+                    Some(message),
+                );
                 cx.notify();
             }
         }
@@ -1016,6 +1574,7 @@ impl WorkspaceView {
                         this.panels.active = kind;
                         this.panels.open = true;
                         this.focus_panel(window, cx);
+                        this.persist_workspace(cx);
                         cx.notify();
                     }),
                 ));
@@ -1589,7 +2148,8 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.poll_panels();
+        self.poll_service(window, cx);
+        self.prune_toasts();
         let theme = self.theme.clone();
 
         // Sidebar: arvore do vault.
@@ -1605,48 +2165,84 @@ impl Render for WorkspaceView {
             .flex_col();
         for row in rows {
             let is_active = !row.is_dir && active_rel.as_deref() == Some(row.rel.as_str());
-            let marker = if row.is_dir {
-                if self.collapsed.contains(&row.rel) {
-                    "▸"
-                } else {
-                    "▾"
-                }
-            } else {
-                ""
-            };
             let rel_click = row.rel.clone();
             let is_dir = row.is_dir;
             let name = row.name.clone();
-            tree_div = tree_div.child(
+            let marker = if row.is_dir {
+                let icon = if self.collapsed.contains(&row.rel) {
+                    Icon::ChevronRight
+                } else {
+                    Icon::ChevronDown
+                };
                 div()
-                    .h(px(24.0))
-                    .w_full()
+                    .w(px(14.0))
                     .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .pl(px(8.0 + row.depth as f32 * 14.0))
-                    .pr(px(8.0))
-                    .rounded(px(4.0))
-                    .bg(if is_active {
-                        theme.accent_soft
-                    } else {
-                        theme.panel
-                    })
-                    .hover(|this| this.bg(theme.hover))
-                    .text_size(px(13.0))
-                    .child(div().w(px(14.0)).text_color(theme.faint).child(marker))
-                    .child(div().child(name))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, window, cx| {
-                            if is_dir {
-                                this.toggle_dir(&rel_click, cx);
-                            } else {
-                                this.open_rel(&rel_click, window, cx);
-                            }
-                        }),
-                    ),
-            );
+                    .justify_center()
+                    .child(icon.element(12.0, theme.faint))
+            } else {
+                div().w(px(14.0))
+            };
+            let mut row_div = div()
+                .h(px(24.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .pr(px(4.0))
+                .rounded(px(4.0))
+                .bg(if is_active {
+                    theme.accent_soft
+                } else {
+                    theme.panel
+                })
+                .hover(|this| this.bg(theme.hover))
+                .text_size(px(13.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .pl(px(8.0 + row.depth as f32 * 14.0))
+                        .child(marker)
+                        .child(div().child(name))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, window, cx| {
+                                if is_dir {
+                                    this.toggle_dir(&rel_click, cx);
+                                } else {
+                                    this.open_rel(&rel_click, window, cx);
+                                }
+                            }),
+                        ),
+                );
+            if !is_dir {
+                // Estrela da árvore (§2.4): favorita/desfavorita na hora.
+                let is_fav = self.panels.is_favorite(&row.rel);
+                let rel_star = row.rel.clone();
+                let star = if is_fav { Icon::StarFilled } else { Icon::Star };
+                let star_color = if is_fav { theme.warning } else { theme.faint };
+                row_div = row_div.child(
+                    div()
+                        .size(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|this| this.bg(theme.hover))
+                        .child(star.element(13.0, star_color))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                this.toggle_favorite_rel(&rel_star, cx);
+                            }),
+                        ),
+                );
+            }
+            tree_div = tree_div.child(row_div);
         }
 
         let sidebar = div()
@@ -1745,6 +2341,23 @@ impl Render for WorkspaceView {
             tabbar = tabbar.child(chip);
         }
         tabbar = tabbar.child(div().flex_1());
+        // Estrela da nota ativa: favorita/desfavorita (§3.6 persistido).
+        if let Some(tab) = self.active_tab() {
+            let rel = tab.rel.clone();
+            let fav = self.panels.is_favorite(&rel);
+            let star = if fav { Icon::StarFilled } else { Icon::Star };
+            let star_color = if fav { theme.warning } else { theme.faint };
+            tabbar = tabbar.child(widgets::icon_button(
+                "tab-favorite-star",
+                star,
+                15.0,
+                star_color,
+                &theme,
+                cx.listener(move |this, _ev, _window, cx| {
+                    this.toggle_favorite_rel(&rel, cx);
+                }),
+            ));
+        }
         tabbar = tabbar.child(
             div()
                 .px(px(10.0))
@@ -1760,24 +2373,7 @@ impl Render for WorkspaceView {
                 })
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_toggle_panels)),
         );
-        if self.active.is_some() {
-            let mode_label = if self.active_is_read(cx) {
-                "Editar"
-            } else {
-                "Ler"
-            };
-            tabbar = tabbar.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_size(px(12.0))
-                    .child(mode_label)
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_toggle_active_read)),
-            );
-        }
+        // Edição|Leitura vive no breadcrumb (§2.2), não mais aqui.
 
         let mut main_col = div().flex_1().h_full().flex().flex_col().child(tabbar);
         if let Some(tab) = self.active_tab() {
