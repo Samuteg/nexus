@@ -3,7 +3,7 @@
 //! F2: spike do editor. F3: casca P0 mínima (Welcome + workspace com
 //! sidebar/abas/estado, modo leitura).
 //!
-//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=search|tags|outline|connections] [--search=<query>]`
+//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=search|tags|outline|connections|favorites|today|tasks] [--search=<query>] [--tasks-done]`
 //! - Sem caminho, abre o Welcome (ou a demo, com `--bench`).
 //! - Caminho para pasta abre o vault; para arquivo `.md`, o vault da pasta
 //!   pai com a nota aberta em aba (igual ao `nexus <vault>` do egui).
@@ -76,6 +76,7 @@ struct Cli {
     search_seed: Option<String>,
     dialog_kind: Option<String>,
     ctx_menu_demo: bool,
+    tasks_show_done: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -91,6 +92,7 @@ fn parse_cli() -> Cli {
     let mut search_seed: Option<String> = None;
     let mut dialog_kind: Option<String> = None;
     let mut ctx_menu_demo = false;
+    let mut tasks_show_done = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -111,6 +113,10 @@ fn parse_cli() -> Cli {
             panel_kind = panels::PanelKind::from_name(v);
         } else if let Some(v) = arg.strip_prefix("--search=") {
             search_seed = Some(v.to_string());
+        } else if arg == "--tasks-done" {
+            // Dev/smoke (F4 fatia 7): painel de Tarefas já com o filtro
+            // "mostrar concluídas" ligado para a captura --shot.
+            tasks_show_done = true;
         } else if let Some(v) = arg.strip_prefix("--dialog=") {
             // Dev/smoke (F4 fatia 6): abre um diálogo sobre o vault demo
             // para captura --shot (new-note|new-folder|rename|trash|move).
@@ -149,6 +155,7 @@ fn parse_cli() -> Cli {
         search_seed,
         dialog_kind,
         ctx_menu_demo,
+        tasks_show_done,
     }
 }
 
@@ -213,6 +220,9 @@ fn main() {
                 }
                 if let Some(query) = &args.search_seed {
                     ws_view.set_search_seed(query);
+                }
+                if args.tasks_show_done {
+                    ws_view.set_tasks_show_done(true);
                 }
             }
             if let Some(kind) = &args.dialog_kind {

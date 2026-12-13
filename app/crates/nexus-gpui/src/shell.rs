@@ -68,17 +68,22 @@ pub fn demo_vault_dir() -> PathBuf {
 pub fn panels_demo_vault_dir() -> PathBuf {
     let dir = std::env::temp_dir().join("nexus-gpui-panels-demo");
     let _ = std::fs::create_dir_all(&dir);
+    // Fatia 7: as notas demo ganham tarefas com prioridade/prazo/projeto e
+    // concluídas para as capturas do painel de Tarefas terem dado real.
+    let today = nexus_storage::vault::today_key();
     let _ = std::fs::write(
         dir.join("receitas.md"),
-        "# Receitas\n\nBolo de cenoura com cobertura.\n\n#cozinha #doce\n\n## Ingredientes\n\n- [ ] comprar cenoura\n\nVeja [[viagem]].\n",
+        "# Receitas\n\nBolo de cenoura com cobertura.\n\n#cozinha #doce\n\n## Ingredientes\n\n- [ ] comprar cenoura !p2 #projeto/Casa\n- [ ] pagar boleto vencido !p1 @2020-01-01 #projeto/Casa\n- [x] pré-aquecer o forno\n\nVeja [[viagem]].\n",
     );
     let _ = std::fs::write(
         dir.join("viagem.md"),
-        "# Viagem\n\nRoteiro para a serra. Veja [[receitas]].\n\n#viagem #cozinha\n",
+        format!(
+            "# Viagem\n\nRoteiro para a serra. Veja [[receitas]].\n\n#viagem #cozinha\n\n- [ ] reservar hotel !p1 @{today} #projeto/Viagem\n- [ ] roteiro da serra\n- [x] passagens compradas @2020-01-01\n"
+        ),
     );
     let _ = std::fs::write(
         dir.join("trilha.md"),
-        "# Trilha\n\nTrilha na serra.\n\n#viagem\n",
+        "# Trilha\n\nTrilha na serra.\n\n#viagem\n\n- [ ] levar água !p3 @2999-01-01\n",
     );
     dir
 }
@@ -2159,6 +2164,12 @@ impl WorkspaceView {
             self.service.borrow_mut().toggle_favorite(rel);
         }
         self.panels.invalidate();
+    }
+
+    /// Semente dev das capturas (fatia 7): `--tasks-done` liga o filtro
+    /// "mostrar concluídas" do painel de Tarefas antes do primeiro frame.
+    pub fn set_tasks_show_done(&mut self, show_done: bool) {
+        self.panels.set_tasks_show_done(show_done);
     }
 
     /// Semente dev (capturas `--panels`): favorito + recentes locais sobre
