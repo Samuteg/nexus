@@ -144,7 +144,7 @@ pub fn wrap_selection(
 /// Estado da barra de find/replace. `matches` são recalculados quando a
 /// chave (versão do texto, query, sensibilidade) muda — mesmo papel do
 /// `match_key` (digest, query, case) do egui; `current` zera nessa troca.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FindState {
     pub open: bool,
     pub query: String,
@@ -153,20 +153,6 @@ pub struct FindState {
     pub current: usize,
     pub matches: Vec<Range<usize>>,
     computed_for: Option<(u64, String, bool)>,
-}
-
-impl Default for FindState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            query: String::new(),
-            case_sensitive: false,
-            replace: String::new(),
-            current: 0,
-            matches: Vec::new(),
-            computed_for: None,
-        }
-    }
 }
 
 impl FindState {
@@ -290,7 +276,7 @@ mod tests {
             replace_all_text("hello world", &[], "replacement"),
             "hello world"
         );
-        let matches = vec![0..5];
+        let matches = find_matches("hello world", "hello", true);
         assert_eq!(replace_all_text("hello world", &matches, ""), " world");
     }
 
@@ -364,8 +350,10 @@ mod tests {
     #[test]
     fn find_state_steps_wrap_and_labels_count() {
         let text = "um dois um dois um";
-        let mut st = FindState::default();
-        st.query = "um".to_string();
+        let mut st = FindState {
+            query: "um".to_string(),
+            ..Default::default()
+        };
         st.refresh(text, 1);
         assert_eq!(st.matches.len(), 3);
         assert_eq!(st.count_label(), "1 / 3");
@@ -378,8 +366,10 @@ mod tests {
 
     #[test]
     fn find_state_refreshes_only_when_key_changes() {
-        let mut st = FindState::default();
-        st.query = "a".to_string();
+        let mut st = FindState {
+            query: "a".to_string(),
+            ..Default::default()
+        };
         st.refresh("banana", 1);
         assert_eq!(st.matches.len(), 3);
         st.step(1);
