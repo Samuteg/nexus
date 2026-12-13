@@ -75,6 +75,7 @@ struct Cli {
     panel_kind: Option<panels::PanelKind>,
     search_seed: Option<String>,
     dialog_kind: Option<String>,
+    ctx_menu_demo: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -89,6 +90,7 @@ fn parse_cli() -> Cli {
     let mut panel_kind: Option<panels::PanelKind> = None;
     let mut search_seed: Option<String> = None;
     let mut dialog_kind: Option<String> = None;
+    let mut ctx_menu_demo = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -113,6 +115,9 @@ fn parse_cli() -> Cli {
             // Dev/smoke (F4 fatia 6): abre um diálogo sobre o vault demo
             // para captura --shot (new-note|new-folder|rename|trash|move).
             dialog_kind = Some(v.to_string());
+        } else if arg == "--ctx-menu" {
+            // Dev/smoke (F4 fatia 6): menu de contexto aberto para --shot.
+            ctx_menu_demo = true;
         } else if arg == "--read" {
             read = true;
         } else if arg == "--shot" {
@@ -143,6 +148,7 @@ fn parse_cli() -> Cli {
         panel_kind,
         search_seed,
         dialog_kind,
+        ctx_menu_demo,
     }
 }
 
@@ -211,6 +217,9 @@ fn main() {
             }
             if let Some(kind) = &args.dialog_kind {
                 ws_view.set_initial_dialog(kind);
+            }
+            if args.ctx_menu_demo {
+                ws_view.set_initial_ctx_menu();
             }
             let title = ws_view.vault_name().to_string();
             (Some(ws_view), pending, title)

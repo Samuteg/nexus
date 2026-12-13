@@ -464,6 +464,11 @@ pub struct WorkspaceView {
     dialog_focus: Option<FocusHandle>,
     dialog_focus_pending: bool,
     dialog_scroll: ScrollHandle,
+    // Menu de contexto da árvore (§2.3, fatia 6): clique direito ou tecla
+    // Menu/Shift+F10 com a linha selecionada; ↑↓+Enter pelo ListNav.
+    ctx_menu: Option<CtxMenuState>,
+    ctx_focus: Option<FocusHandle>,
+    ctx_focus_pending: bool,
 }
 
 /// Favoritos de exemplo do painel dev (título, rel).
@@ -545,6 +550,84 @@ fn filter_tree_rows(rows: &[TreeRow], query: &str) -> Vec<TreeRow> {
         .filter(|row| keep.contains(&row.rel))
         .cloned()
         .collect()
+}
+
+// ---------------------------------------------------------- menu de contexto
+
+/// Item do menu de contexto da árvore (§2.3, espelho do egui).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CtxItem {
+    Rename,
+    Duplicate,
+    Move,
+    Favorite,
+    Trash,
+}
+
+/// O que ativar um item significa — mapeamento puro, testável sem janela.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CtxAction {
+    OpenRename,
+    Duplicate,
+    OpenMove,
+    ToggleFavorite,
+    OpenTrash,
+}
+
+fn action_for(item: CtxItem) -> CtxAction {
+    match item {
+        CtxItem::Rename => CtxAction::OpenRename,
+        CtxItem::Duplicate => CtxAction::Duplicate,
+        CtxItem::Move => CtxAction::OpenMove,
+        CtxItem::Favorite => CtxAction::ToggleFavorite,
+        CtxItem::Trash => CtxAction::OpenTrash,
+    }
+}
+
+/// Estado do menu aberto sobre um item da árvore.
+#[derive(Clone, Debug)]
+struct CtxMenuState {
+    rel: String,
+    is_dir: bool,
+    /// Âncora (x, y) em pixels da janela onde o menu abre.
+    anchor: (f32, f32),
+    nav: ListNav,
+}
+
+impl CtxMenuState {
+    fn new(rel: &str, is_dir: bool, anchor: (f32, f32)) -> Self {
+        Self {
+            rel: rel.to_string(),
+            is_dir,
+            anchor,
+            nav: ListNav::new(),
+        }
+    }
+
+    /// Itens na ordem do egui: primários, separador implícito, lixeira.
+    /// Pasta não duplica, não move por este menu e não favorita (egui).
+    fn items(&self, is_favorite: bool) -> Vec<(CtxItem, Icon, String)> {
+        let mut items = vec![(CtxItem::Rename, Icon::Pencil, "Renomear".to_string())];
+        if !self.is_dir {
+            items.push((CtxItem::Duplicate, Icon::Copy, "Duplicar".to_string()));
+            items.push((CtxItem::Move, Icon::Link, "Mover…".to_string()));
+            items.push((
+                CtxItem::Favorite,
+                Icon::Star,
+                if is_favorite {
+                    "Remover dos favoritos".to_string()
+                } else {
+                    "Favoritar".to_string()
+                },
+            ));
+        }
+        items.push((
+            CtxItem::Trash,
+            Icon::Trash,
+            "Mover para a lixeira".to_string(),
+        ));
+        items
+    }
 }
 
 impl WorkspaceView {
@@ -635,6 +718,9 @@ impl WorkspaceView {
             dialog_focus: None,
             dialog_focus_pending: false,
             dialog_scroll: ScrollHandle::default(),
+            ctx_menu: None,
+            ctx_focus: None,
+            ctx_focus_pending: false,
         }
     }
 
@@ -1047,6 +1133,12 @@ impl WorkspaceView {
                     }
                 }
             }
+            "menu" | "f10" if key == "menu" || ev.keystroke.modifiers.shift => {
+                if let Some(row) = rows.get(self.tree_nav.selected()).cloned() {
+                    let anchor = (16.0, 150.0 + self.tree_nav.selected() as f32 * 24.0);
+                    self.open_ctx_menu(&row.rel, row.is_dir, anchor, cx);
+                }
+            }
             "delete" => {
                 if let Some(row) = rows.get(self.tree_nav.selected()).cloned() {
                     self.open_dialog(DialogState::trash(&row.rel, row.is_dir), cx);
@@ -1353,6 +1445,224 @@ impl WorkspaceView {
             dialog.error = None;
         }
         cx.notify();
+    }
+
+    // ---------- menu de contexto da árvore (§2.3)
+
+    pub fn service_duplicate(&mut self, rel: &str) -> Result<String, String> {
+        self.service
+            .borrow_mut()
+            .duplicate_item(rel)
+            .map_err(|err| service_error_message(&err))
+    }
+
+    fn open_ctx_menu(
+        &mut self,
+        rel: &str,
+        is_dir: bool,
+        anchor: (f32, f32),
+        cx: &mut Context<Self>,
+    ) {
+        self.ctx_menu = Some(CtxMenuState::new(rel, is_dir, anchor));
+        self.ctx_focus_pending = true;
+        cx.notify();
+    }
+
+    /// Dev para captura (`--ctx-menu`): menu sobre a nota de demonstração.
+    pub fn set_initial_ctx_menu(&mut self) {
+        self.ctx_menu = Some(CtxMenuState::new("receitas.md", false, (30.0, 170.0)));
+        self.ctx_focus_pending = true;
+    }
+
+    fn close_ctx_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ctx_menu.take().is_some() {
+            self.sidebar_search_mode = false;
+            self.ensure_sidebar_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Dispara a operação do item: diálogos abrem sobre o alvo; duplicar e
+    /// favoritar resolvem na hora (serviço + toast, textos do egui).
+    fn activate_ctx_item(&mut self, item: CtxItem, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.ctx_menu.take() else {
+            return;
+        };
+        match action_for(item) {
+            CtxAction::OpenRename => {
+                self.open_dialog(DialogState::rename(&menu.rel, menu.is_dir), cx)
+            }
+            CtxAction::OpenMove => {
+                let mut dirs = Vec::new();
+                collect_dir_rels(&self.tree, &mut dirs);
+                self.open_dialog(DialogState::move_(&menu.rel, menu.is_dir, dirs), cx)
+            }
+            CtxAction::OpenTrash => {
+                self.open_dialog(DialogState::trash(&menu.rel, menu.is_dir), cx)
+            }
+            CtxAction::ToggleFavorite => {
+                self.toggle_favorite_rel(&menu.rel, cx);
+            }
+            CtxAction::Duplicate => match self.service_duplicate(&menu.rel) {
+                Ok(new_rel) => {
+                    self.refresh_tree();
+                    self.push_toast(ToastKind::Success, "Nota duplicada", Some(new_rel));
+                    self.persist_workspace(cx);
+                    self.sidebar_search_mode = false;
+                    self.ensure_sidebar_focus(window, cx);
+                    cx.notify();
+                }
+                Err(message) => {
+                    self.push_toast(ToastKind::Error, "Não foi possível duplicar", Some(message));
+                    self.sidebar_search_mode = false;
+                    self.ensure_sidebar_focus(window, cx);
+                    cx.notify();
+                }
+            },
+        }
+    }
+
+    fn on_ctx_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.ctx_menu.clone() else {
+            return;
+        };
+        let items = menu.items(self.is_favorite_rel(&menu.rel));
+        match ev.keystroke.key.as_str() {
+            "escape" => self.close_ctx_menu(window, cx),
+            "up" => {
+                if let Some(current) = &mut self.ctx_menu {
+                    current.nav.handle_key(items.len(), ListNavKey::Up, true);
+                }
+                cx.notify();
+            }
+            "down" => {
+                if let Some(current) = &mut self.ctx_menu {
+                    current.nav.handle_key(items.len(), ListNavKey::Down, true);
+                }
+                cx.notify();
+            }
+            "home" => {
+                if let Some(current) = &mut self.ctx_menu {
+                    current.nav.handle_key(items.len(), ListNavKey::Home, true);
+                }
+                cx.notify();
+            }
+            "end" => {
+                if let Some(current) = &mut self.ctx_menu {
+                    current.nav.handle_key(items.len(), ListNavKey::End, true);
+                }
+                cx.notify();
+            }
+            "enter" => {
+                if let Some((item, _, _)) = items.get(menu.nav.selected()) {
+                    let item = *item;
+                    self.activate_ctx_item(item, window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Pintura do menu (§2.3): cartão ancorado no clique (preso à janela),
+    /// backdrop fecha ao clicar fora; ↑↓+Enter pelo ListNav embutido.
+    fn ctx_menu_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let menu = self.ctx_menu.clone()?;
+        let theme = self.theme.clone();
+        let items = menu.items(self.is_favorite_rel(&menu.rel));
+        let viewport = window.viewport_size();
+        let view_w = f32::from(viewport.width);
+        let view_h = f32::from(viewport.height);
+        let menu_w = 212.0;
+        let menu_h = 12.0 + items.len() as f32 * 30.0 + 8.0;
+        let x = menu.anchor.0.clamp(6.0, (view_w - menu_w - 6.0).max(6.0));
+        let y = menu.anchor.1.clamp(6.0, (view_h - menu_h - 6.0).max(6.0));
+        let selected = menu.nav.selected();
+
+        let mut card = div()
+            .id("nexus-gpui-ctx-menu")
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(menu_w))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .p(px(6.0))
+            .rounded(px(10.0))
+            .bg(theme.card)
+            .border_1()
+            .border_color(theme.border)
+            .on_key_down(cx.listener(Self::on_ctx_key));
+        for (idx, (item, icon, label)) in items.into_iter().enumerate() {
+            if item == CtxItem::Trash && idx > 0 {
+                card = card.child(div().h(px(1.0)).bg(theme.border_soft));
+            }
+            let is_selected = idx == selected;
+            let is_trash = item == CtxItem::Trash;
+            let fg = if is_trash {
+                theme.danger
+            } else if is_selected {
+                theme.accent_text
+            } else {
+                theme.text
+            };
+            card = card.child(
+                div()
+                    .h(px(30.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .bg(if is_selected {
+                        theme.accent_soft
+                    } else {
+                        theme.card
+                    })
+                    .hover(|s| s.bg(theme.hover))
+                    .text_size(px(12.5))
+                    .text_color(fg)
+                    .child(icon.element(14.0, fg))
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, window, cx| {
+                            this.activate_ctx_item(item, window, cx)
+                        }),
+                    ),
+            );
+        }
+        if let Some(handle) = &self.ctx_focus {
+            let handle = handle.clone();
+            card = card.track_focus(&handle);
+        }
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, window, cx| {
+                        if this.ctx_menu.is_some() {
+                            this.close_ctx_menu(window, cx);
+                        }
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _ev, window, cx| {
+                        if this.ctx_menu.is_some() {
+                            this.close_ctx_menu(window, cx);
+                        }
+                    }),
+                )
+                .child(card),
+        )
     }
 
     /// Pintura do diálogo modal (§2.11): backdrop que engole cliques +
@@ -3029,6 +3339,15 @@ impl Render for WorkspaceView {
                 window.focus(&handle, cx);
             }
         }
+        if self.ctx_focus_pending {
+            self.ctx_focus_pending = false;
+            if self.ctx_menu.is_some() && self.ctx_focus.is_none() {
+                self.ctx_focus = Some(cx.focus_handle());
+            }
+            if let Some(handle) = self.ctx_focus.clone() {
+                window.focus(&handle, cx);
+            }
+        }
         self.poll_service(window, cx);
         self.prune_toasts();
         let theme = self.theme.clone();
@@ -3060,6 +3379,7 @@ impl Render for WorkspaceView {
             let is_active = !row.is_dir && active_rel.as_deref() == Some(row.rel.as_str())
                 || (tree_keyboard_active && row_idx == tree_selected);
             let rel_click = row.rel.clone();
+            let rel_ctx = row.rel.clone();
             let is_dir = row.is_dir;
             let name = row.name.clone();
             let marker = if row.is_dir {
@@ -3112,6 +3432,14 @@ impl Render for WorkspaceView {
                                 } else {
                                     this.open_rel(&rel_click, window, cx);
                                 }
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                this.tree_nav.select(row_idx);
+                                let anchor = (f32::from(ev.position.x), f32::from(ev.position.y));
+                                this.open_ctx_menu(&rel_ctx, is_dir, anchor, cx);
                             }),
                         ),
                 );
@@ -3740,6 +4068,9 @@ impl Render for WorkspaceView {
             let mut wrapper = div().relative().size_full().child(root).child(stack);
             if let Some(overlay) = self.dialog_overlay(cx) {
                 wrapper = wrapper.child(overlay);
+            }
+            if let Some(menu_overlay) = self.ctx_menu_overlay(window, cx) {
+                wrapper = wrapper.child(menu_overlay);
             }
             wrapper
         }
@@ -4684,5 +5015,62 @@ mod tests {
         ws.service.borrow_mut().trash_item("externa.md").unwrap();
         ws.refresh_tree();
         assert!(!ws_file_rels(&ws).iter().any(|r| r == "externa.md"));
+    }
+
+    // ---------- menu de contexto (§2.3) ----------
+
+    #[test]
+    fn ctx_menu_items_mirror_egui_for_file_and_dir() {
+        let file = CtxMenuState::new("pasta/nota.md", false, (0.0, 0.0));
+        let items: Vec<CtxItem> = file.items(false).iter().map(|(item, _, _)| *item).collect();
+        assert_eq!(
+            items,
+            vec![
+                CtxItem::Rename,
+                CtxItem::Duplicate,
+                CtxItem::Move,
+                CtxItem::Favorite,
+                CtxItem::Trash
+            ]
+        );
+        // Rótulo do favorito alterna com o estado.
+        assert_eq!(file.items(false)[3].2, "Favoritar");
+        assert_eq!(file.items(true)[3].2, "Remover dos favoritos");
+
+        let dir = CtxMenuState::new("pasta", true, (0.0, 0.0));
+        let items: Vec<CtxItem> = dir.items(false).iter().map(|(i, _, _)| *i).collect();
+        assert_eq!(items, vec![CtxItem::Rename, CtxItem::Trash]);
+    }
+
+    #[test]
+    fn ctx_action_mapping_is_explicit() {
+        assert_eq!(action_for(CtxItem::Rename), CtxAction::OpenRename);
+        assert_eq!(action_for(CtxItem::Duplicate), CtxAction::Duplicate);
+        assert_eq!(action_for(CtxItem::Move), CtxAction::OpenMove);
+        assert_eq!(action_for(CtxItem::Favorite), CtxAction::ToggleFavorite);
+        assert_eq!(action_for(CtxItem::Trash), CtxAction::OpenTrash);
+    }
+
+    #[test]
+    fn ctx_duplicate_goes_through_service_and_numbers() {
+        let (mut ws, dir) = seeded_ws("ctx-dup");
+        let new_rel = ws.service_duplicate("pasta/nota.md").unwrap();
+        assert_eq!(new_rel, "pasta/nota 1.md");
+        assert!(dir.join("pasta/nota 1.md").is_file());
+        ws.refresh_tree();
+        assert!(ws_file_rels(&ws).iter().any(|r| r == "pasta/nota 1.md"));
+        // Pasta não duplica (erro tipado do serviço, nada criado).
+        assert!(ws.service_duplicate("pasta").is_err());
+    }
+
+    #[test]
+    fn ctx_initial_menu_opens_on_demo_note() {
+        let (mut ws, _dir) = seeded_ws("ctx-initial");
+        ws.set_initial_ctx_menu();
+        let menu = ws.ctx_menu.as_ref().unwrap();
+        assert_eq!(menu.rel, "receitas.md");
+        assert!(!menu.is_dir);
+        assert_eq!(menu.items(false).len(), 5);
+        assert!(ws.ctx_focus_pending);
     }
 }
