@@ -331,13 +331,24 @@ fn row_bar(active: bool, theme: &Theme, height: f32) -> Div {
 }
 
 fn row_container(theme: &Theme, active: bool, focused: bool, height: f32) -> Div {
+    row_container_indented(theme, active, focused, height, 0.0)
+}
+
+fn row_container_indented(
+    theme: &Theme,
+    active: bool,
+    focused: bool,
+    height: f32,
+    indent_px: f32,
+) -> Div {
     let mut row = div()
         .h(px(height))
         .w_full()
         .flex()
         .items_center()
         .gap(px(8.0))
-        .px(px(8.0))
+        .pl(px(8.0 + indent_px.max(0.0)))
+        .pr(px(8.0))
         .rounded(px(6.0))
         .border_1()
         .border_color(if focused { theme.accent } else { transparent() });
@@ -373,6 +384,38 @@ pub fn list_row(
         })
         .child(
             row_container(theme, active, focused, height)
+                .child(row_bar(active, theme, height))
+                .child(row_texts(title, subtitle, active, theme)),
+        )
+}
+
+/// Linha de lista com id dinâmico e recuo (painéis reais: hits, tags e
+/// headings vêm de listas sem tamanho conhecido em tempo de compilação).
+/// `indent_px` espelha o recuo por nível do Outline do egui.
+#[allow(clippy::too_many_arguments)]
+pub fn list_row_dyn(
+    id: gpui::ElementId,
+    title: &str,
+    subtitle: Option<&str>,
+    active: bool,
+    focused: bool,
+    indent_px: f32,
+    theme: &Theme,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let height = if subtitle.is_some() {
+        ROW_HEIGHT_WITH_SUBTITLE
+    } else {
+        ROW_HEIGHT_SINGLE
+    };
+    div()
+        .id(id)
+        .cursor(CursorStyle::PointingHand)
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            on_click(ev, window, cx)
+        })
+        .child(
+            row_container_indented(theme, active, focused, height, indent_px)
                 .child(row_bar(active, theme, height))
                 .child(row_texts(title, subtitle, active, theme)),
         )

@@ -3,7 +3,7 @@
 //! F2: spike do editor. F3: casca P0 mínima (Welcome + workspace com
 //! sidebar/abas/estado, modo leitura).
 //!
-//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets]`
+//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=search|tags|outline|connections] [--search=<query>]`
 //! - Sem caminho, abre o Welcome (ou a demo, com `--bench`).
 //! - Caminho para pasta abre o vault; para arquivo `.md`, o vault da pasta
 //!   pai com a nota aberta em aba (igual ao `nexus <vault>` do egui).
@@ -22,6 +22,7 @@ mod editor;
 mod icons;
 #[allow(dead_code)]
 mod list_nav;
+mod panels;
 mod shell;
 mod theme;
 #[allow(dead_code)]
@@ -69,6 +70,9 @@ struct Cli {
     shot: Option<PathBuf>,
     read: bool,
     demo_widgets: bool,
+    panels: bool,
+    panel_kind: Option<panels::PanelKind>,
+    search_seed: Option<String>,
 }
 
 fn parse_cli() -> Cli {
@@ -79,6 +83,9 @@ fn parse_cli() -> Cli {
     let mut shot: Option<PathBuf> = None;
     let mut read = false;
     let mut demo_widgets = false;
+    let mut panels_flag = false;
+    let mut panel_kind: Option<panels::PanelKind> = None;
+    let mut search_seed: Option<String> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -90,6 +97,15 @@ fn parse_cli() -> Cli {
             // com dados locais sobre o vault de demonstração. Não é tela
             // de produto — serve para captura --shot pelos testes/QA.
             demo_widgets = true;
+        } else if arg == "--panels" {
+            // F4 fatia 4a: painéis reais sobre o índice do serviço. Sem
+            // caminho, abre o vault determinístico de demonstração dos
+            // painéis (receitas.md ativa) — smoke via --shot.
+            panels_flag = true;
+        } else if let Some(v) = arg.strip_prefix("--panel=") {
+            panel_kind = panels::PanelKind::from_name(v);
+        } else if let Some(v) = arg.strip_prefix("--search=") {
+            search_seed = Some(v.to_string());
         } else if arg == "--read" {
             read = true;
         } else if arg == "--shot" {
@@ -116,6 +132,9 @@ fn parse_cli() -> Cli {
         shot,
         read,
         demo_widgets,
+        panels: panels_flag,
+        panel_kind,
+        search_seed,
     }
 }
 
@@ -146,8 +165,12 @@ fn main() {
                 None
             }
         },
-        None if args.bench || args.demo_widgets => {
-            let file = shell::demo_vault_dir().join("demonstracao.md");
+        None if args.bench || args.demo_widgets || args.panels => {
+            let file = if args.panels && !args.bench && !args.demo_widgets {
+                shell::panels_demo_vault_dir().join("receitas.md")
+            } else {
+                shell::demo_vault_dir().join("demonstracao.md")
+            };
             match shell::make_workspace_for_path(&file, theme.clone(), metrics_enabled) {
                 Ok(done) => Some(done),
                 Err(e) => {
@@ -165,6 +188,16 @@ fn main() {
         Some((mut ws_view, pending)) => {
             if args.demo_widgets {
                 ws_view.set_demo_widgets(true);
+            }
+            if args.panels {
+                ws_view.set_panels_enabled(true);
+                ws_view.set_panel_shot_focus(true);
+                if let Some(kind) = args.panel_kind {
+                    ws_view.set_initial_panel(kind);
+                }
+                if let Some(query) = &args.search_seed {
+                    ws_view.set_search_seed(query);
+                }
             }
             let title = ws_view.vault_name().to_string();
             (Some(ws_view), pending, title)

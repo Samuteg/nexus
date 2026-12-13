@@ -281,6 +281,29 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Salta o cursor (e a rolagem) para o início da linha `line`
+    /// (zero-based) — é o clique do Outline (§2.4). A conversão
+    /// linha→byte é do frontend (contrato §3.8.4): usa o `LineIndex`
+    /// mantido incrementalmente, com o fim do texto para linha além do fim.
+    /// Funciona também em modo leitura (não é edição: só move a vista).
+    pub fn go_to_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let byte = self
+            .layout
+            .borrow()
+            .lines
+            .starts
+            .get(line)
+            .copied()
+            .unwrap_or_else(|| crate::panels::byte_offset_of_line(&self.text, line));
+        self.buffer.set_cursor(&self.text, byte);
+        self.buffer.marked = None;
+        self.completion = None;
+        self.goal_x = None;
+        self.ensure_cursor_visible(window.text_system());
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
     pub fn save_state_label(&self) -> String {
         match &self.save_state {
             SaveState::Saving => "Saving".to_string(),
