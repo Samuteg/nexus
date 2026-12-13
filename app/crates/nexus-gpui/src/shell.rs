@@ -15,10 +15,14 @@ use crate::panels::{
     PanelKind, PanelStatus, PanelsState, TASKS_EMPTY_ALL, TASKS_EMPTY_FILTER,
 };
 use crate::theme::{Theme, FONT_SANS};
+use crate::tree_drag::{
+    drop_validity, DragPhase, DragTarget, DropDecision, DropValidity, TreeDragPayload,
+    TreeDragState,
+};
 use crate::widgets;
 use gpui::prelude::*;
 use gpui::{
-    div, px, App, Context, CursorStyle, ElementId, Entity, FocusHandle, Focusable,
+    div, px, App, Context, CursorStyle, DragMoveEvent, ElementId, Entity, FocusHandle, Focusable,
     InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render,
     ScrollHandle, StatefulInteractiveElement, Window,
 };
@@ -28,6 +32,7 @@ use nexus_service::service::{EditorService, ServiceError};
 use nexus_service::workspace_service::load_settings;
 use nexus_storage::settings::WorkspaceState;
 use nexus_storage::vault::{TreeNode, Vault};
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -84,6 +89,13 @@ pub fn panels_demo_vault_dir() -> PathBuf {
     let _ = std::fs::write(
         dir.join("trilha.md"),
         "# Trilha\n\nTrilha na serra.\n\n#viagem\n\n- [ ] levar água !p3 @2999-01-01\n",
+    );
+    // Pasta da demonstração de DnD (alvo válido do --drag-demo); sem tarefas
+    // para não mudar as contagens das capturas dos painéis.
+    let _ = std::fs::create_dir_all(dir.join("mercado"));
+    let _ = std::fs::write(
+        dir.join("mercado/lista.md"),
+        "# Lista de compras\n\nCafé e açúcar.\n",
     );
     dir
 }
@@ -464,6 +476,9 @@ pub struct WorkspaceView {
     sidebar_search_mode: bool,
     sidebar_focus: Option<FocusHandle>,
     tree_nav: ListNav,
+    /// DnD da árvore (§2.3): máquina pura em `tree_drag.rs`; o gesto GPUI
+    /// (drag nativo) só alimenta `begin`/`hover`/`drop`/`cancel` dela.
+    tree_drag: TreeDragState,
     // Diálogo modal (§2.11, fatia 6): estado puro em `dialog.rs`, pintura e
     // listeners aqui. O foco é pedido na abertura (pending) e entregue no
     // próximo render, quando o cartão já está rastreado.
@@ -557,6 +572,38 @@ fn filter_tree_rows(rows: &[TreeRow], query: &str) -> Vec<TreeRow> {
         .filter(|row| keep.contains(&row.rel))
         .cloned()
         .collect()
+}
+
+/// Fantasma que segue o cursor durante o DnD da árvore (§2.3): o GPUI pede
+/// uma `View` para renderizar a carga arrastada; aqui é só nome + ícone.
+struct TreeDragGhost {
+    label: String,
+    is_dir: bool,
+    theme: Theme,
+}
+
+impl Render for TreeDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let icon = if self.is_dir {
+            Icon::Folder
+        } else {
+            Icon::File
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(self.theme.accent)
+            .bg(self.theme.accent_soft)
+            .text_size(px(12.0))
+            .text_color(self.theme.strong)
+            .child(icon.element(13.0, self.theme.accent_text))
+            .child(self.label.clone())
+    }
 }
 
 // ---------------------------------------------------------- menu de contexto
@@ -721,6 +768,7 @@ impl WorkspaceView {
             sidebar_search_mode: false,
             sidebar_focus: None,
             tree_nav: ListNav::new(),
+            tree_drag: TreeDragState::new(),
             dialog: None,
             dialog_focus: None,
             dialog_focus_pending: false,
@@ -851,6 +899,43 @@ impl WorkspaceView {
             self.pending_remaps.push((rel.to_string(), new_rel.clone()));
         }
         Ok(new_rel)
+    }
+
+    /// Soltura do DnD da árvore (§2.3): a máquina decide (`tree_drag.rs`) e
+    /// destino válido vira `service_move` — o MESMO caminho do diálogo de
+    /// mover da fatia 6 (remap registrado, `VaultChanged` reaponta as abas
+    /// na drenagem seguinte). Erro do serviço vira toast; inválido/cancelado
+    /// não chama o serviço. O destino aparece expandido na árvore.
+    fn apply_tree_drop(
+        &mut self,
+        payload: &TreeDragPayload,
+        destination: &str,
+        dest_is_dir: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // A origem autoritativa é a carga do GPUI: `begin` é idempotente no
+        // meio do gesto e não ressuscita um arraste cancelado (Esc).
+        self.tree_drag.begin(payload.clone());
+        let target = DragTarget {
+            rel: destination.to_string(),
+            is_dir: dest_is_dir,
+        };
+        if let DropDecision::Move { rel, destination } = self.tree_drag.drop(&target) {
+            match self.service_move(&rel, &destination) {
+                Ok(new_rel) => {
+                    if !destination.is_empty() {
+                        self.collapsed.remove(&destination);
+                    }
+                    if new_rel != rel {
+                        self.persist_workspace(cx);
+                    }
+                }
+                Err(message) => {
+                    self.push_toast(ToastKind::Error, "Não consegui mover", Some(message));
+                }
+            }
+        }
+        cx.notify();
     }
 
     #[allow(dead_code)] // consumido pelos diálogos da fatia seguinte (§2.11)
@@ -1069,6 +1154,15 @@ impl WorkspaceView {
     /// recolhem/expandem pasta e Esc devolve o foco ao editor.
     fn on_sidebar_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
+        // Esc cancela o DnD em curso antes de qualquer outro papel da tecla
+        // (limpar busca/fechar): para o gesto do GPUI e marca a máquina —
+        // soltar o mouse depois não move nada.
+        if key == "escape" && self.tree_drag.phase() == DragPhase::Dragging {
+            self.tree_drag.cancel();
+            cx.stop_active_drag(window);
+            cx.notify();
+            return;
+        }
         let rows = self.filtered_tree_rows();
         let n = rows.len();
         if self.sidebar_search_mode {
@@ -2182,6 +2276,18 @@ impl WorkspaceView {
     /// o painel de Tarefas já com o filtro de prioridade aplicado.
     pub fn set_tasks_priority(&mut self, priority: TaskPriorityFilter) {
         self.panels.set_task_priority(priority);
+    }
+
+    /// Semente dev das capturas (DnD): `--drag-demo` abre a árvore já com um
+    /// arraste em curso (viagem.md) sobre o alvo válido `mercado`, para a
+    /// captura mostrar o destaque sem gesto físico.
+    pub fn set_initial_tree_drag(&mut self) {
+        self.tree_drag.begin(TreeDragPayload {
+            rel: "viagem.md".to_string(),
+            name: "viagem".to_string(),
+            is_dir: false,
+        });
+        self.tree_drag.hover(DragTarget::folder("mercado"));
     }
 
     /// Semente dev (capturas `--panels`): favorito + recentes locais sobre
@@ -3656,8 +3762,21 @@ impl Render for WorkspaceView {
                 || (tree_keyboard_active && row_idx == tree_selected);
             let rel_click = row.rel.clone();
             let rel_ctx = row.rel.clone();
+            let rel_hover = row.rel.clone();
+            let rel_dest = row.rel.clone();
+            let rel_drop = row.rel.clone();
             let is_dir = row.is_dir;
             let name = row.name.clone();
+            // DnD (§2.3): alvo válido sob o cursor ganha destaque (a máquina
+            // já calculou a validade no hover; inválido nunca destaca).
+            let drop_highlight = self.tree_drag.hover_valid_destination() == Some(row.rel.as_str());
+            // A linha de origem fica apagada durante o arraste (o fantasma
+            // que segue o cursor é a cópia visível do item).
+            let is_drag_source = self.tree_drag.is_dragging()
+                && self
+                    .tree_drag
+                    .source()
+                    .is_some_and(|source| source.rel == row.rel);
             let marker = if row.is_dir {
                 let icon = if self.collapsed.contains(&row.rel) {
                     Icon::ChevronRight
@@ -3680,45 +3799,125 @@ impl Render for WorkspaceView {
                 .gap(px(4.0))
                 .pr(px(4.0))
                 .rounded(px(4.0))
-                .bg(if is_active {
+                .border_1()
+                .border_color(if drop_highlight {
+                    theme.accent
+                } else {
+                    gpui::Rgba {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }
+                    .into()
+                })
+                .bg(if is_active || drop_highlight {
                     theme.accent_soft
                 } else {
                     theme.panel
                 })
                 .hover(|this| this.bg(theme.hover))
-                .text_size(px(13.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .pl(px(8.0 + row.depth as f32 * 14.0))
-                        .child(marker)
-                        .child(div().child(name))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _ev, window, cx| {
-                                this.tree_nav.select(row_idx);
-                                this.sidebar_search_mode = false;
-                                this.ensure_sidebar_focus(window, cx);
-                                if is_dir {
-                                    this.toggle_dir(&rel_click, cx);
-                                } else {
-                                    this.open_rel(&rel_click, window, cx);
-                                }
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                                this.tree_nav.select(row_idx);
-                                let anchor = (f32::from(ev.position.x), f32::from(ev.position.y));
-                                this.open_ctx_menu(&rel_ctx, is_dir, anchor, cx);
-                            }),
-                        ),
-                );
+                .text_size(px(13.0));
+            if is_drag_source {
+                row_div = row_div.text_color(theme.faint);
+            }
+            // DnD da árvore: o mouse-down só foca/seleciona (e limpa um
+            // cancelamento anterior); ativar virou `on_click` para o arraste
+            // do GPUI poder cancelar o clique ao passar do limiar. Carga,
+            // fantasma, hover (máquina) e, nas pastas, can_drop/on_drop.
+            let ghost_theme = theme.clone();
+            let drag_payload = TreeDragPayload {
+                rel: row.rel.clone(),
+                name: name.clone(),
+                is_dir,
+            };
+            let mut inner_div = div()
+                .id(ElementId::Name(format!("tree-row-{row_idx}").into()))
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .pl(px(8.0 + row.depth as f32 * 14.0))
+                .child(marker)
+                .child(div().child(name))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, window, cx| {
+                        this.tree_nav.select(row_idx);
+                        this.sidebar_search_mode = false;
+                        this.tree_drag.reset_if_cancelled();
+                        this.ensure_sidebar_focus(window, cx);
+                        cx.notify();
+                    }),
+                )
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    this.tree_nav.select(row_idx);
+                    this.sidebar_search_mode = false;
+                    this.ensure_sidebar_focus(window, cx);
+                    if is_dir {
+                        this.toggle_dir(&rel_click, cx);
+                    } else {
+                        this.open_rel(&rel_click, window, cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                        this.tree_nav.select(row_idx);
+                        let anchor = (f32::from(ev.position.x), f32::from(ev.position.y));
+                        this.open_ctx_menu(&rel_ctx, is_dir, anchor, cx);
+                    }),
+                )
+                .on_drag(
+                    drag_payload,
+                    move |payload: &TreeDragPayload, _offset, _window, cx| {
+                        let label = payload.name.clone();
+                        let payload_is_dir = payload.is_dir;
+                        let ghost_theme = ghost_theme.clone();
+                        cx.new(|_| TreeDragGhost {
+                            label,
+                            is_dir: payload_is_dir,
+                            theme: ghost_theme,
+                        })
+                    },
+                )
+                .on_drag_move(cx.listener(
+                    move |this, ev: &DragMoveEvent<TreeDragPayload>, _window, cx| {
+                        this.tree_drag.begin(ev.drag(cx).clone());
+                        let pos = ev.event.position;
+                        let bounds = ev.bounds;
+                        let inside = pos.x >= bounds.origin.x
+                            && pos.x < bounds.origin.x + bounds.size.width
+                            && pos.y >= bounds.origin.y
+                            && pos.y < bounds.origin.y + bounds.size.height;
+                        if inside {
+                            this.tree_drag.hover(DragTarget {
+                                rel: rel_hover.clone(),
+                                is_dir,
+                            });
+                        }
+                        cx.notify();
+                    },
+                ));
+            if is_dir {
+                inner_div = inner_div
+                    .can_drop(move |dragged: &dyn Any, _window, _cx| {
+                        dragged
+                            .downcast_ref::<TreeDragPayload>()
+                            .map(|payload| {
+                                drop_validity(payload, &DragTarget::folder(rel_dest.clone()))
+                                    == DropValidity::Valid
+                            })
+                            .unwrap_or(false)
+                    })
+                    .on_drop(
+                        cx.listener(move |this, payload: &TreeDragPayload, _window, cx| {
+                            this.apply_tree_drop(payload, &rel_drop, true, cx);
+                        }),
+                    );
+            }
+            row_div = row_div.child(inner_div);
             if !is_dir {
                 // Estrela da árvore (§2.4): favorita/desfavorita na hora.
                 let is_fav = self.is_favorite_rel(&row.rel);
@@ -3744,6 +3943,66 @@ impl Render for WorkspaceView {
                 );
             }
             tree_div = tree_div.child(row_div);
+        }
+        // DnD (§2.3): faixa de destino da raiz ao fim da árvore (como no
+        // egui, só aparece com um arraste em curso). Destino válido só
+        // quando o item não está já na raiz (regra da máquina).
+        if self.tree_drag.is_dragging() {
+            let root_highlight = self.tree_drag.hover_valid_destination() == Some("");
+            let strip = div()
+                .id(ElementId::Name("tree-root-drop".into()))
+                .h(px(28.0))
+                .mx(px(6.0))
+                .mb(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if root_highlight {
+                    theme.accent
+                } else {
+                    theme.border_soft
+                })
+                .bg(if root_highlight {
+                    theme.accent_soft
+                } else {
+                    theme.panel
+                })
+                .text_size(px(12.0))
+                .text_color(if root_highlight {
+                    theme.accent_text
+                } else {
+                    theme.muted
+                })
+                .child("Mover para a raiz do vault")
+                .can_drop(|dragged: &dyn Any, _window, _cx| {
+                    dragged
+                        .downcast_ref::<TreeDragPayload>()
+                        .map(|payload| {
+                            drop_validity(payload, &DragTarget::root()) == DropValidity::Valid
+                        })
+                        .unwrap_or(false)
+                })
+                .on_drag_move(cx.listener(
+                    |this, ev: &DragMoveEvent<TreeDragPayload>, _window, cx| {
+                        this.tree_drag.begin(ev.drag(cx).clone());
+                        let pos = ev.event.position;
+                        let bounds = ev.bounds;
+                        let inside = pos.x >= bounds.origin.x
+                            && pos.x < bounds.origin.x + bounds.size.width
+                            && pos.y >= bounds.origin.y
+                            && pos.y < bounds.origin.y + bounds.size.height;
+                        if inside {
+                            this.tree_drag.hover(DragTarget::root());
+                        }
+                        cx.notify();
+                    },
+                ))
+                .on_drop(cx.listener(|this, payload: &TreeDragPayload, _window, cx| {
+                    this.apply_tree_drop(payload, "", true, cx);
+                }));
+            tree_div = tree_div.child(strip);
         }
         if filtered_len == 0 {
             if !self.sidebar_query.trim().is_empty() {
@@ -5325,6 +5584,66 @@ mod tests {
         assert_eq!(action_for(CtxItem::Move), CtxAction::OpenMove);
         assert_eq!(action_for(CtxItem::Favorite), CtxAction::ToggleFavorite);
         assert_eq!(action_for(CtxItem::Trash), CtxAction::OpenTrash);
+    }
+
+    #[test]
+    fn tree_drop_decision_moves_through_service_and_numbers_collision() {
+        let (mut ws, dir) = seeded_ws("dnd-drop");
+        // Colisão no destino: já existe pasta/receitas.md no disco.
+        std::fs::write(dir.join("pasta/receitas.md"), "# Outra\n").unwrap();
+
+        // A máquina decide (begin/hover/drop) e a casca executa pelo MESMO
+        // wrapper do diálogo de mover — colisão numerada pelo serviço.
+        let payload = TreeDragPayload {
+            rel: "receitas.md".to_string(),
+            name: "receitas".to_string(),
+            is_dir: false,
+        };
+        ws.tree_drag.begin(payload.clone());
+        assert_eq!(
+            ws.tree_drag.hover(DragTarget::folder("pasta")),
+            Some(DropValidity::Valid)
+        );
+        let decision = ws.tree_drag.drop(&DragTarget::folder("pasta"));
+        let DropDecision::Move { rel, destination } = decision else {
+            panic!("drop válido deve virar Move, foi {decision:?}");
+        };
+        let new_rel = ws.service_move(&rel, &destination).unwrap();
+        assert_eq!(new_rel, "pasta/receitas 1.md", "serviço numera a colisão");
+        assert!(dir.join("pasta/receitas 1.md").is_file());
+        assert!(dir.join("pasta/receitas.md").is_file(), "original intacto");
+        assert!(!dir.join("receitas.md").exists());
+        // O remap registrado é o que o VaultChanged usa para reapontar abas.
+        assert!(ws
+            .pending_remaps
+            .iter()
+            .any(|(old, new)| old == "receitas.md" && new == "pasta/receitas 1.md"));
+
+        // Soltar de novo (sem arraste) não chama o serviço.
+        let again = ws.tree_drag.drop(&DragTarget::folder("pasta"));
+        assert_eq!(
+            again,
+            DropDecision::Ignore(crate::tree_drag::IgnoreReason::NotDragging)
+        );
+    }
+
+    #[test]
+    fn tree_drop_to_root_moves_back_through_service() {
+        let (mut ws, dir) = seeded_ws("dnd-root");
+        let payload = TreeDragPayload {
+            rel: "pasta/nota.md".to_string(),
+            name: "nota".to_string(),
+            is_dir: false,
+        };
+        ws.tree_drag.begin(payload);
+        let decision = ws.tree_drag.drop(&DragTarget::root());
+        let DropDecision::Move { rel, destination } = decision else {
+            panic!("drop na raiz deve virar Move, foi {decision:?}");
+        };
+        assert_eq!(destination, "");
+        assert_eq!(ws.service_move(&rel, &destination).unwrap(), "nota.md");
+        assert!(dir.join("nota.md").is_file());
+        assert!(!dir.join("pasta/nota.md").exists());
     }
 
     #[test]

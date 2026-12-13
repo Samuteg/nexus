@@ -43,13 +43,6 @@ impl DragTarget {
             is_dir: true,
         }
     }
-
-    pub fn note(rel: impl Into<String>) -> Self {
-        Self {
-            rel: rel.into(),
-            is_dir: false,
-        }
-    }
 }
 
 /// Por que um destino não aceita o drop.
@@ -156,6 +149,12 @@ impl TreeDragState {
     /// gesto novo apareceu). Chamar de novo com a mesma origem no meio do
     /// gesto é idempotente (o `on_drag_move` da casca dispara sem parar).
     pub fn begin(&mut self, payload: TreeDragPayload) {
+        // Cancelado fica cancelado até o drop ou o próximo mouse-down
+        // (`reset_if_cancelled`): sem isto, o `on_drag_move` seguinte ao Esc
+        // ressuscitaria o arraste que o usuário acabou de cancelar.
+        if self.phase == DragPhase::Cancelled {
+            return;
+        }
         let same = self
             .source
             .as_ref()
@@ -195,11 +194,6 @@ impl TreeDragState {
         let validity = drop_validity(source, &target);
         self.hover = Some((target, validity));
         Some(validity)
-    }
-
-    /// O cursor saiu de todo alvo sobre o qual pairava.
-    pub fn clear_hover(&mut self) {
-        self.hover = None;
     }
 
     /// Destino válido sob o cursor agora (a pintura destaca só ele).
@@ -249,6 +243,13 @@ impl TreeDragState {
 mod tests {
     use super::*;
 
+    fn note_target(rel: &str) -> DragTarget {
+        DragTarget {
+            rel: rel.to_string(),
+            is_dir: false,
+        }
+    }
+
     fn file(rel: &str) -> TreeDragPayload {
         TreeDragPayload {
             rel: rel.to_string(),
@@ -297,13 +298,13 @@ mod tests {
     fn invalid_destination_is_a_file() {
         let source = file("nota.md");
         assert_eq!(
-            drop_validity(&source, &DragTarget::note("outra.md")),
+            drop_validity(&source, &note_target("outra.md")),
             DropValidity::NotDirectory
         );
         // Pasta sobre arquivo dentro dela também é NotDirectory (não paira).
         let source_dir = dir("pasta");
         assert_eq!(
-            drop_validity(&source_dir, &DragTarget::note("pasta/nota.md")),
+            drop_validity(&source_dir, &note_target("pasta/nota.md")),
             DropValidity::NotDirectory
         );
     }
@@ -311,7 +312,7 @@ mod tests {
     #[test]
     fn invalid_destination_is_the_item_itself() {
         assert_eq!(
-            drop_validity(&file("nota.md"), &DragTarget::note("nota.md")),
+            drop_validity(&file("nota.md"), &note_target("nota.md")),
             DropValidity::SelfTarget
         );
         assert_eq!(
@@ -375,7 +376,7 @@ mod tests {
 
         // Hover inválido não destaca; hover válido destaca o destino.
         assert_eq!(
-            state.hover(DragTarget::note("outra.md")),
+            state.hover(note_target("outra.md")),
             Some(DropValidity::NotDirectory)
         );
         assert_eq!(state.hover_valid_destination(), None);
@@ -425,7 +426,7 @@ mod tests {
 
         state.begin(file("nota.md"));
         assert_eq!(
-            state.drop(&DragTarget::note("outra.md")),
+            state.drop(&note_target("outra.md")),
             DropDecision::Ignore(IgnoreReason::Invalid(DropValidity::NotDirectory))
         );
     }
@@ -472,6 +473,9 @@ mod tests {
         assert_eq!(state.hover_valid_destination(), Some("pasta"));
 
         state.cancel();
+        // O próximo movimento do mesmo gesto não ressuscita o cancelado.
+        state.begin(file("nota.md"));
+        assert_eq!(state.phase(), DragPhase::Cancelled);
         // Um gesto novo (mouse-down seguinte) limpa o cancelamento.
         state.reset_if_cancelled();
         assert_eq!(state.phase(), DragPhase::Idle);

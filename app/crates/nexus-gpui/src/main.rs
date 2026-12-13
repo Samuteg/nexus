@@ -26,7 +26,6 @@ mod list_nav;
 mod panels;
 mod shell;
 mod theme;
-#[allow(dead_code)] // a casca consome a partir do próximo commit da fatia
 mod tree_drag;
 #[allow(dead_code)]
 mod widgets;
@@ -81,6 +80,7 @@ struct Cli {
     tasks_show_done: bool,
     tasks_project_seed: Option<String>,
     tasks_priority_seed: Option<String>,
+    drag_demo: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -99,6 +99,7 @@ fn parse_cli() -> Cli {
     let mut tasks_show_done = false;
     let mut tasks_project_seed: Option<String> = None;
     let mut tasks_priority_seed: Option<String> = None;
+    let mut drag_demo = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -129,6 +130,10 @@ fn parse_cli() -> Cli {
         } else if let Some(v) = arg.strip_prefix("--tasks-priority=") {
             // Dev/smoke (fatia 7): filtro de prioridade já aplicado na captura.
             tasks_priority_seed = Some(v.to_string());
+        } else if arg == "--drag-demo" {
+            // Dev/smoke (DnD §2.3): árvore já com arraste em curso sobre alvo
+            // válido, para a captura --shot mostrar o destaque sem gesto.
+            drag_demo = true;
         } else if let Some(v) = arg.strip_prefix("--dialog=") {
             // Dev/smoke (F4 fatia 6): abre um diálogo sobre o vault demo
             // para captura --shot (new-note|new-folder|rename|trash|move).
@@ -170,6 +175,7 @@ fn parse_cli() -> Cli {
         tasks_show_done,
         tasks_project_seed,
         tasks_priority_seed,
+        drag_demo,
     }
 }
 
@@ -240,6 +246,9 @@ fn main() {
                 }
                 if let Some(project) = &args.tasks_project_seed {
                     ws_view.set_tasks_project(Some(project.clone()));
+                }
+                if args.drag_demo {
+                    ws_view.set_initial_tree_drag();
                 }
                 if let Some(raw) = &args.tasks_priority_seed {
                     let priority = match raw.as_str() {
