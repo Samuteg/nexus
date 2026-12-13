@@ -15,6 +15,7 @@
 //! - Métricas de frame/edição em stderr com `NEXUS_GPUI_METRICS=1` (ou `--bench`).
 
 mod editor;
+mod list_nav;
 mod shell;
 mod theme;
 
@@ -162,6 +163,7 @@ fn main() {
             eprintln!("nexus-gpui: seguindo com fontes do sistema");
         }
         let mut bindings: Vec<KeyBinding> = editor::key_bindings();
+        bindings.extend(list_nav::key_bindings());
         bindings.push(KeyBinding::new("ctrl-q", QuitBinding, None));
         cx.bind_keys(bindings);
         cx.on_action(|_: &QuitBinding, cx: &mut App| cx.quit());
