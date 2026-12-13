@@ -26,6 +26,8 @@ mod list_nav;
 mod panels;
 mod shell;
 mod theme;
+#[allow(dead_code)] // a casca consome a partir do próximo commit da fatia
+mod tree_drag;
 #[allow(dead_code)]
 mod widgets;
 
