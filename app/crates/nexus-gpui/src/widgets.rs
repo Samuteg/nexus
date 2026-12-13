@@ -533,6 +533,144 @@ pub fn list_row_trailing_dyn(
         )
 }
 
+/// Botão fantasma com id dinâmico (opções de filtro de Tarefas, cujo texto
+/// vem do vault — projetos — e não cabe em `&'static str`).
+pub fn ghost_button_dyn(
+    id: gpui::ElementId,
+    label: impl Into<gpui::SharedString>,
+    theme: &Theme,
+    active: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (bg, fg, border) = button_colors(ButtonKind::Ghost, theme, active, true);
+    let hover_bg = if active {
+        theme.accent_soft
+    } else {
+        theme.hover
+    };
+    div()
+        .id(id)
+        .h(px(32.0))
+        .px(px(12.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |s| s.bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            on_click(ev, window, cx)
+        })
+        .child(label.into())
+}
+
+// --------------------------------------------------------------- task rows
+
+/// Cores (título, subtítulo) da linha de tarefa, como no egui: vencida
+/// aberta em perigo, concluída apagada, resto normal.
+pub fn task_text_colors(done: bool, overdue: bool, theme: &Theme) -> (Hsla, Hsla) {
+    let title = if done {
+        theme.faint
+    } else if overdue {
+        theme.danger
+    } else {
+        theme.text
+    };
+    let subtitle = if overdue { theme.danger } else { theme.faint };
+    (title, subtitle)
+}
+
+/// Linha do painel de Tarefas (§2.4): checkbox clicável (conclui/reabre) e o
+/// resto da linha clicável (abre a nota já na linha). Os dois alvos são
+/// irmãos, nunca o mesmo — clicar no checkbox não abre o editor por trás.
+#[allow(clippy::too_many_arguments)]
+pub fn task_row_dyn(
+    id: gpui::ElementId,
+    text: &str,
+    subtitle: &str,
+    done: bool,
+    overdue: bool,
+    focused: bool,
+    theme: &Theme,
+    on_click_row: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    on_click_check: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let height = ROW_HEIGHT_WITH_SUBTITLE;
+    let (title_color, subtitle_color) = task_text_colors(done, overdue, theme);
+    let display_text = if text.is_empty() {
+        "(vazia)".to_string()
+    } else {
+        text.to_string()
+    };
+    let texts = div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(title_color)
+                .child(display_text),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(subtitle_color)
+                .child(subtitle.to_string()),
+        );
+    let mut checkbox = div()
+        .size(px(16.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(if done { theme.accent } else { theme.border })
+        .bg(if done { theme.accent } else { transparent() })
+        .flex()
+        .items_center()
+        .justify_center();
+    if done {
+        checkbox = checkbox.child(Icon::Check.element(11.0, theme.on_accent));
+    }
+    div()
+        .id(id)
+        .w_full()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .size(px(30.0))
+                .flex_shrink(0.0)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    on_click_check(ev, window, cx)
+                })
+                .child(checkbox),
+        )
+        .child(
+            div()
+                .flex_1()
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    on_click_row(ev, window, cx)
+                })
+                .child(
+                    row_container(theme, false, focused, height)
+                        .child(row_bar(false, theme, height))
+                        .child(texts),
+                ),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,6 +688,25 @@ mod tests {
     fn row_heights_match_the_egui_list_rows() {
         assert_eq!(ROW_HEIGHT_WITH_SUBTITLE, 48.0);
         assert_eq!(ROW_HEIGHT_SINGLE, 32.0);
+    }
+
+    #[test]
+    fn task_row_colors_mirror_done_and_overdue() {
+        let theme = Theme::dark();
+        let (title, sub) = task_text_colors(false, false, &theme);
+        assert_eq!(title, theme.text);
+        assert_eq!(sub, theme.faint);
+
+        let (title, sub) = task_text_colors(false, true, &theme);
+        assert_eq!(title, theme.danger, "vencida aberta em perigo");
+        assert_eq!(sub, theme.danger);
+
+        let (title, sub) = task_text_colors(true, true, &theme);
+        assert_eq!(
+            title, theme.faint,
+            "concluída apagada mesmo com prazo velho"
+        );
+        assert_eq!(sub, theme.danger, "subtítulo segue a regra do egui");
     }
 
     #[test]

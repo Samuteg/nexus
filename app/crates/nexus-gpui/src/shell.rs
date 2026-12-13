@@ -11,7 +11,8 @@ use crate::list_nav::{
     LIST_KEY_CONTEXT,
 };
 use crate::panels::{
-    one_line_truncate, tag_count_label, truncate_heading, PanelKind, PanelStatus, PanelsState,
+    one_line_truncate, tag_count_label, task_is_overdue, task_secondary, truncate_heading,
+    PanelKind, PanelStatus, PanelsState, TASKS_EMPTY_ALL, TASKS_EMPTY_FILTER,
 };
 use crate::theme::{Theme, FONT_SANS};
 use crate::widgets;
@@ -22,6 +23,7 @@ use gpui::{
     ScrollHandle, StatefulInteractiveElement, Window,
 };
 use nexus_service::events::ServiceEvent;
+use nexus_service::index_service::{TaskDueFilter, TaskPriorityFilter};
 use nexus_service::service::{EditorService, ServiceError};
 use nexus_service::workspace_service::load_settings;
 use nexus_storage::settings::WorkspaceState;
@@ -2107,6 +2109,37 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Concluir/reabrir tarefa pelo painel de Tarefas (espelho de
+    /// `toggle_task_any` do egui): com a nota aberta em aba, edita o texto
+    /// vivo da aba e salva já pelo serviço (fluxo do checkbox F-07); sem
+    /// aba, lê-alterna-salva pelo serviço. Sem escrita direta no arquivo
+    /// em nenhum caminho. Erro vira mensagem no painel + toast.
+    fn toggle_task_any(&mut self, rel: &str, line: usize, cx: &mut Context<Self>) {
+        let result = if let Some(tab) = self.tabs.iter().find(|t| t.rel == rel) {
+            let view = tab.view.clone();
+            view.update(cx, |view, cx| view.toggle_task_line(line, cx))
+        } else {
+            crate::panels::toggle_task_in_service(&mut self.service.borrow_mut(), rel, line)
+        };
+        match result {
+            Ok(()) => {
+                self.panels.message.clear();
+            }
+            Err(message) => {
+                self.panels.message = message.clone();
+                self.push_toast(
+                    ToastKind::Error,
+                    "Não consegui concluir a tarefa",
+                    Some(message),
+                );
+            }
+        }
+        // O save do serviço bumpa a revisão (a lista recarrega sozinha); em
+        // erro também vale ressincronizar — nada de linha fantasma.
+        self.panels.invalidate();
+        cx.notify();
+    }
+
     pub fn is_favorite_rel(&self, rel: &str) -> bool {
         self.panels.is_favorite(rel)
     }
@@ -2221,6 +2254,15 @@ impl WorkspaceView {
                     if line > 0 {
                         self.jump_to_line(line, window, cx);
                     }
+                }
+            }
+            // Tarefas: Enter conclui/reabre (ativação do egui); abrir a nota
+            // na linha é o clique na linha, não no checkbox.
+            PanelKind::Tasks => {
+                if let Some(task) = self.panels.selected_task() {
+                    let rel = task.rel.clone();
+                    let line = task.line;
+                    self.toggle_task_any(&rel, line, cx);
                 }
             }
         }
@@ -2587,7 +2629,7 @@ impl WorkspaceView {
             )
     }
 
-    /// Painel direito real (F4): seletor dos seis painéis + o conteúdo do
+    /// Painel direito real (F4): seletor dos sete painéis + o conteúdo do
     /// painel ativo sobre o índice/workspace reais do serviço.
     fn right_panel(
         &mut self,
@@ -2620,6 +2662,7 @@ impl WorkspaceView {
                         PanelKind::Connections => "panel-sel-connections",
                         PanelKind::Favorites => "panel-sel-favorites",
                         PanelKind::Today => "panel-sel-today",
+                        PanelKind::Tasks => "panel-sel-tasks",
                     },
                     kind.label(),
                     &theme,
@@ -2639,6 +2682,7 @@ impl WorkspaceView {
             .child(add_kind_row(&[PanelKind::Search, PanelKind::Tags]))
             .child(add_kind_row(&[PanelKind::Outline, PanelKind::Connections]))
             .child(add_kind_row(&[PanelKind::Favorites, PanelKind::Today]))
+            .child(add_kind_row(&[PanelKind::Tasks]))
             .child(widgets::divider(&theme));
 
         // Conteúdo do painel ativo.
@@ -2689,6 +2733,9 @@ impl WorkspaceView {
                 }
                 PanelKind::Today => {
                     content = self.today_panel_content(content, &theme, panel_focused, window, cx);
+                }
+                PanelKind::Tasks => {
+                    content = self.tasks_panel_content(content, &theme, panel_focused, cx);
                 }
             }
         }
@@ -3195,6 +3242,208 @@ impl WorkspaceView {
         col
     }
 
+    /// Controles de filtro de Tarefas (fiéis ao `task_filter_controls` do
+    /// egui): prioridade, projeto, prazo e mostrar-concluídas, como grupos
+    /// segmentados. Estado transitório de sessão (nunca persistido, como
+    /// no egui) — o próximo `refresh` recarrega filtrado pelo serviço.
+    fn task_filter_controls(&mut self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let mini_label = |text: &str| {
+            div()
+                .text_size(px(11.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.muted)
+                .child(text.to_string())
+        };
+        let mut filters = div().flex().flex_col().gap(px(4.0));
+
+        // Prioridade (mesmos rótulos do ComboBox do egui).
+        filters = filters.child(mini_label("Prioridade"));
+        let mut row = div().flex().flex_wrap().gap(px(4.0));
+        let priority = self.panels.tasks_priority;
+        for (value, label, id) in [
+            (TaskPriorityFilter::All, "Todas", "task-filter-pri-all"),
+            (TaskPriorityFilter::High, "Alta", "task-filter-pri-high"),
+            (
+                TaskPriorityFilter::Medium,
+                "Média",
+                "task-filter-pri-medium",
+            ),
+            (TaskPriorityFilter::Low, "Baixa", "task-filter-pri-low"),
+            (
+                TaskPriorityFilter::Unprioritized,
+                "Sem prioridade",
+                "task-filter-pri-none",
+            ),
+        ] {
+            row = row.child(widgets::ghost_button(
+                id,
+                label,
+                theme,
+                priority == value,
+                cx.listener(move |this, _ev, _window, cx| {
+                    this.panels.set_task_priority(value);
+                    cx.notify();
+                }),
+            ));
+        }
+        filters = filters.child(row);
+
+        // Projeto: Todos + distintos do vault (ids dinâmicos).
+        filters = filters.child(mini_label("Projeto"));
+        let mut row = div().flex().flex_wrap().gap(px(4.0));
+        let current_project = self.panels.tasks_project.clone();
+        row = row.child(widgets::ghost_button_dyn(
+            ElementId::Name("task-filter-proj-all".into()),
+            "Todos",
+            theme,
+            current_project.is_none(),
+            cx.listener(|this, _ev, _window, cx| {
+                this.panels.set_task_project(None);
+                cx.notify();
+            }),
+        ));
+        for (i, name) in self.panels.tasks_projects.clone().iter().enumerate() {
+            let project = name.clone();
+            let active = current_project.as_deref() == Some(name.as_str());
+            row = row.child(widgets::ghost_button_dyn(
+                ElementId::Name(format!("task-filter-proj-{i}").into()),
+                name.clone(),
+                theme,
+                active,
+                cx.listener(move |this, _ev, _window, cx| {
+                    this.panels.set_task_project(Some(project.clone()));
+                    cx.notify();
+                }),
+            ));
+        }
+        filters = filters.child(row);
+
+        // Prazo.
+        filters = filters.child(mini_label("Prazo"));
+        let mut row = div().flex().flex_wrap().gap(px(4.0));
+        let due = self.panels.tasks_due;
+        for (value, label, id) in [
+            (TaskDueFilter::All, "Todas", "task-filter-due-all"),
+            (
+                TaskDueFilter::Overdue,
+                "Vencidas",
+                "task-filter-due-overdue",
+            ),
+            (TaskDueFilter::Today, "Hoje", "task-filter-due-today"),
+            (
+                TaskDueFilter::Without,
+                "Sem prazo",
+                "task-filter-due-without",
+            ),
+        ] {
+            row = row.child(widgets::ghost_button(
+                id,
+                label,
+                theme,
+                due == value,
+                cx.listener(move |this, _ev, _window, cx| {
+                    this.panels.set_task_due(value);
+                    cx.notify();
+                }),
+            ));
+        }
+        filters = filters.child(row);
+
+        // Mostrar concluídas liga/desliga (checkbox do egui).
+        let show_done = self.panels.tasks_show_done;
+        filters = filters.child(div().flex().flex_wrap().gap(px(4.0)).child(
+            widgets::ghost_button_dyn(
+                ElementId::Name("task-filter-show-done".into()),
+                "Mostrar concluídas",
+                theme,
+                show_done,
+                cx.listener(|this, _ev, _window, cx| {
+                    let next = !this.panels.tasks_show_done;
+                    this.panels.set_tasks_show_done(next);
+                    cx.notify();
+                }),
+            ),
+        ));
+        filters
+    }
+
+    /// Tarefas (§2.4, fatia 7): filtros do egui + lista real do §3.1 já
+    /// ordenada pelo serviço. Checkbox conclui/reabre salvando pelo
+    /// serviço; clique na linha abre a nota já na linha da tarefa.
+    fn tasks_panel_content(
+        &mut self,
+        col: gpui::Div,
+        theme: &Theme,
+        panel_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = col.child(widgets::section_label("Tarefas", theme));
+        if self.panels.tasks_status() == PanelStatus::Empty && self.panels.tasks_total == 0 {
+            // Como no egui: sem nenhuma tarefa, nem os filtros aparecem.
+            return col.child(widgets::empty_state(
+                Icon::Check,
+                "Nenhuma tarefa",
+                TASKS_EMPTY_ALL,
+                theme,
+            ));
+        }
+        col = col.child(self.task_filter_controls(theme, cx));
+        col = col.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme.faint)
+                .child(format!(
+                    "{} de {} concluídas",
+                    self.panels.tasks_done_count, self.panels.tasks_total
+                )),
+        );
+        if self.panels.tasks.is_empty() {
+            let message = self
+                .panels
+                .tasks_empty_message()
+                .unwrap_or(TASKS_EMPTY_FILTER);
+            return col.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted)
+                    .child(message),
+            );
+        }
+        let today = if self.panels.today_key.is_empty() {
+            nexus_storage::vault::today_key()
+        } else {
+            self.panels.today_key.clone()
+        };
+        let tasks = self.panels.tasks.clone();
+        let selected = self.panels.tasks_nav.selected();
+        for (i, task) in tasks.iter().enumerate() {
+            let rel_open = task.rel.clone();
+            let rel_check = task.rel.clone();
+            let line = task.line;
+            let subtitle = task_secondary(task, &today);
+            let overdue = task_is_overdue(task, &today);
+            col = col.child(widgets::task_row_dyn(
+                ElementId::Name(format!("panel-task-{i}").into()),
+                &task.text,
+                &subtitle,
+                task.done,
+                overdue,
+                panel_focused && i == selected,
+                theme,
+                cx.listener(move |this, _ev, window, cx| {
+                    this.panels.tasks_nav.select(i);
+                    this.open_rel(&rel_open, window, cx);
+                    this.jump_to_line(line, window, cx);
+                }),
+                cx.listener(move |this, _ev, _window, cx| {
+                    this.panels.tasks_nav.select(i);
+                    this.toggle_task_any(&rel_check, line, cx);
+                }),
+            ));
+        }
+        col
+    }
+
     fn active_tab(&self) -> Option<&Tab> {
         self.active.and_then(|i| self.tabs.get(i))
     }
@@ -3242,13 +3491,14 @@ impl WorkspaceView {
                 )),
         );
         rail = rail.child(div().w(px(24.0)).h(px(1.0)).bg(theme.border_soft));
-        let kinds: [(&'static str, Icon, PanelKind); 6] = [
+        let kinds: [(&'static str, Icon, PanelKind); 7] = [
             ("rail-search", Icon::Search, PanelKind::Search),
             ("rail-tags", Icon::Tag, PanelKind::Tags),
             ("rail-outline", Icon::ListTree, PanelKind::Outline),
             ("rail-connections", Icon::Network, PanelKind::Connections),
             ("rail-favorites", Icon::Star, PanelKind::Favorites),
             ("rail-today", Icon::Calendar, PanelKind::Today),
+            ("rail-tasks", Icon::Check, PanelKind::Tasks),
         ];
         for (id, icon, kind) in kinds {
             let active = self.panels.open && self.panels.active == kind;

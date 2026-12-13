@@ -1162,7 +1162,11 @@ impl EditorView {
         self.do_redo(window, cx);
     }
 
-    fn on_save(&mut self, _: &SaveAction, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Grava já pelo serviço (o mesmo caminho do Ctrl+S): sucesso vira a
+    /// base salva; conflito/IO viram `SaveState::Error` e a mensagem volta
+    /// para quem chamou (painel de Tarefas mostra na tela). Devolve a
+    /// mensagem honesta em caso de falha.
+    fn save_now(&mut self) -> Result<(), String> {
         self.save_state = SaveState::Saving;
         let result = self
             .service
@@ -1172,25 +1176,54 @@ impl EditorView {
             Ok(()) => {
                 self.saved_text = self.text.clone();
                 self.save_state = SaveState::Saved;
+                Ok(())
             }
             Err(nexus_service::service::ServiceError::ConflictDetected { disk_text, .. }) => {
-                self.save_state = SaveState::Error(
-                    "conflito externo: o disco mudou (não sobrescrevi)".to_string(),
-                );
+                let message = "conflito externo: o disco mudou (não sobrescrevi)".to_string();
+                self.save_state = SaveState::Error(message.clone());
                 eprintln!(
                     "NEXUS_GPUI_METRICS conflict disk_len={} local_len={}",
                     disk_text.len(),
                     self.text.len()
                 );
+                Err(message)
             }
             Err(nexus_service::service::ServiceError::Io(msg)) => {
-                self.save_state = SaveState::Error(format!("falha ao salvar: {msg}"));
+                let message = format!("falha ao salvar: {msg}");
+                self.save_state = SaveState::Error(message.clone());
+                Err(message)
             }
             Err(e) => {
-                self.save_state = SaveState::Error(format!("falha ao salvar: {e:?}"));
+                let message = format!("falha ao salvar: {e:?}");
+                self.save_state = SaveState::Error(message.clone());
                 eprintln!("NEXUS_GPUI_METRICS save_error={e:?}");
+                Err(message)
             }
         }
+    }
+
+    /// Conclui/reabre a tarefa da linha `line` (zero-based) pelo painel de
+    /// Tarefas (F4 fatia 7): mesmo funil do checkbox F-07 (`toggle_task` do
+    /// core sobre o texto vivo, cursor preservado, undo gravado) e o
+    /// salvamento imediato pelo serviço — sem escrita direta no arquivo.
+    /// Ação explícita do painel não é bloqueada pelo modo leitura (espelha
+    /// o `toggle_task_any` do egui). Linha que não é tarefa: erro honesto.
+    pub fn toggle_task_line(&mut self, line: usize, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some((range, new_line)) = nexus_core::markdown::toggle_task(&self.text, line) else {
+            return Err(
+                "Essa linha não é uma tarefa — a lista pode estar desatualizada.".to_string(),
+            );
+        };
+        let cursor = self.buffer.cursor();
+        self.apply_replacement(range, &new_line, cursor, true, None);
+        self.buffer.set_cursor(&self.text, cursor);
+        let result = self.save_now();
+        cx.notify();
+        result
+    }
+
+    fn on_save(&mut self, _: &SaveAction, _window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.save_now();
         self.poll_service_events();
         cx.notify();
     }

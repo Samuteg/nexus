@@ -1,6 +1,9 @@
 //! Painéis reais da F4 (fatia 4a — spec §2.4/§2.9): Search, Tags, Outline e
 //! Conexões sobre o índice do `nexus-service` (§3.1+§3.2); fatia 5 (§2.2/§2.4):
-//! Favoritos e Hoje sobre settings/workspace e operações (§3.6/§3.3).
+//! Favoritos e Hoje sobre settings/workspace e operações (§3.6/§3.3); fatia 7
+//! (§2.4 Tarefas): lista real de `tasks(&TaskFilter)` do §3.1, com os filtros
+//! transitórios do egui (prioridade/projeto/prazo/mostrar-concluídas — nunca
+//! persistidos, como no egui: `tasks_*` do `NexusApp` são estado de sessão).
 //!
 //! Este módulo é o modelo dos painéis, sem GPUI: guarda query/seleções e os
 //! dados já buscados no serviço, e decide o estado honesto de cada painel
@@ -33,6 +36,9 @@ pub enum PanelKind {
     Favorites,
     /// Hoje (§2.4): chave do dia + recentes + tarefas com prazo hoje (§3.1).
     Today,
+    /// Tarefas (§2.4): todas via `tasks()` do §3.1, filtradas/ordenadas pelo
+    /// serviço como no egui (`sidebar.rs::tasks_panel`).
+    Tasks,
 }
 
 impl PanelKind {
@@ -44,6 +50,7 @@ impl PanelKind {
             "connections" | "conexoes" | "conexões" => Some(Self::Connections),
             "favorites" | "favoritos" => Some(Self::Favorites),
             "today" | "hoje" => Some(Self::Today),
+            "tasks" | "tarefas" => Some(Self::Tasks),
             _ => None,
         }
     }
@@ -56,6 +63,7 @@ impl PanelKind {
             Self::Connections => "Conexões",
             Self::Favorites => "Favoritos",
             Self::Today => "Hoje",
+            Self::Tasks => "Tarefas",
         }
     }
 
@@ -68,6 +76,7 @@ impl PanelKind {
             Self::Connections => "connections",
             Self::Favorites => "favorites",
             Self::Today => "today",
+            Self::Tasks => "tasks",
         }
     }
 
@@ -85,6 +94,7 @@ impl PanelKind {
         PanelKind::Connections,
         PanelKind::Favorites,
         PanelKind::Today,
+        PanelKind::Tasks,
     ];
 }
 
@@ -215,7 +225,90 @@ pub fn tag_count_label(count: usize) -> String {
     format!("{count} {}", if count == 1 { "nota" } else { "notas" })
 }
 
-/// Modelo dos quatro painéis. `refresh` é o único caminho que fala com o
+// ------------------------------------------------------------- Tarefas (§2.4)
+
+/// Vazio honesto sem nenhuma tarefa no vault (frase do egui).
+pub const TASKS_EMPTY_ALL: &str =
+    "Nenhuma tarefa. Escreva “- [ ] algo” numa nota e ela aparece aqui.";
+/// Vazio honesto com tarefas no vault mas nenhuma no filtro (frase do egui).
+pub const TASKS_EMPTY_FILTER: &str = "Nenhuma tarefa neste filtro.";
+
+/// Aberta com prazo antes de hoje? (vencida — texto em cor de perigo no egui).
+pub fn task_is_overdue(task: &TaskItem, today: &str) -> bool {
+    !task.done && task.due.as_deref().is_some_and(|day| day < today)
+}
+
+/// Linha secundária da tarefa, como no egui: "em {nota}" + selos
+/// (prioridade, Vencida, prazo, #projeto/<nome>) separados por " · ".
+pub fn task_secondary(task: &TaskItem, today: &str) -> String {
+    let mut badges: Vec<String> = Vec::new();
+    match task.priority {
+        Some(1) => badges.push("Alta".to_string()),
+        Some(2) => badges.push("Média".to_string()),
+        Some(_) => badges.push("Baixa".to_string()),
+        None => {}
+    }
+    if task_is_overdue(task, today) {
+        badges.push("Vencida".to_string());
+    }
+    if let Some(day) = &task.due {
+        badges.push(day.clone());
+    }
+    if let Some(project) = &task.project {
+        badges.push(format!("#projeto/{project}"));
+    }
+    let base = format!("em {}", task.note_title);
+    if badges.is_empty() {
+        base
+    } else {
+        format!("{base} · {}", badges.join(" · "))
+    }
+}
+
+/// Projetos distintos das tarefas, como `distinct_projects` do egui: nomes
+/// que só diferem na caixa colapsam (fica a primeira forma vista), ordenados
+/// sem caixa.
+pub fn distinct_task_projects(tasks: &[TaskItem]) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    for name in tasks.iter().filter_map(|task| task.project.as_ref()) {
+        let lower = name.to_lowercase();
+        if !seen.iter().any(|existing| existing.to_lowercase() == lower) {
+            seen.push(name.clone());
+        }
+    }
+    seen.sort_by_key(|name| name.to_lowercase());
+    seen
+}
+
+/// Concluir/reabrir uma tarefa cuja nota **não** está aberta em aba (espelho
+/// de `toggle_task_any`/`toggle_task` do egui): lê a nota pelo serviço,
+/// alterna a linha com o `toggle_task` do core e grava pelo `save` do
+/// serviço (base = texto recém-lido; conflito vira erro tipado). Nunca toca
+/// o filesystem por fora do serviço. Erro volta já em português para a tela.
+pub fn toggle_task_in_service(
+    service: &mut EditorService,
+    rel: &str,
+    line: usize,
+) -> Result<(), String> {
+    let note = service
+        .open_note(rel)
+        .map_err(|err| crate::shell::service_error_message(&err))?;
+    let (range, new_line) =
+        nexus_core::markdown::toggle_task(&note.text, line).ok_or_else(|| {
+            "Essa linha não é uma tarefa — a lista pode estar desatualizada.".to_string()
+        })?;
+    let updated = format!(
+        "{}{}{}",
+        &note.text[..range.start],
+        new_line,
+        &note.text[range.end..]
+    );
+    service
+        .save(rel, &updated, &note.text)
+        .map_err(|err| crate::shell::service_error_message(&err))
+}
+
+/// Modelo dos painéis. `refresh` é o único caminho que fala com o
 /// serviço; recarrega só quando revisão do índice, nota ativa ou query
 /// mudam — o resto é estado local (query, seleções, mensagens).
 #[derive(Debug)]
@@ -240,6 +333,22 @@ pub struct PanelsState {
     pub today_tasks: Vec<TaskItem>,
     /// Chave do dia (`YYYY-MM-DD`) da última carga do Hoje.
     pub today_key: String,
+    // -- Tarefas (§2.4, fatia 7): filtradas pelo serviço + totais do vault.
+    /// Linhas visíveis agora (já filtradas/ordenadas pelo §3.1).
+    pub tasks: Vec<TaskItem>,
+    /// Total de tarefas no vault e quantas concluídas (rótulo do egui).
+    pub tasks_total: usize,
+    pub tasks_done_count: usize,
+    /// Projetos distintos de todas as tarefas (opções do filtro, como no egui).
+    pub tasks_projects: Vec<String>,
+    // Filtros transitórios do egui (`tasks_*` do `NexusApp`): estado de
+    // sessão, nunca persistido no workspace — mudar de sessão reseta.
+    pub tasks_priority: TaskPriorityFilter,
+    pub tasks_project: Option<String>,
+    pub tasks_due: TaskDueFilter,
+    pub tasks_show_done: bool,
+    /// Filtro da última carga das tarefas (mudança força recarga).
+    loaded_tasks_filter: Option<TaskFilter>,
     // -- índice
     pub index_state: IndexState,
     /// Chaves da última carga (revisão, nota, query) para não rebuscar.
@@ -254,6 +363,7 @@ pub struct PanelsState {
     pub conn_nav: ListNav,
     pub fav_nav: ListNav,
     pub today_nav: ListNav,
+    pub tasks_nav: ListNav,
     /// Mensagem honesta da última ação (link quebrado, etc.).
     pub message: String,
 }
@@ -273,6 +383,15 @@ impl Default for PanelsState {
             recents: Vec::new(),
             today_tasks: Vec::new(),
             today_key: String::new(),
+            tasks: Vec::new(),
+            tasks_total: 0,
+            tasks_done_count: 0,
+            tasks_projects: Vec::new(),
+            tasks_priority: TaskPriorityFilter::default(),
+            tasks_project: None,
+            tasks_due: TaskDueFilter::default(),
+            tasks_show_done: false,
+            loaded_tasks_filter: None,
             index_state: IndexState::ready(0),
             loaded_revision: None,
             loaded_rel: None,
@@ -284,6 +403,7 @@ impl Default for PanelsState {
             conn_nav: ListNav::new(),
             fav_nav: ListNav::new(),
             today_nav: ListNav::new(),
+            tasks_nav: ListNav::new(),
             message: String::new(),
         }
     }
@@ -315,9 +435,19 @@ impl PanelsState {
         self.has_active = active_rel.is_some();
 
         let active_owned = active_rel.map(str::to_string);
+        // Filtro de Tarefas vigente (o `today` entra para o painel virar o
+        // dia sozinho): mudar filtro — ou o dia — recarrega a lista.
+        let tasks_filter = TaskFilter {
+            priority: self.tasks_priority,
+            project: self.tasks_project.clone(),
+            due: self.tasks_due,
+            show_done: self.tasks_show_done,
+            today: nexus_storage::vault::today_key(),
+        };
         let stale = self.loaded_revision != Some(state.revision)
             || self.loaded_rel != active_owned
-            || self.loaded_query.as_deref() != Some(self.query.as_str());
+            || self.loaded_query.as_deref() != Some(self.query.as_str())
+            || self.loaded_tasks_filter.as_ref() != Some(&tasks_filter);
         if self.is_building() {
             // Honesto: nada de lista (nem velha) enquanto reconstrói; quando
             // ficar pronto, `loaded_revision` divergente recarrega tudo.
@@ -368,6 +498,29 @@ impl PanelsState {
             .tasks(&today_filter)
             .map(|page| page.items)
             .unwrap_or_default();
+        // Tarefas (§2.4): visíveis já filtradas/ordenadas pelo serviço; os
+        // totais e os projetos vêm da lista sem filtro (como no egui, onde
+        // o rótulo "N de M concluídas" e as opções de projeto ignoram o
+        // filtro vigente).
+        let all_tasks_filter = TaskFilter {
+            priority: TaskPriorityFilter::All,
+            project: None,
+            due: TaskDueFilter::All,
+            show_done: true,
+            today: self.today_key.clone(),
+        };
+        let all_tasks = service
+            .tasks(&all_tasks_filter)
+            .map(|page| page.items)
+            .unwrap_or_default();
+        self.tasks_total = all_tasks.len();
+        self.tasks_done_count = all_tasks.iter().filter(|task| task.done).count();
+        self.tasks_projects = distinct_task_projects(&all_tasks);
+        self.tasks = service
+            .tasks(&tasks_filter)
+            .map(|page| page.items)
+            .unwrap_or_default();
+        self.loaded_tasks_filter = Some(tasks_filter);
 
         if query_changed {
             self.search_nav.reset();
@@ -378,6 +531,7 @@ impl PanelsState {
         self.conn_nav.clamp(self.conn_rows.len());
         self.fav_nav.clamp(self.favorites.len());
         self.today_nav.clamp(self.today_count());
+        self.tasks_nav.clamp(self.tasks.len());
 
         self.loaded_revision = Some(state.revision);
         self.loaded_rel = active_owned;
@@ -391,6 +545,7 @@ impl PanelsState {
         self.loaded_revision = None;
         self.loaded_rel = None;
         self.loaded_query = None;
+        self.loaded_tasks_filter = None;
     }
 
     /// Nº de linhas do Hoje: recentes (≤8) + tarefas de hoje.
@@ -465,6 +620,50 @@ impl PanelsState {
         } else {
             PanelStatus::Ready
         }
+    }
+
+    pub fn tasks_status(&self) -> PanelStatus {
+        if let Some(status) = self.building_status() {
+            return status;
+        }
+        if self.tasks.is_empty() {
+            PanelStatus::Empty
+        } else {
+            PanelStatus::Ready
+        }
+    }
+
+    /// Mensagem de vazio do painel de Tarefas: nenhuma tarefa no vault
+    /// (`tasks_total == 0`) ou nenhuma tarefa no filtro vigente — `None`
+    /// quando há linhas para mostrar.
+    pub fn tasks_empty_message(&self) -> Option<&'static str> {
+        if !self.tasks.is_empty() {
+            return None;
+        }
+        if self.tasks_total == 0 {
+            Some(TASKS_EMPTY_ALL)
+        } else {
+            Some(TASKS_EMPTY_FILTER)
+        }
+    }
+
+    // Filtros de Tarefas: quem chama só guarda o valor; o próximo `refresh`
+    // detecta a mudança contra `loaded_tasks_filter` e recarrega (§3.1).
+
+    pub fn set_task_priority(&mut self, priority: TaskPriorityFilter) {
+        self.tasks_priority = priority;
+    }
+
+    pub fn set_task_project(&mut self, project: Option<String>) {
+        self.tasks_project = project;
+    }
+
+    pub fn set_task_due(&mut self, due: TaskDueFilter) {
+        self.tasks_due = due;
+    }
+
+    pub fn set_tasks_show_done(&mut self, show_done: bool) {
+        self.tasks_show_done = show_done;
     }
 
     /// Nota ativa existe? (Outline/Conexões sem aba mostram vazio próprio.)
@@ -567,6 +766,7 @@ impl PanelsState {
             PanelKind::Connections => self.conn_rows.len(),
             PanelKind::Favorites => self.favorites.len(),
             PanelKind::Today => self.today_count(),
+            PanelKind::Tasks => self.tasks.len(),
         }
     }
 
@@ -581,6 +781,7 @@ impl PanelsState {
             PanelKind::Connections => self.conn_nav.handle_key(count, key, true),
             PanelKind::Favorites => self.fav_nav.handle_key(count, key, true),
             PanelKind::Today => self.today_nav.handle_key(count, key, true),
+            PanelKind::Tasks => self.tasks_nav.handle_key(count, key, true),
         }
     }
 
@@ -610,6 +811,12 @@ impl PanelsState {
 
     pub fn selected_today_row(&self) -> Option<TodayRow> {
         self.today_row(self.today_nav.selected())
+    }
+
+    /// Tarefa selecionada (Enter no painel conclui/reabre — como no egui, o
+    /// toggle é a ativação por teclado; o clique na linha abre a nota).
+    pub fn selected_task(&self) -> Option<TaskItem> {
+        self.tasks.get(self.tasks_nav.selected()).cloned()
     }
 
     pub fn is_favorite(&self, rel: &str) -> bool {
@@ -772,6 +979,7 @@ mod tests {
             panels.tags_status(),
             panels.outline_status(),
             panels.connections_status(),
+            panels.tasks_status(),
         ] {
             assert_eq!(status, PanelStatus::Building { done: 3, total: 10 });
         }
@@ -857,6 +1065,7 @@ mod tests {
             Some(PanelKind::Favorites)
         );
         assert_eq!(PanelKind::from_name("hoje"), Some(PanelKind::Today));
+        assert_eq!(PanelKind::from_name("tarefas"), Some(PanelKind::Tasks));
         // `files` é a coluna esquerda (sempre Arquivos), não painel direito.
         assert_eq!(PanelKind::from_key("files"), None);
         assert_eq!(PanelKind::from_key("desconhecido"), None);
@@ -960,5 +1169,261 @@ mod tests {
         );
         assert!(panels.index_state.revision > before);
         assert!(panels.tags.iter().any(|(t, c)| t == "nova" && *c == 1));
+    }
+
+    // ------------------------------------------------------------ Tarefas
+
+    /// Vault semeado para o painel: prioridade/prazo/projeto variados, uma
+    /// concluída e projetos repetidos com caixa diferente (`Casa`/`casa`).
+    fn seeded_tasks_service(tag: &str) -> EditorService {
+        let dir = temp_dir(tag);
+        let today = nexus_storage::vault::today_key();
+        std::fs::write(
+            dir.join("tarefas.md"),
+            format!(
+                "# Tarefas\n\n- [ ] pagar contas !p1 @2020-01-01 #projeto/Casa\n- [ ] comprar pão !p3 #projeto/casa\n- [ ] ler livro @{today}\n- [ ] sem extras\n- [x] já feita !p2 @2020-06-01 #projeto/Trabalho\n- [ ] futura !p3 @2999-01-01 #projeto/Trabalho\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("simples.md"), "# Simples\n\nSem tarefas aqui.\n").unwrap();
+        let settings_path = dir.with_extension("settings-test.json");
+        EditorService::new_with_settings_path(Vault::open(dir).unwrap(), settings_path)
+    }
+
+    fn task_texts(panels: &PanelsState) -> Vec<&str> {
+        panels.tasks.iter().map(|task| task.text.as_str()).collect()
+    }
+
+    #[test]
+    fn tasks_default_view_hides_done_and_matches_service_order() {
+        let mut service = seeded_tasks_service("tasks-default");
+        let mut panels = PanelsState {
+            active: PanelKind::Tasks,
+            ..Default::default()
+        };
+        panels.refresh(&mut service, Some("tarefas.md"));
+
+        assert_eq!(panels.tasks_status(), PanelStatus::Ready);
+        assert_eq!(panels.tasks_total, 6, "total ignora o filtro");
+        assert_eq!(panels.tasks_done_count, 1);
+        assert_eq!(panels.tasks_empty_message(), None);
+        // Projetos: `Casa`/`casa` colapsam na primeira forma; ordem sem caixa.
+        assert_eq!(
+            panels.tasks_projects,
+            vec!["Casa".to_string(), "Trabalho".to_string()]
+        );
+        // A lista visível é, item a item, o que o serviço devolve para o
+        // filtro default do egui (abertas primeiro, prioridade→prazo→rel/linha).
+        let expected = service
+            .tasks(&TaskFilter {
+                show_done: false,
+                today: nexus_storage::vault::today_key(),
+                ..TaskFilter::default()
+            })
+            .unwrap()
+            .items;
+        assert_eq!(panels.tasks, expected);
+        assert_eq!(panels.tasks.len(), 5, "concluída escondida por default");
+        assert!(!task_texts(&panels).contains(&"já feita"));
+        assert_eq!(task_texts(&panels)[0], "pagar contas", "p1 aberta primeiro");
+    }
+
+    #[test]
+    fn tasks_filters_priority_project_due_and_show_done_reload() {
+        let mut service = seeded_tasks_service("tasks-filters");
+        let mut panels = PanelsState {
+            active: PanelKind::Tasks,
+            ..Default::default()
+        };
+        panels.refresh(&mut service, Some("tarefas.md"));
+        assert_eq!(panels.tasks.len(), 5);
+
+        // Prioridade Alta: só a !p1 (a !p2 está concluída e escondida).
+        panels.set_task_priority(TaskPriorityFilter::High);
+        panels.refresh(&mut service, Some("tarefas.md"));
+        assert_eq!(task_texts(&panels), vec!["pagar contas"]);
+
+        // Prioridade é filtro do serviço: trocar volta a recarregar.
+        panels.set_task_priority(TaskPriorityFilter::All);
+        panels.set_task_project(Some("casa".to_string()));
+        panels.refresh(&mut service, Some("tarefas.md"));
+        // Casa (qualquer caixa): pagar contas + comprar pão, nessa ordem.
+        assert_eq!(task_texts(&panels), vec!["pagar contas", "comprar pão"]);
+
+        // Prazo Vencidas: só a aberta com @antes-de-hoje.
+        panels.set_task_project(None);
+        panels.set_task_due(TaskDueFilter::Overdue);
+        panels.refresh(&mut service, Some("tarefas.md"));
+        assert_eq!(task_texts(&panels), vec!["pagar contas"]);
+
+        // Prazo Hoje: só a com @hoje.
+        panels.set_task_due(TaskDueFilter::Today);
+        panels.refresh(&mut service, Some("tarefas.md"));
+        assert_eq!(task_texts(&panels), vec!["ler livro"]);
+
+        // Prazo Sem prazo: a sem @ (e nenhuma concluída por default).
+        panels.set_task_due(TaskDueFilter::Without);
+        panels.refresh(&mut service, Some("tarefas.md"));
+        assert_eq!(task_texts(&panels), vec!["comprar pão", "sem extras"]);
+
+        // Mostrar concluídas: a feita entra por último (concluídas por fim).
+        panels.set_task_due(TaskDueFilter::All);
+        panels.set_tasks_show_done(true);
+        panels.refresh(&mut service, Some("tarefas.md"));
+        assert_eq!(panels.tasks.len(), 6);
+        assert!(panels.tasks.last().unwrap().done);
+        assert_eq!(panels.tasks_done_count, 1, "totais não mudam com o filtro");
+
+        // Seleção acompanha a lista: End cai na última (a concluída) e ↓ envolve.
+        panels.handle_nav_key(ListNavKey::End);
+        assert_eq!(panels.selected_task().unwrap().text, "já feita");
+        panels.handle_nav_key(ListNavKey::Down);
+        assert_eq!(panels.selected_task().unwrap().text, "pagar contas");
+    }
+
+    #[test]
+    fn tasks_empty_messages_distinguish_vault_from_filter() {
+        // Vault sem nenhuma tarefa: frase de "nenhuma tarefa".
+        let dir = temp_dir("tasks-empty-all");
+        std::fs::write(dir.join("simples.md"), "# Simples\n\nSem tarefas aqui.\n").unwrap();
+        let settings_path = dir.with_extension("settings-test.json");
+        let mut service =
+            EditorService::new_with_settings_path(Vault::open(dir).unwrap(), settings_path);
+        let mut panels = PanelsState {
+            active: PanelKind::Tasks,
+            ..Default::default()
+        };
+        panels.refresh(&mut service, Some("simples.md"));
+        assert_eq!(panels.tasks_status(), PanelStatus::Empty);
+        assert_eq!(panels.tasks_total, 0);
+        assert_eq!(panels.tasks_empty_message(), Some(TASKS_EMPTY_ALL));
+
+        // Há tarefas, mas o filtro não casa nada: frase de filtro.
+        let mut service = seeded_tasks_service("tasks-empty-filter");
+        let mut panels = PanelsState {
+            active: PanelKind::Tasks,
+            ..Default::default()
+        };
+        panels.set_task_priority(TaskPriorityFilter::High);
+        panels.set_task_due(TaskDueFilter::Today);
+        panels.refresh(&mut service, Some("tarefas.md"));
+        assert_eq!(panels.tasks_status(), PanelStatus::Empty);
+        assert_eq!(panels.tasks_total, 6);
+        assert_eq!(panels.tasks_empty_message(), Some(TASKS_EMPTY_FILTER));
+        assert!(panels.selected_task().is_none());
+        let out = panels.handle_nav_key(ListNavKey::Activate);
+        assert!(!out.activate, "Enter sem tarefa visível não ativa nada");
+    }
+
+    #[test]
+    fn panel_toggle_persists_on_disk_and_reopens_done() {
+        let mut service = seeded_tasks_service("tasks-toggle");
+        let dir = service.vault().root.clone();
+        let path = dir.join("tarefas.md");
+        let disk = std::fs::read_to_string(&path).unwrap();
+        let line = disk
+            .lines()
+            .position(|l| l.contains("comprar pão"))
+            .expect("linha da tarefa semeada");
+
+        // Toggle pelo caminho do painel (nota não aberta em aba): grava no
+        // disco pelo save do serviço, sem o frontend tocar o arquivo.
+        toggle_task_in_service(&mut service, "tarefas.md", line).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            after
+                .lines()
+                .any(|l| l == "- [x] comprar pão !p3 #projeto/casa"),
+            "disco tem a tarefa concluída:\n{after}"
+        );
+        // Reabrindo pelo serviço, o estado concluído vem de volta.
+        let reopened = service.open_note("tarefas.md").unwrap();
+        assert!(reopened.text.contains("- [x] comprar pão"));
+
+        // O painel reflete: escondida por default, contagem sobe; com
+        // show_done, aparece concluída.
+        let mut panels = PanelsState {
+            active: PanelKind::Tasks,
+            ..Default::default()
+        };
+        panels.refresh(&mut service, Some("tarefas.md"));
+        assert_eq!(panels.tasks_done_count, 2);
+        assert!(!task_texts(&panels).contains(&"comprar pão"));
+        panels.set_tasks_show_done(true);
+        panels.refresh(&mut service, Some("tarefas.md"));
+        let toggled = panels
+            .tasks
+            .iter()
+            .find(|task| task.text == "comprar pão")
+            .expect("concluída visível com show_done");
+        assert!(toggled.done);
+
+        // Toggar de volta reabre no disco.
+        toggle_task_in_service(&mut service, "tarefas.md", line).unwrap();
+        let back = std::fs::read_to_string(&path).unwrap();
+        assert!(back
+            .lines()
+            .any(|l| l == "- [ ] comprar pão !p3 #projeto/casa"));
+
+        // Linha que não é tarefa: erro honesto, nada gravado.
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(toggle_task_in_service(&mut service, "tarefas.md", 0).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn task_jump_line_and_secondary_badges_match_the_egui_row() {
+        let mut service = seeded_tasks_service("tasks-jump");
+        let mut panels = PanelsState {
+            active: PanelKind::Tasks,
+            ..Default::default()
+        };
+        panels.refresh(&mut service, Some("tarefas.md"));
+        let today = nexus_storage::vault::today_key();
+
+        let first = panels.selected_task().expect("primeira tarefa");
+        assert_eq!(first.text, "pagar contas");
+        assert!(task_is_overdue(&first, &today));
+        assert_eq!(
+            task_secondary(&first, &today),
+            format!(
+                "em {} · Alta · Vencida · 2020-01-01 · #projeto/Casa",
+                first.note_title
+            )
+        );
+
+        // Salto linha→byte (o clique abre a nota já na linha da tarefa).
+        let text = std::fs::read_to_string(service.vault().root.join("tarefas.md")).unwrap();
+        let byte = byte_offset_of_line(&text, first.line);
+        assert!(
+            text[byte..].starts_with("- [ ] pagar contas"),
+            "byte {byte} abre a linha certa: {:?}",
+            &text[byte..]
+        );
+
+        // Concluída não é vencida nem ganha selo de perigo.
+        panels.set_tasks_show_done(true);
+        panels.refresh(&mut service, Some("tarefas.md"));
+        let done = panels
+            .tasks
+            .iter()
+            .find(|task| task.text == "já feita")
+            .expect("feita visível");
+        assert!(!task_is_overdue(done, &today));
+        let secondary = task_secondary(done, &today);
+        assert!(secondary.contains("Média"), "{secondary}");
+        assert!(!secondary.contains("Vencida"), "{secondary}");
+        assert!(secondary.contains("#projeto/Trabalho"), "{secondary}");
+
+        // Sem prioridade/prazo/projeto: só "em {nota}".
+        let bare = panels
+            .tasks
+            .iter()
+            .find(|task| task.text == "sem extras")
+            .expect("sem extras");
+        assert_eq!(
+            task_secondary(bare, &today),
+            format!("em {}", bare.note_title)
+        );
     }
 }
