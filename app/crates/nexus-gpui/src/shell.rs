@@ -422,6 +422,109 @@ struct Tab {
     confirm_close: bool,
 }
 
+gpui::actions!(nexus_shell_history, [HistoryBack, HistoryForward]);
+
+/// Alt+←/Alt+→ do histórico de abas (§2.5/§2.13, como no egui). Sem contexto
+/// de tecla: funcionam com o foco no editor ou na casca.
+pub fn history_key_bindings() -> Vec<gpui::KeyBinding> {
+    vec![
+        gpui::KeyBinding::new("alt-left", HistoryBack, None),
+        gpui::KeyBinding::new("alt-right", HistoryForward, None),
+    ]
+}
+
+/// Histórico voltar/avançar entre abas — espelho de
+/// `app.rs::{push_history,go_back,go_forward}` do egui: registra a abertura
+/// de nota (não o clique direto na aba), pula repetição seguida, trunca o
+/// futuro ao abrir algo novo no meio e guarda no máximo 80 entradas.
+/// Máquina pura à parte da vista, como `tree_drag`/`list_nav`.
+#[derive(Debug, Default)]
+struct TabHistory {
+    entries: Vec<String>,
+    pos: usize,
+}
+
+impl TabHistory {
+    fn push(&mut self, rel: &str) {
+        if self
+            .entries
+            .get(self.pos)
+            .map(|s| s == rel)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.entries.truncate(self.pos + 1);
+        self.entries.push(rel.to_string());
+        self.pos = self.entries.len().saturating_sub(1);
+        if self.entries.len() > 80 {
+            self.entries.remove(0);
+            self.pos = self.pos.saturating_sub(1);
+        }
+    }
+
+    fn can_back(&self) -> bool {
+        self.pos > 0
+    }
+
+    fn can_forward(&self) -> bool {
+        self.pos + 1 < self.entries.len()
+    }
+
+    fn back(&mut self) -> Option<String> {
+        if self.pos > 0 {
+            self.pos -= 1;
+            return self.entries.get(self.pos).cloned();
+        }
+        None
+    }
+
+    fn forward(&mut self) -> Option<String> {
+        if self.pos + 1 < self.entries.len() {
+            self.pos += 1;
+            return self.entries.get(self.pos).cloned();
+        }
+        None
+    }
+
+    /// Renomear/mover reaponta também o histórico (mesma regra das abas:
+    /// o próprio `rel` e os descendentes sob `rel/`).
+    fn retarget(&mut self, old: &str, new: &str) {
+        let prefix = format!("{old}/");
+        for entry in &mut self.entries {
+            if entry == old {
+                *entry = new.to_string();
+            } else if let Some(rest) = entry.strip_prefix(&prefix) {
+                *entry = format!("{new}/{rest}");
+            }
+        }
+    }
+
+    /// Lixeira: entradas do item (e descendentes) saem do histórico, para
+    /// voltar/avançar nunca apontar para um `rel` morto.
+    fn remove_under(&mut self, rel: &str) {
+        let prefix = format!("{rel}/");
+        let current = self.entries.get(self.pos).cloned();
+        self.entries.retain(|e| e != rel && !e.starts_with(&prefix));
+        match current {
+            Some(cur) if cur != rel && !cur.starts_with(&prefix) => {
+                self.pos = self
+                    .entries
+                    .iter()
+                    .position(|e| *e == cur)
+                    .unwrap_or_else(|| self.entries.len().saturating_sub(1));
+            }
+            _ => {
+                self.pos = if self.entries.is_empty() {
+                    0
+                } else {
+                    self.pos.min(self.entries.len() - 1)
+                };
+            }
+        }
+    }
+}
+
 pub struct WorkspaceView {
     service: Rc<RefCell<EditorService>>,
     theme: Theme,
@@ -494,6 +597,8 @@ pub struct WorkspaceView {
     /// Semente dev (`--find-demo`, fatia 8): (query, replacement) para a
     /// barra de find nascer aberta na captura --shot. Consumida uma vez.
     find_demo: Option<(String, String)>,
+    /// Histórico voltar/avançar entre abas (§2.5, espelho do egui).
+    history: TabHistory,
 }
 
 /// Favoritos de exemplo do painel dev (título, rel).
@@ -780,6 +885,7 @@ impl WorkspaceView {
             ctx_focus: None,
             ctx_focus_pending: false,
             find_demo: None,
+            history: TabHistory::default(),
         }
     }
 
@@ -970,6 +1076,7 @@ impl WorkspaceView {
                     view.update(cx, |v, cx| v.retarget(&target, &title, cx));
                 }
             }
+            self.history.retarget(&old, rel);
             self.panels.invalidate();
             self.push_toast(
                 ToastKind::Info,
@@ -998,6 +1105,7 @@ impl WorkspaceView {
         // descendentes, como o egui em `trash_item`.
         let rels: Vec<String> = self.tabs.iter().map(|t| t.rel.clone()).collect();
         let (survivors, new_active) = removal_plan(&rels, self.active, rel);
+        self.history.remove_under(rel);
         if survivors.len() != rels.len() {
             self.tabs.retain(|tab| survivors.contains(&tab.rel));
             self.active = new_active;
@@ -1031,9 +1139,58 @@ impl WorkspaceView {
         }
     }
 
+    /// Voltar/avançar do histórico (§2.5): aba existente ativa sem
+    /// registrar; aba fechada reabre registrando — o guarda de repetição
+    /// do `push` faz esse ramo ser no-op no histórico, como no egui.
+    fn go_history_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rel) = self.history.back() {
+            let existed = self.tabs.iter().any(|t| t.rel == rel);
+            self.open_rel_record(&rel, window, cx, !existed);
+            cx.notify();
+        }
+    }
+
+    fn go_history_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rel) = self.history.forward() {
+            let existed = self.tabs.iter().any(|t| t.rel == rel);
+            self.open_rel_record(&rel, window, cx, !existed);
+            cx.notify();
+        }
+    }
+
+    fn on_history_back(&mut self, _: &HistoryBack, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_history_back(window, cx);
+    }
+
+    fn on_history_forward(
+        &mut self,
+        _: &HistoryForward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.go_history_forward(window, cx);
+    }
+
     pub fn open_rel(&mut self, rel: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_rel_record(rel, window, cx, true);
+    }
+
+    /// Abrir nota com ou sem registro no histórico de abas (o egui separa
+    /// `open_note` de `open_note_no_history`; voltar/avançar usa a segunda
+    /// quando a aba ainda existe — e a primeira, com o guarda de repetição
+    /// do `push_history`, quando precisa reabrir aba fechada).
+    fn open_rel_record(
+        &mut self,
+        rel: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        record: bool,
+    ) {
         if let Some(i) = self.tabs.iter().position(|t| t.rel == rel) {
             self.activate_tab(i, window, cx);
+            if record {
+                self.history.push(rel);
+            }
             self.push_recent(rel);
             return;
         }
@@ -1069,6 +1226,9 @@ impl WorkspaceView {
             confirm_close: false,
         });
         self.active = Some(self.tabs.len() - 1);
+        if record {
+            self.history.push(rel);
+        }
         self.push_recent(rel);
         self.focus_active(window, cx);
         self.persist_workspace(cx);
@@ -4236,6 +4396,36 @@ impl Render for WorkspaceView {
             .bg(theme.panel)
             .border_b_1()
             .border_color(theme.border);
+        // Voltar/avançar entre abas (§2.5): mesma dupla do egui, cinza
+        // quando a ponta do histórico não tem para onde ir.
+        let back_color = if self.history.can_back() {
+            theme.muted
+        } else {
+            theme.faint
+        };
+        let fwd_color = if self.history.can_forward() {
+            theme.muted
+        } else {
+            theme.faint
+        };
+        tabbar = tabbar
+            .child(widgets::icon_button(
+                "tab-history-back",
+                Icon::ArrowLeft,
+                14.0,
+                back_color,
+                &theme,
+                cx.listener(|this, _ev, window, cx| this.go_history_back(window, cx)),
+            ))
+            .child(widgets::icon_button(
+                "tab-history-forward",
+                Icon::ArrowRight,
+                14.0,
+                fwd_color,
+                &theme,
+                cx.listener(|this, _ev, window, cx| this.go_history_forward(window, cx)),
+            ))
+            .child(div().w(px(4.0)));
         for (i, tab) in self.tabs.iter().enumerate() {
             let is_active = self.active == Some(i);
             let dirty = tab.view.read(cx).is_dirty();
@@ -4288,6 +4478,15 @@ impl Render for WorkspaceView {
             );
             tabbar = tabbar.child(chip);
         }
+        // Botão "+" de nova nota (§2.5): o mesmo diálogo Nova nota do egui.
+        tabbar = tabbar.child(widgets::icon_button(
+            "tab-new-note",
+            Icon::Plus,
+            14.0,
+            theme.muted,
+            &theme,
+            cx.listener(|this, ev, window, cx| this.on_new_note_action(ev, window, cx)),
+        ));
         tabbar = tabbar.child(div().flex_1());
         // Estrela da nota ativa: favorita/desfavorita (§3.6 persistido).
         if let Some(tab) = self.active_tab() {
@@ -4555,7 +4754,9 @@ impl Render for WorkspaceView {
             .size_full()
             .bg(theme.bg)
             .text_color(theme.text)
-            .font_family(FONT_SANS);
+            .font_family(FONT_SANS)
+            .on_action(cx.listener(Self::on_history_back))
+            .on_action(cx.listener(Self::on_history_forward));
         if self.left_open {
             root = root.child(sidebar);
         }
@@ -5371,6 +5572,69 @@ mod tests {
                 "outra.md".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn tab_history_back_forward_truncates_future_and_skips_repeats() {
+        // Espelho do push_history/go_back/go_forward do egui.
+        let mut h = TabHistory::default();
+        assert!(!h.can_back() && !h.can_forward());
+        h.push("a.md");
+        h.push("b.md");
+        h.push("b.md"); // repetição seguida: ignorada
+        h.push("c.md");
+        assert_eq!(h.entries, vec!["a.md", "b.md", "c.md"]);
+        assert_eq!(h.back().as_deref(), Some("b.md"));
+        assert_eq!(h.back().as_deref(), Some("a.md"));
+        assert_eq!(h.back(), None);
+        assert!(!h.can_back() && h.can_forward());
+        assert_eq!(h.forward().as_deref(), Some("b.md"));
+        // Abrir algo novo no meio trunca o futuro (c.md sai).
+        h.push("d.md");
+        assert_eq!(h.entries, vec!["a.md", "b.md", "d.md"]);
+        assert!(!h.can_forward());
+        // Reabrir a aba do topo pelo voltar não duplica (guarda do egui que
+        // torna o ramo "aba fechada reabre" um no-op no histórico).
+        assert_eq!(h.back().as_deref(), Some("b.md"));
+        h.push("b.md");
+        assert_eq!(h.entries, vec!["a.md", "b.md", "d.md"]);
+        assert!(h.can_forward(), "futuro preservado após o no-op");
+    }
+
+    #[test]
+    fn tab_history_caps_at_80_like_the_egui() {
+        let mut h = TabHistory::default();
+        for i in 0..90 {
+            h.push(&format!("n{i}.md"));
+        }
+        assert_eq!(h.entries.len(), 80);
+        assert_eq!(h.entries.first().unwrap(), "n10.md");
+        assert_eq!(h.entries.last().unwrap(), "n89.md");
+        assert!(h.can_back());
+    }
+
+    #[test]
+    fn tab_history_retarget_and_remove_under_follow_vault_changes() {
+        let mut h = TabHistory::default();
+        for rel in ["pasta/a.md", "pasta/sub/b.md", "pasta2/c.md", "raiz.md"] {
+            h.push(rel);
+        }
+        h.retarget("pasta", "movida");
+        assert_eq!(
+            h.entries,
+            vec!["movida/a.md", "movida/sub/b.md", "pasta2/c.md", "raiz.md"]
+        );
+        // Lixeira da raiz: a entrada do meio some e o cursor fica válido.
+        h.back(); // movida/sub/b.md
+        h.remove_under("movida/sub/b.md");
+        assert_eq!(h.entries, vec!["movida/a.md", "pasta2/c.md", "raiz.md"]);
+        assert_eq!(
+            h.entries[h.pos], "pasta2/c.md",
+            "cursor cai no vizinho seguinte válido"
+        );
+        h.remove_under("movida");
+        assert_eq!(h.entries, vec!["pasta2/c.md", "raiz.md"]);
+        assert!(h.entries.iter().all(|e| !e.starts_with("movida")));
     }
 
     #[test]

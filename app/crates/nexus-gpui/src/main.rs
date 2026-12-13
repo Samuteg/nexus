@@ -304,6 +304,7 @@ fn main() {
         }
         let mut bindings: Vec<KeyBinding> = editor::key_bindings();
         bindings.extend(list_nav::key_bindings());
+        bindings.extend(shell::history_key_bindings());
         bindings.push(KeyBinding::new("ctrl-q", QuitBinding, None));
         cx.bind_keys(bindings);
         cx.on_action(|_: &QuitBinding, cx: &mut App| cx.quit());

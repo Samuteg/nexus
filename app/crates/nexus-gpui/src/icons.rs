@@ -46,6 +46,7 @@ const NETWORK: &str = svg_data!(
 const LIST_TREE: &str =
     svg_data!("<path d='M9 6h12M9 12h12M9 18h12'/><path d='M4 6h.01M4 12h.01M4 18h.01'/>");
 const ARROW_RIGHT: &str = svg_data!("<path d='M5 12h14M13 6l6 6-6 6'/>");
+const ARROW_LEFT: &str = svg_data!("<path d='M19 12H5M11 18l-6-6 6-6'/>");
 const CHEVRON_DOWN: &str = svg_data!("<path d='m6 9 6 6 6-6'/>");
 const CHEVRON_RIGHT: &str = svg_data!("<path d='m9 6 6 6-6 6'/>");
 const CLOSE: &str = svg_data!("<path d='M18 6 6 18M6 6l12 12'/>");
@@ -102,6 +103,7 @@ pub enum Icon {
     Network,
     ListTree,
     ArrowRight,
+    ArrowLeft,
     ChevronDown,
     ChevronRight,
     Close,
@@ -142,6 +144,7 @@ impl Icon {
         Icon::Network,
         Icon::ListTree,
         Icon::ArrowRight,
+        Icon::ArrowLeft,
         Icon::ChevronDown,
         Icon::ChevronRight,
         Icon::Close,
@@ -177,6 +180,7 @@ impl Icon {
             Icon::Network => NETWORK,
             Icon::ListTree => LIST_TREE,
             Icon::ArrowRight => ARROW_RIGHT,
+            Icon::ArrowLeft => ARROW_LEFT,
             Icon::ChevronDown => CHEVRON_DOWN,
             Icon::ChevronRight => CHEVRON_RIGHT,
             Icon::Close => CLOSE,
