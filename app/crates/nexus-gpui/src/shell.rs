@@ -1718,6 +1718,7 @@ impl WorkspaceView {
         let mut panel = div()
             .id("nexus-gpui-right-panel")
             .w(px(300.0))
+            .flex_shrink(0.0)
             .h_full()
             .flex()
             .flex_col()
@@ -2182,6 +2183,7 @@ impl WorkspaceView {
         let theme = self.theme.clone();
         let mut rail = div()
             .w(px(46.0))
+            .flex_shrink(0.0)
             .h_full()
             .flex()
             .flex_col()
@@ -2403,6 +2405,7 @@ impl Render for WorkspaceView {
 
         let sidebar = div()
             .w(px(260.0))
+            .flex_shrink(0.0)
             .h_full()
             .flex()
             .flex_col()
