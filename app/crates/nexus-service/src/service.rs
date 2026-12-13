@@ -30,6 +30,7 @@ use crate::completion::{self, CompletionKind};
 use crate::events::ServiceEvent;
 use nexus_core::markdown::{highlight_ranges, HighlightSpan};
 use nexus_storage::index::{self, Index, IndexMsg, IndexWithSqlite};
+use nexus_storage::settings::Settings;
 use nexus_storage::vault::Vault;
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -53,6 +54,16 @@ pub enum ServiceError {
     Io(String),
     /// O índice ainda não está pronto para consulta (build em andamento).
     IndexNotReady,
+    /// Nome vazio (ou só espaços) para criar/renomear um item.
+    InvalidName { name: String },
+    /// O item indicado não existe mais no vault.
+    NotFound { rel: String },
+    /// O caminho de destino não é uma pasta.
+    NotADirectory { rel: String },
+    /// A operação só vale para notas, não para pastas.
+    NotANote { rel: String },
+    /// Caminho relativo inválido (fora do vault ou não normalizável).
+    InvalidPath { rel: String },
 }
 
 impl From<String> for ServiceError {
@@ -259,7 +270,7 @@ fn read_note_bytes(path: &Path) -> Result<String, ServiceError> {
     })
 }
 
-/// A fronteira de serviço: notas, índice real e fila de eventos.
+/// A fronteira de serviço: notas, índice real, settings e fila de eventos.
 pub struct EditorService {
     vault: Vault,
     events: VecDeque<ServiceEvent>,
@@ -267,10 +278,27 @@ pub struct EditorService {
     index_rx: Option<Receiver<IndexMsg>>,
     index_progress: Option<(usize, usize)>,
     revision: u64,
+    /// Cópia viva das settings (o dono do arquivo continua sendo
+    /// `nexus_storage::settings`; ver [`crate::workspace_service`]).
+    settings: Settings,
+    /// `None` = `settings::settings_path()` padrão; testes usam um arquivo
+    /// próprio, sempre no mesmo formato JSON.
+    settings_path: Option<PathBuf>,
 }
 
 impl EditorService {
     pub fn new(vault: Vault) -> Self {
+        Self::build(vault, None)
+    }
+
+    /// Mesmo serviço, com `settings.json` em um caminho explícito (testes e
+    /// perfis alternativos). O formato é exatamente o do
+    /// `nexus_storage::settings` (`serde_json` pretty, mesma struct).
+    pub fn new_with_settings_path(vault: Vault, path: PathBuf) -> Self {
+        Self::build(vault, Some(path))
+    }
+
+    fn build(vault: Vault, settings_path: Option<PathBuf>) -> Self {
         let root = vault.root.clone();
         // O serviço é o dono do índice real: abre o SQLite existente (com
         // migração do JSON legado) e sincroniza com o vault; sem SQLite,
@@ -283,6 +311,15 @@ impl EditorService {
                 Some(IndexWithSqlite::from_index(root, inner))
             }
         };
+        // O serviço é o dono das settings (§3.6): carrega uma vez e mantém a
+        // cópia viva para as consultas de workspace.
+        let settings = match &settings_path {
+            Some(path) => std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
+                .unwrap_or_default(),
+            None => Settings::load(),
+        };
         Self {
             vault,
             events: VecDeque::new(),
@@ -290,6 +327,8 @@ impl EditorService {
             index_rx: None,
             index_progress: None,
             revision: 1,
+            settings,
+            settings_path,
         }
     }
 
@@ -376,6 +415,26 @@ impl EditorService {
         &self.vault
     }
 
+    // ------------------------------------------ settings/workspace (internos)
+
+    pub(crate) fn vault_mut(&mut self) -> &mut Vault {
+        &mut self.vault
+    }
+
+    pub(crate) fn settings_ref(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub(crate) fn settings_mut(&mut self) -> &mut Settings {
+        &mut self.settings
+    }
+
+    pub(crate) fn settings_file(&self) -> PathBuf {
+        self.settings_path
+            .clone()
+            .unwrap_or_else(nexus_storage::settings::settings_path)
+    }
+
     // ---------------------------------------------------- índice (internos)
 
     pub(crate) fn index(&self) -> Option<&IndexWithSqlite> {
@@ -404,6 +463,17 @@ impl EditorService {
 
     pub(crate) fn push_event(&mut self, event: ServiceEvent) {
         self.events.push_back(event);
+    }
+
+    /// Re-sincroniza o índice (memória + SQLite) com o vault e muda a revisão.
+    ///
+    /// Usado pelas operações de vault (§3.3): depois de criar/renomear/mover/
+    /// remover, busca, metadados e conexões enxergam o resultado.
+    pub(crate) fn resync_index_from_vault(&mut self) {
+        if let Some(index) = self.index.as_mut() {
+            index.open_and_sync(&self.vault);
+        }
+        self.bump_revision();
     }
 
     pub(crate) fn begin_build(&mut self, total: usize) {

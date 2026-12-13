@@ -3752,6 +3752,7 @@ version = "0.1.0"
 dependencies = [
  "nexus-core",
  "nexus-storage",
+ "serde_json",
 ]
 
 [[package]]
