@@ -5,6 +5,7 @@
 //! (`nexus-ui/src/ui/editor.rs::highlight_format`), com peso/itálico/família
 //! mono resolvidos pelo GPUI.
 
+use crate::editor::code_highlight::{color_for, Token};
 use crate::theme::{Theme, FONT_MONO, FONT_SANS};
 use gpui::{px, Font, FontWeight, Hsla, StrikethroughStyle, TextRun, UnderlineStyle};
 use nexus_core::markdown::{HighlightKind, HighlightSpan};
@@ -111,18 +112,31 @@ fn style_for(kinds: u16, theme: &Theme, marked: bool) -> SegmentStyle {
 ///
 /// `line_start` é o byte inicial da linha no texto-fonte; os spans são
 /// absolutos (bytes do texto todo). `marked` é a faixa IME absoluta, se houver.
+/// `code_tokens` são os tokens ABSOLUTOS da cerca que cobre a linha (vazio
+/// fora de cercas): dentro da cerca, a cor do segmento vem do token
+/// (keyword/string/comment/number do `code_highlight`), mantendo mono+fundo.
 pub fn runs_for_line(
     line_start: usize,
     line_len: usize,
     spans: &[HighlightSpan],
     marked: Option<Range<usize>>,
     theme: &Theme,
+    code_tokens: &[Token],
 ) -> Vec<TextRun> {
     let line_end = line_start + line_len;
     let mut cuts: BTreeSet<usize> = BTreeSet::from([0, line_len]);
     for span in spans {
         let s = span.byte_range.start;
         let e = span.byte_range.end;
+        if e <= line_start || s >= line_end {
+            continue;
+        }
+        cuts.insert(s.saturating_sub(line_start).min(line_len));
+        cuts.insert(e.saturating_sub(line_start).min(line_len));
+    }
+    for token in code_tokens {
+        let s = token.range.start;
+        let e = token.range.end;
         if e <= line_start || s >= line_end {
             continue;
         }
@@ -153,7 +167,19 @@ pub fn runs_for_line(
         let is_marked = marked
             .as_ref()
             .is_some_and(|m| m.start < abs.end && m.end > abs.start);
-        let style = style_for(kinds, theme, is_marked);
+        let mut style = style_for(kinds, theme, is_marked);
+        // Dentro de cerca tokenizada: cor por token (fatia 8), mono+fundo
+        // garantidos mesmo se o segmento não trouxer o kind Code.
+        if let Some(token) = code_tokens
+            .iter()
+            .find(|t| t.range.start < abs.end && t.range.end > abs.start)
+        {
+            style.color = color_for(token.kind, theme);
+            style.font.family = FONT_MONO.into();
+            if style.background.is_none() {
+                style.background = Some(theme.code_bg);
+            }
+        }
         runs.push(TextRun {
             len: b - a,
             font: style.font,
@@ -266,7 +292,7 @@ mod tests {
             span(HighlightKind::Bold, 2..5),
             span(HighlightKind::Code, 6..9),
         ];
-        let runs = runs_for_line(0, 11, &spans, None, &theme);
+        let runs = runs_for_line(0, 11, &spans, None, &theme, &[]);
         assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), 11);
         assert_eq!(runs[0].len, 2);
         let bold = runs.iter().find(|r| r.len == 3).expect("run negrito");
@@ -282,7 +308,7 @@ mod tests {
         let theme = Theme::dark();
         // Linha começa no byte 20; negrito absoluto 22..25 -> segmento 2..5 local.
         let spans = vec![span(HighlightKind::Bold, 22..25)];
-        let runs = runs_for_line(20, 10, &spans, None, &theme);
+        let runs = runs_for_line(20, 10, &spans, None, &theme, &[]);
         assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), 10);
         assert_eq!(runs[1].font.weight, FontWeight::BOLD);
     }
@@ -308,7 +334,7 @@ mod tests {
         let theme = Theme::dark();
         let source = "um **negrito** aqui";
         let spans = vec![span(HighlightKind::Bold, 3..14)];
-        let source_runs = runs_for_line(0, source.len(), &spans, None, &theme);
+        let source_runs = runs_for_line(0, source.len(), &spans, None, &theme, &[]);
         let clean = CleanLine::project(source);
         assert_eq!(clean.display, "um negrito aqui");
         let runs = runs_for_clean_line(&clean, &source_runs, &theme);
@@ -324,9 +350,51 @@ mod tests {
     }
 
     #[test]
+    fn fenced_code_line_is_coloured_per_token() {
+        // Fatia 8: dentro da cerca, keyword/string/number ganham a cor do
+        // token (accent_text/positive/warning), mantendo mono+fundo; fora da
+        // cerca o kind Code inline segue com a cor info de antes.
+        let theme = Theme::dark();
+        let text = "```rust\nlet s = \"oi\"; // fim 42\n```\n`x`";
+        let spans = nexus_core::markdown::highlight_ranges(text);
+        let line_start = text.find("let s").unwrap();
+        let block = crate::editor::code_highlight::fence_block_for_range(
+            text,
+            &spans,
+            line_start,
+            line_start + "let s = \"oi\"; // fim 42".len(),
+        )
+        .expect("cerca rust");
+        let tokens = crate::editor::code_highlight::tokens_for_block(text, &block);
+        let line = &text[line_start..line_start + "let s = \"oi\"; // fim 42".len()];
+        let runs = runs_for_line(line_start, line.len(), &spans, None, &theme, &tokens);
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), line.len());
+        let seg = |needle: &str| {
+            let at = line.find(needle).unwrap();
+            let mut off = 0usize;
+            runs.iter()
+                .find(|r| {
+                    let hit = off <= at && at < off + r.len;
+                    off += r.len;
+                    hit
+                })
+                .expect("run do trecho")
+                .clone()
+        };
+        assert_eq!(seg("let").color, theme.accent_text, "keyword");
+        assert_eq!(seg("\"oi\"").color, theme.positive, "string");
+        assert_eq!(seg("fim").color, theme.muted, "comment");
+        assert!(
+            seg("let").background_color.is_some(),
+            "fundo de código mantido"
+        );
+        assert_eq!(&*seg("let").font.family, FONT_MONO, "mono mantido");
+    }
+
+    #[test]
     fn marked_range_gets_underline() {
         let theme = Theme::dark();
-        let runs = runs_for_line(0, 5, &[], Some(1..3), &theme);
+        let runs = runs_for_line(0, 5, &[], Some(1..3), &theme, &[]);
         assert!(runs.iter().any(|r| r.underline.is_some()));
         assert!(runs.iter().any(|r| r.underline.is_none()));
     }

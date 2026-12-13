@@ -9,6 +9,7 @@
 //! via `highlights_in_range`. Undo/redo mora aqui (pilha de deltas inversos).
 
 pub mod buffer;
+pub mod code_highlight;
 pub mod completion;
 pub mod highlight;
 pub mod layout;
@@ -145,6 +146,50 @@ struct LayoutState {
     viewport_w: f32,
     viewport_h: f32,
     painted: PaintedInfo,
+    /// Cache de tokens por cerca: chave (início,fim do conteúdo) →
+    /// (hash do conteúdo, tokens absolutos). Sem ele, cada linha visível de
+    /// uma cerca longa retokenizaria o bloco inteiro por frame — como o
+    /// `CodeGalleyCache` do egui, que guarda por digest do bloco.
+    code_tokens: std::collections::HashMap<(usize, usize), (u64, Vec<code_highlight::Token>)>,
+}
+
+/// Tokens absolutos da cerca que cobre a linha, via cache do `LayoutState`.
+/// Fora de cerca (ou cerca sem conteúdo) devolve vazio e os runs seguem como
+/// antes (mono+fundo pelo kind Code).
+fn code_tokens_for_line(
+    text: &str,
+    spans: &[HighlightSpan],
+    line_start: usize,
+    line_end: usize,
+    cache: &mut std::collections::HashMap<(usize, usize), (u64, Vec<code_highlight::Token>)>,
+) -> Vec<code_highlight::Token> {
+    let Some(block) = code_highlight::fence_block_for_range(text, spans, line_start, line_end)
+    else {
+        return Vec::new();
+    };
+    if block.content.is_empty() {
+        return Vec::new();
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text[block.content.clone()].hash(&mut hasher);
+    let hash = hasher.finish();
+    let key = (block.content.start, block.content.end);
+    let tokens = match cache.get(&key) {
+        Some((cached_hash, cached)) if *cached_hash == hash => cached.clone(),
+        _ => {
+            let fresh = code_highlight::tokens_for_block(text, &block);
+            if cache.len() > 64 {
+                cache.clear();
+            }
+            cache.insert(key, (hash, fresh.clone()));
+            fresh
+        }
+    };
+    tokens
+        .into_iter()
+        .filter(|t| t.range.start < line_end && t.range.end > line_start)
+        .collect()
 }
 
 /// Estado persistido do salvamento (F3); `Dirty` e derivado de
@@ -427,12 +472,20 @@ impl EditorView {
             range.end
         };
         let shaped_len = shaped_end - range.start;
+        let code_tokens = code_tokens_for_line(
+            text,
+            ctx.note.highlights(),
+            range.start,
+            shaped_end,
+            &mut state.code_tokens,
+        );
         let runs = highlight::runs_for_line(
             range.start,
             shaped_len,
             ctx.note.highlights(),
             ctx.marked.clone(),
             ctx.theme,
+            &code_tokens,
         );
         state.wrap.get_or_shape(
             line_ix,
@@ -1622,6 +1675,13 @@ impl Element for EditorElement {
             } else {
                 None
             };
+            let code_tokens = code_tokens_for_line(
+                &view.text,
+                view.note.highlights(),
+                range.start,
+                shaped_end,
+                &mut state.code_tokens,
+            );
             let mut runs = if let Some(clean) = &clean {
                 let source_runs = highlight::runs_for_line(
                     range.start,
@@ -1629,6 +1689,7 @@ impl Element for EditorElement {
                     view.note.highlights(),
                     None,
                     &view.theme,
+                    &code_tokens,
                 );
                 highlight::runs_for_clean_line(clean, &source_runs, &view.theme)
             } else {
@@ -1638,6 +1699,7 @@ impl Element for EditorElement {
                     view.note.highlights(),
                     view.buffer.marked.clone(),
                     &view.theme,
+                    &code_tokens,
                 )
             };
             if view.read_mode {
