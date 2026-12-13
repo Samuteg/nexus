@@ -270,6 +270,11 @@ impl EditorView {
         self.read_mode
     }
 
+    /// Contagem de palavras do texto de trabalho (status bar §2.2).
+    pub fn word_count(&self) -> usize {
+        self.text.split_whitespace().count()
+    }
+
     pub fn set_read_mode(&mut self, read: bool, cx: &mut Context<Self>) {
         self.read_mode = read;
         if read {
@@ -373,10 +378,6 @@ impl EditorView {
         self.rel = rel.to_string();
         self.file_name = file_name.to_string();
         cx.notify();
-    }
-
-    pub fn rel(&self) -> &str {
-        &self.rel
     }
 
     fn wrap_width(&self) -> Pixels {

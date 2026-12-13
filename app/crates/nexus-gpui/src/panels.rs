@@ -467,19 +467,6 @@ impl PanelsState {
         }
     }
 
-    /// Hoje vazio = sem recentes e sem tarefas de hoje (o botão da nota
-    /// diária aparece mesmo assim, como no egui).
-    pub fn today_status(&self) -> PanelStatus {
-        if let Some(status) = self.building_status() {
-            return status;
-        }
-        if self.today_count() == 0 {
-            PanelStatus::Empty
-        } else {
-            PanelStatus::Ready
-        }
-    }
-
     /// Nota ativa existe? (Outline/Conexões sem aba mostram vazio próprio.)
     pub fn has_active(&self) -> bool {
         self.has_active
@@ -933,7 +920,7 @@ mod tests {
         assert_eq!(panels.today_tasks.len(), 1);
         assert_eq!(panels.today_tasks[0].text, "ligar para a Ana");
         assert_eq!(panels.today_tasks[0].rel, "hoje.md");
-        assert_eq!(panels.today_status(), PanelStatus::Ready);
+        assert_eq!(panels.building_status(), None);
         assert_eq!(panels.today_count(), 3);
 
         // Navegação: recentes primeiro, tarefa por último (End).

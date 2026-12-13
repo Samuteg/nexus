@@ -570,10 +570,6 @@ impl WorkspaceView {
         &self.vault_name
     }
 
-    pub fn vault_root(&self) -> &Path {
-        &self.vault_root
-    }
-
     /// Última nota do workspace salvo (§3.6), se ainda existir no vault.
     pub fn restore_last_note(&self) -> Option<&str> {
         self.restore_last.as_deref()
@@ -877,6 +873,39 @@ impl WorkspaceView {
         } else {
             self.focus_active(window, cx);
         }
+        self.persist_workspace(cx);
+        cx.notify();
+    }
+
+    /// Abre um painel (rail/top bar §2.2): ativa, mostra e foca.
+    fn show_panel_kind(&mut self, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.panels.active = kind;
+        self.panels.open = true;
+        self.focus_panel(window, cx);
+        self.persist_workspace(cx);
+        cx.notify();
+    }
+
+    /// Rail §2.2: clicar no painel já ativo fecha; senão, mostra o painel.
+    fn toggle_panel_kind(&mut self, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panels.open && self.panels.active == kind {
+            self.panels.open = false;
+            self.focus_active(window, cx);
+            self.persist_workspace(cx);
+            cx.notify();
+        } else {
+            self.show_panel_kind(kind, window, cx);
+        }
+    }
+
+    /// Rail §2.2: alterna a sidebar de arquivos (persistido §3.6).
+    fn on_rail_files(
+        &mut self,
+        _ev: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.left_open = !self.left_open;
         self.persist_workspace(cx);
         cx.notify();
     }
@@ -2146,6 +2175,131 @@ impl WorkspaceView {
     fn active_tab(&self) -> Option<&Tab> {
         self.active.and_then(|i| self.tabs.get(i))
     }
+
+    /// Rail de utilidades (§2.2): Arquivos, seletor de painéis e avisos
+    /// honestos para Assistente/Configurações (fatias seguintes).
+    fn rail(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme.clone();
+        let mut rail = div()
+            .w(px(46.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.0))
+            .py(px(8.0))
+            .bg(theme.panel)
+            .border_l_1()
+            .border_color(theme.border);
+        let files_color = if self.left_open {
+            theme.accent_text
+        } else {
+            theme.muted
+        };
+        rail = rail.child(
+            div()
+                .size(px(38.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.0))
+                .bg(if self.left_open {
+                    theme.accent_soft
+                } else {
+                    theme.panel
+                })
+                .child(widgets::icon_button(
+                    "rail-files",
+                    Icon::Files,
+                    16.0,
+                    files_color,
+                    &theme,
+                    cx.listener(Self::on_rail_files),
+                )),
+        );
+        rail = rail.child(div().w(px(24.0)).h(px(1.0)).bg(theme.border_soft));
+        let kinds: [(&'static str, Icon, PanelKind); 6] = [
+            ("rail-search", Icon::Search, PanelKind::Search),
+            ("rail-tags", Icon::Tag, PanelKind::Tags),
+            ("rail-outline", Icon::ListTree, PanelKind::Outline),
+            ("rail-connections", Icon::Network, PanelKind::Connections),
+            ("rail-favorites", Icon::Star, PanelKind::Favorites),
+            ("rail-today", Icon::Calendar, PanelKind::Today),
+        ];
+        for (id, icon, kind) in kinds {
+            let active = self.panels.open && self.panels.active == kind;
+            rail = rail.child(
+                div()
+                    .size(px(38.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.0))
+                    .bg(if active {
+                        theme.accent_soft
+                    } else {
+                        theme.panel
+                    })
+                    .child(widgets::icon_button(
+                        id,
+                        icon,
+                        16.0,
+                        if active {
+                            theme.accent_text
+                        } else {
+                            theme.muted
+                        },
+                        &theme,
+                        cx.listener(move |this, _ev, window, cx| {
+                            this.toggle_panel_kind(kind, window, cx)
+                        }),
+                    )),
+            );
+        }
+        rail = rail.child(div().flex_1());
+        rail = rail.child(
+            div()
+                .size(px(38.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.0))
+                .child(widgets::icon_button(
+                    "rail-assistant",
+                    Icon::Sparkles,
+                    16.0,
+                    theme.faint,
+                    &theme,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.push_toast(ToastKind::Info, "Assistente não disponível", None);
+                        cx.notify();
+                    }),
+                )),
+        );
+        rail.child(
+            div()
+                .size(px(38.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.0))
+                .child(widgets::icon_button(
+                    "rail-settings",
+                    Icon::Sliders,
+                    16.0,
+                    theme.faint,
+                    &theme,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.push_toast(
+                            ToastKind::Info,
+                            "Configurações",
+                            Some("chega na próxima fatia".to_string()),
+                        );
+                        cx.notify();
+                    }),
+                )),
+        )
+    }
 }
 
 impl Render for WorkspaceView {
@@ -2222,7 +2376,7 @@ impl Render for WorkspaceView {
                 );
             if !is_dir {
                 // Estrela da árvore (§2.4): favorita/desfavorita na hora.
-                let is_fav = self.panels.is_favorite(&row.rel);
+                let is_fav = self.is_favorite_rel(&row.rel);
                 let rel_star = row.rel.clone();
                 let star = if is_fav { Icon::StarFilled } else { Icon::Star };
                 let star_color = if is_fav { theme.warning } else { theme.faint };
@@ -2346,7 +2500,7 @@ impl Render for WorkspaceView {
         // Estrela da nota ativa: favorita/desfavorita (§3.6 persistido).
         if let Some(tab) = self.active_tab() {
             let rel = tab.rel.clone();
-            let fav = self.panels.is_favorite(&rel);
+            let fav = self.is_favorite_rel(&rel);
             let star = if fav { Icon::StarFilled } else { Icon::Star };
             let star_color = if fav { theme.warning } else { theme.faint };
             tabbar = tabbar.child(widgets::icon_button(
@@ -2377,7 +2531,158 @@ impl Render for WorkspaceView {
         );
         // Edição|Leitura vive no breadcrumb (§2.2), não mais aqui.
 
-        let mut main_col = div().flex_1().h_full().flex().flex_col().child(tabbar);
+        // Top bar (§2.2): marca + vault; ações rápidas de hoje/busca.
+        let topbar = div()
+            .h(px(40.0))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(12.0))
+            .bg(theme.panel)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(theme.accent_text)
+                    .child("◆ NEXUS"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted)
+                    .child(self.vault_name.clone()),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(px(12.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .child(Icon::Calendar.element(13.0, theme.muted))
+                    .child("Nota de hoje")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, window, cx| this.open_daily_note(window, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(px(12.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .child(Icon::Search.element(13.0, theme.muted))
+                    .child("Buscar")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, window, cx| {
+                            this.show_panel_kind(PanelKind::Search, window, cx)
+                        }),
+                    ),
+            );
+
+        // Breadcrumb (§2.2): trilha vault › pastas › nota + Edição|Leitura.
+        let read_active = self.active_is_read(cx);
+        let crumb_list =
+            breadcrumb_parts(&self.vault_name, active_rel.as_deref(), &self.selected_dir);
+        let mut breadcrumb = div()
+            .h(px(34.0))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(12.0))
+            .bg(theme.bg)
+            .border_b_1()
+            .border_color(theme.border_soft);
+        for (i, crumb) in crumb_list.iter().enumerate() {
+            if i > 0 {
+                breadcrumb =
+                    breadcrumb.child(div().text_size(px(12.0)).text_color(theme.faint).child("›"));
+            }
+            let label = crumb.label.clone();
+            let item = match &crumb.target {
+                CrumbTarget::Root => div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted)
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|this| this.text_color(theme.accent_text))
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _window, cx| this.expand_all(cx)),
+                    ),
+                CrumbTarget::Dir(dir) => {
+                    let dir = dir.clone();
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.muted)
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|this| this.text_color(theme.accent_text))
+                        .child(label)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| this.expand_to_dir(&dir, cx)),
+                        )
+                }
+                CrumbTarget::Current => div()
+                    .text_size(px(12.0))
+                    .text_color(theme.strong)
+                    .child(label),
+            };
+            breadcrumb = breadcrumb.child(item);
+        }
+        let seg = |active: bool, label: &'static str, read: bool, cx: &mut Context<Self>| {
+            div()
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .bg(if active {
+                    theme.accent_soft
+                } else {
+                    theme.panel
+                })
+                .text_size(px(12.0))
+                .text_color(if active {
+                    theme.accent_text
+                } else {
+                    theme.faint
+                })
+                .cursor(CursorStyle::PointingHand)
+                .child(label)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _window, cx| this.set_active_read(read, cx)),
+                )
+        };
+        breadcrumb = breadcrumb
+            .child(div().flex_1())
+            .child(seg(!read_active, "Edição", false, cx))
+            .child(seg(read_active, "Leitura", true, cx));
+
+        let mut main_col = div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(topbar)
+            .child(tabbar)
+            .child(breadcrumb);
         if let Some(tab) = self.active_tab() {
             let view = tab.view.clone();
             main_col = main_col.child(div().flex_1().w_full().relative().child(view));
@@ -2406,7 +2711,15 @@ impl Render for WorkspaceView {
         } else {
             theme.muted
         };
-        let statusbar = div()
+        let word_label = self
+            .active_tab()
+            .map(|tab| format!("{} palavras", tab.view.read(cx).word_count()));
+        let index_label = if self.panels.is_building() {
+            "Índice: construindo…"
+        } else {
+            "Índice: pronto"
+        };
+        let mut statusbar = div()
             .h(px(26.0))
             .w_full()
             .flex()
@@ -2418,7 +2731,17 @@ impl Render for WorkspaceView {
             .border_color(theme.border)
             .text_size(px(12.0))
             .child(div().child(state_title))
-            .child(div().text_color(state_color).child(state_label))
+            .child(div().text_color(state_color).child(state_label));
+        if let Some(words) = word_label {
+            statusbar = statusbar.child(div().text_color(theme.muted).child(words));
+        }
+        statusbar = statusbar
+            .child(
+                div()
+                    .text_color(theme.muted)
+                    .child(format!("{} notas", self.notes_count)),
+            )
+            .child(div().text_color(theme.muted).child(index_label))
             .child(div().flex_1())
             .child(
                 div()
@@ -2426,6 +2749,13 @@ impl Render for WorkspaceView {
                     .child("Ctrl+E ler/editar · Ctrl+S salvar"),
             );
 
+        let center_col = div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(main_col)
+            .child(statusbar);
         let mut root = div()
             .id("nexus-gpui-workspace")
             .flex()
@@ -2433,24 +2763,76 @@ impl Render for WorkspaceView {
             .size_full()
             .bg(theme.bg)
             .text_color(theme.text)
-            .font_family(FONT_SANS)
-            .child(sidebar)
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .child(main_col)
-                    .child(statusbar),
-            );
-        // Painel direito na extrema direita (§2.4/§2.9), depois do editor.
+            .font_family(FONT_SANS);
+        if self.left_open {
+            root = root.child(sidebar);
+        }
+        root = root.child(center_col);
+        // Painel direito depois do editor (§2.4/§2.9); o rail (§2.2) fecha
+        // a extrema direita, como o `far_rail` do egui.
         if self.demo_widgets {
             root = root.child(self.demo_panel(window, cx));
         } else if self.panels.open {
             root = root.child(self.right_panel(window, cx));
         }
-        root
+        root = root.child(self.rail(window, cx));
+
+        // Toasts (§2.2): pilha sobre o canto inferior direito; clique fecha.
+        // Pilha vazia não desenha nada; o retorno é sempre o mesmo tipo.
+        {
+            let mut stack = div()
+                .absolute()
+                .right(px(12.0))
+                .bottom(px(40.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0));
+            for (i, toast) in self.toasts.iter().enumerate() {
+                let (icon, color) = match toast.kind {
+                    ToastKind::Success => (Icon::Check, theme.positive),
+                    ToastKind::Error => (Icon::Close, theme.danger),
+                    ToastKind::Warning => (Icon::Warning, theme.warning),
+                    ToastKind::Info => (Icon::Info, theme.info),
+                };
+                let mut card = div()
+                    .w(px(300.0))
+                    .flex()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(theme.card)
+                    .border_1()
+                    .border_color(color)
+                    .cursor(CursorStyle::PointingHand)
+                    .child(icon.element(15.0, color))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_size(px(12.0)).child(toast.text.clone())),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _window, cx| {
+                            if i < this.toasts.len() {
+                                this.toasts.remove(i);
+                            }
+                            cx.notify();
+                        }),
+                    );
+                if let Some(detail) = &toast.detail {
+                    card = card.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted)
+                            .child(detail.clone()),
+                    );
+                }
+                stack = stack.child(card);
+            }
+            div().relative().size_full().child(root).child(stack)
+        }
     }
 }
 
@@ -3173,9 +3555,10 @@ mod tests {
         assert_eq!(survivors.len(), 3);
         assert_eq!(active, Some(1));
 
-        // Tudo removido: nenhuma ativa.
+        // Ativa removida na cabeça: cai para o índice 0 dos sobreviventes.
         let (survivors, active) = removal_plan(&rels, Some(0), "a.md");
         assert_eq!(survivors.len(), 3);
+        assert_eq!(active, Some(0));
         let only = vec!["a.md".to_string()];
         let (survivors, active) = removal_plan(&only, Some(0), "a.md");
         assert!(survivors.is_empty());
