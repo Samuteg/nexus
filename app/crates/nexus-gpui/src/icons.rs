@@ -77,6 +77,14 @@ const COMMAND: &str = svg_data!(
 const SETTINGS: &str = svg_data!(
     "<circle cx='12' cy='12' r='3.5'/><path d='M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.2 5.2l2.1 2.1M16.7 16.7l2.1 2.1M18.8 5.2l-2.1 2.1M7.3 16.7l-2.1 2.1'/>"
 );
+// Duplicar (lucide "copy" + "+" na folha da frente, para não repetir o Files).
+const COPY: &str = svg_data!(
+    "<rect x='9' y='9' width='12' height='12' rx='2'/><path d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/><path d='M15 12.5v5M12.5 15h5'/>"
+);
+// Pasta (lucide "folder").
+const FOLDER: &str = svg_data!(
+    "<path d='M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.6 3.9A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'/>"
+);
 
 /// Mesmos nomes do `Icon` do egui (subconjunto da fatia 2; cresce com as telas).
 #[allow(dead_code)]
@@ -113,6 +121,10 @@ pub enum Icon {
     Command,
     /// Configurações (rail §2.2; a tela é o item 11).
     Settings,
+    /// Duplicar (menu de contexto da sidebar §2.3).
+    Copy,
+    /// Pasta (nova pasta / árvore, §2.3).
+    Folder,
 }
 
 impl Icon {
@@ -146,6 +158,8 @@ impl Icon {
         Icon::Sparkles,
         Icon::Command,
         Icon::Settings,
+        Icon::Copy,
+        Icon::Folder,
     ];
 
     /// Os bytes SVG inline deste ícone.
@@ -179,6 +193,8 @@ impl Icon {
             Icon::Sparkles => SPARKLES,
             Icon::Command => COMMAND,
             Icon::Settings => SETTINGS,
+            Icon::Copy => COPY,
+            Icon::Folder => FOLDER,
         }
     }
 

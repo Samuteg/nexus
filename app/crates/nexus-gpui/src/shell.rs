@@ -448,6 +448,14 @@ pub struct WorkspaceView {
     panel_focus: Option<FocusHandle>,
     panel_scroll: ScrollHandle,
     panel_shot_focus: bool,
+    // Sidebar de arquivos (§2.3, fatia 6): busca interna + ListNav da árvore.
+    // O teclado mora no div raiz da sidebar (track_focus), como no painel;
+    // `sidebar_search_mode` diz se as teclas editam a busca ou navegam.
+    sidebar_query: String,
+    sidebar_query_cursor: usize,
+    sidebar_search_mode: bool,
+    sidebar_focus: Option<FocusHandle>,
+    tree_nav: ListNav,
 }
 
 /// Favoritos de exemplo do painel dev (título, rel).
@@ -475,6 +483,7 @@ fn demo_row_id(favorites: bool, i: usize) -> &'static str {
     }
 }
 
+#[derive(Clone)]
 struct TreeRow {
     rel: String,
     name: String,
@@ -499,6 +508,35 @@ fn flatten_tree(
             flatten_tree(&node.children, collapsed, depth + 1, out);
         }
     }
+}
+
+/// Filtro da busca da sidebar (§2.3, espelha `filter_tree_rows` do egui):
+/// mantém as linhas cujo nome casa (sem distinguir caixa) e todas as
+/// pastas ancestrais delas, para a árvore filtrada continuar navegável.
+/// Opera sobre as linhas visíveis (já achatadas); query vazia = tudo.
+pub fn filter_tree_rows(rows: &[TreeRow], query: &str) -> Vec<TreeRow> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return rows.to_vec();
+    }
+    let mut keep: HashSet<String> = HashSet::new();
+    for row in rows {
+        if row.name.to_lowercase().contains(&q) {
+            keep.insert(row.rel.clone());
+            let mut path = row.rel.as_str();
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                if parent.is_empty() {
+                    break;
+                }
+                keep.insert(parent.to_string());
+                path = parent;
+            }
+        }
+    }
+    rows.iter()
+        .filter(|row| keep.contains(&row.rel))
+        .cloned()
+        .collect()
 }
 
 impl WorkspaceView {
@@ -563,6 +601,11 @@ impl WorkspaceView {
             panel_focus: None,
             panel_scroll: ScrollHandle::default(),
             panel_shot_focus: false,
+            sidebar_query: String::new(),
+            sidebar_query_cursor: 0,
+            sidebar_search_mode: false,
+            sidebar_focus: None,
+            tree_nav: ListNav::new(),
         }
     }
 
@@ -859,6 +902,125 @@ impl WorkspaceView {
         self.selected_dir = rel.to_string();
         self.persist_workspace(cx);
         cx.notify();
+    }
+
+    /// Linhas visíveis da árvore já filtradas pela busca da sidebar (§2.3).
+    fn filtered_tree_rows(&self) -> Vec<TreeRow> {
+        let mut rows = Vec::new();
+        flatten_tree(&self.tree, &self.collapsed, 0, &mut rows);
+        filter_tree_rows(&rows, &self.sidebar_query)
+    }
+
+    fn ensure_sidebar_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_focus.is_none() {
+            self.sidebar_focus = Some(cx.focus_handle());
+        }
+        let fh = self.sidebar_focus.clone().unwrap();
+        window.focus(&fh, cx);
+    }
+
+    /// Clique no campo de busca da sidebar: o teclado passa a editar a
+    /// query (as setas continuam movendo a seleção, como no painel Search).
+    fn on_sidebar_search_click(
+        &mut self,
+        _ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_search_mode = true;
+        self.sidebar_query_cursor = self.sidebar_query.len();
+        self.ensure_sidebar_focus(window, cx);
+        cx.notify();
+    }
+
+    fn activate_tree_row(&mut self, row: &TreeRow, window: &mut Window, cx: &mut Context<Self>) {
+        if row.is_dir {
+            self.toggle_dir(&row.rel.clone(), cx);
+        } else {
+            self.open_rel(&row.rel.clone(), window, cx);
+        }
+    }
+
+    /// Teclado da sidebar (§2.3): no modo busca, as setas movem a seleção
+    /// da árvore e Enter ativa a linha (mesma divisão do painel Search);
+    /// no modo árvore, ↑↓/Home/End navegam, Enter/Espaço ativam, ←/→
+    /// recolhem/expandem pasta e Esc devolve o foco ao editor.
+    fn on_sidebar_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let rows = self.filtered_tree_rows();
+        let n = rows.len();
+        if self.sidebar_search_mode {
+            match key {
+                "escape" => {
+                    self.sidebar_query.clear();
+                    self.sidebar_query_cursor = 0;
+                    self.tree_nav.reset();
+                    self.sidebar_search_mode = false;
+                }
+                "enter" => {
+                    if let Some(row) = rows.get(self.tree_nav.selected()).cloned() {
+                        self.activate_tree_row(&row, window, cx);
+                    }
+                }
+                "up" => {
+                    self.tree_nav.handle_key(n, ListNavKey::Up, true);
+                }
+                "down" => {
+                    self.tree_nav.handle_key(n, ListNavKey::Down, true);
+                }
+                "home" => {
+                    self.tree_nav.handle_key(n, ListNavKey::Home, true);
+                }
+                "end" => {
+                    self.tree_nav.handle_key(n, ListNavKey::End, true);
+                }
+                _ => {
+                    apply_text_key(&mut self.sidebar_query, &mut self.sidebar_query_cursor, ev);
+                    self.tree_nav.reset();
+                }
+            }
+            cx.notify();
+            return;
+        }
+        match key {
+            "up" => {
+                self.tree_nav.handle_key(n, ListNavKey::Up, true);
+                cx.notify();
+            }
+            "down" => {
+                self.tree_nav.handle_key(n, ListNavKey::Down, true);
+                cx.notify();
+            }
+            "home" => {
+                self.tree_nav.handle_key(n, ListNavKey::Home, true);
+                cx.notify();
+            }
+            "end" => {
+                self.tree_nav.handle_key(n, ListNavKey::End, true);
+                cx.notify();
+            }
+            "enter" | "space" => {
+                if let Some(row) = rows.get(self.tree_nav.selected()).cloned() {
+                    self.activate_tree_row(&row, window, cx);
+                }
+            }
+            "left" | "right" => {
+                if let Some(row) = rows.get(self.tree_nav.selected()).cloned() {
+                    if row.is_dir {
+                        if key == "left" {
+                            self.collapsed.insert(row.rel.clone());
+                        } else {
+                            self.collapsed.remove(&row.rel);
+                        }
+                        self.selected_dir = row.rel.clone();
+                        self.persist_workspace(cx);
+                        cx.notify();
+                    }
+                }
+            }
+            "escape" => self.focus_active(window, cx),
+            _ => {}
+        }
     }
 
     fn on_toggle_panels(
@@ -2310,9 +2472,21 @@ impl Render for WorkspaceView {
         self.prune_toasts();
         let theme = self.theme.clone();
 
-        // Sidebar: arvore do vault.
-        let mut rows: Vec<TreeRow> = Vec::new();
-        flatten_tree(&self.tree, &self.collapsed, 0, &mut rows);
+        // Sidebar: arvore do vault filtrada pela busca interna (§2.3).
+        let all_rows_len = {
+            let mut r = Vec::new();
+            flatten_tree(&self.tree, &self.collapsed, 0, &mut r);
+            r.len()
+        };
+        let rows = self.filtered_tree_rows();
+        let filtered_len = rows.len();
+        self.tree_nav.clamp(filtered_len);
+        let tree_selected = self.tree_nav.selected();
+        let tree_keyboard_active = !self.sidebar_search_mode
+            && self
+                .sidebar_focus
+                .as_ref()
+                .is_some_and(|h| h.is_focused(window));
         let active_rel = self.active_tab().map(|t| t.rel.clone());
         let mut tree_div = div()
             .id("nexus-tree-scroll")
@@ -2321,8 +2495,9 @@ impl Render for WorkspaceView {
             .track_scroll(&self.scroll)
             .flex()
             .flex_col();
-        for row in rows {
-            let is_active = !row.is_dir && active_rel.as_deref() == Some(row.rel.as_str());
+        for (row_idx, row) in rows.into_iter().enumerate() {
+            let is_active = !row.is_dir && active_rel.as_deref() == Some(row.rel.as_str())
+                || (tree_keyboard_active && row_idx == tree_selected);
             let rel_click = row.rel.clone();
             let is_dir = row.is_dir;
             let name = row.name.clone();
@@ -2368,6 +2543,9 @@ impl Render for WorkspaceView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _ev, window, cx| {
+                                this.tree_nav.select(row_idx);
+                                this.sidebar_search_mode = false;
+                                this.ensure_sidebar_focus(window, cx);
                                 if is_dir {
                                     this.toggle_dir(&rel_click, cx);
                                 } else {
@@ -2402,8 +2580,93 @@ impl Render for WorkspaceView {
             }
             tree_div = tree_div.child(row_div);
         }
+        if filtered_len == 0 {
+            if !self.sidebar_query.trim().is_empty() {
+                tree_div = tree_div.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(16.0))
+                        .text_size(px(12.0))
+                        .text_color(theme.muted)
+                        .child("Nenhuma nota correspondente"),
+                );
+            } else if all_rows_len == 0 {
+                tree_div = tree_div.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(theme.strong)
+                                .child("Vazio"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.muted)
+                                .child("Crie sua primeira nota para começar"),
+                        ),
+                );
+            }
+        }
 
-        let sidebar = div()
+        // Campo de busca da sidebar (§2.3): clique foca e o teclado edita a
+        // query no handler da raiz (modo busca); vazio mostra o hint do egui.
+        let query_cursor = self.sidebar_query_cursor.min(self.sidebar_query.len());
+        let (query_text, query_color) = if self.sidebar_query.is_empty() {
+            (
+                if self.sidebar_search_mode {
+                    "▍".to_string()
+                } else {
+                    "Buscar notas".to_string()
+                },
+                theme.faint,
+            )
+        } else if self.sidebar_search_mode {
+            (
+                format!(
+                    "{}▍{}",
+                    &self.sidebar_query[..query_cursor],
+                    &self.sidebar_query[query_cursor..]
+                ),
+                theme.text,
+            )
+        } else {
+            (self.sidebar_query.clone(), theme.text)
+        };
+        let search_block = div().px(px(12.0)).pt(px(10.0)).pb(px(6.0)).child(
+            div()
+                .id("sidebar-search")
+                .h(px(32.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .rounded(px(8.0))
+                .bg(theme.bg)
+                .border_1()
+                .border_color(theme.border_soft)
+                .child(Icon::Search.element(14.0, theme.muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(13.0))
+                        .text_color(query_color)
+                        .child(query_text),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(Self::on_sidebar_search_click),
+                ),
+        );
+
+        let mut sidebar = div()
+            .id("nexus-gpui-sidebar")
             .w(px(260.0))
             .flex_shrink(0.0)
             .h_full()
@@ -2424,6 +2687,13 @@ impl Render for WorkspaceView {
                     .text_size(px(13.0))
                     .child(self.vault_name.clone()),
             )
+            .child(search_block)
+            .child(
+                div()
+                    .px(px(12.0))
+                    .pb(px(4.0))
+                    .child(widgets::section_label("ARQUIVOS", &theme)),
+            )
             .child(tree_div)
             .child(
                 div()
@@ -2433,8 +2703,17 @@ impl Render for WorkspaceView {
                     .border_color(theme.border)
                     .text_size(px(11.0))
                     .text_color(theme.faint)
-                    .child(format!("{} notas · Armazenamento local", self.notes_count)),
+                    .child(if self.sidebar_query.trim().is_empty() {
+                        format!("{} notas · Armazenamento local", self.notes_count)
+                    } else {
+                        format!("{} itens · Armazenamento local", filtered_len)
+                    }),
             );
+        sidebar = sidebar.on_key_down(cx.listener(Self::on_sidebar_key));
+        if let Some(handle) = &self.sidebar_focus {
+            let handle = handle.clone();
+            sidebar = sidebar.track_focus(&handle);
+        }
 
         // Barra de abas.
         let mut tabbar = div()
@@ -3402,6 +3681,42 @@ mod tests {
             is_dir: false,
             children: Vec::new(),
         }
+    }
+
+    fn tree_row(rel: &str, name: &str, is_dir: bool, depth: usize) -> TreeRow {
+        TreeRow {
+            rel: rel.to_string(),
+            name: name.to_string(),
+            is_dir,
+            depth,
+        }
+    }
+
+    #[test]
+    fn filter_tree_rows_keeps_matches_and_ancestors() {
+        let rows = vec![
+            tree_row("receitas", "receitas", true, 0),
+            tree_row("receitas/bolo.md", "bolo.md", false, 1),
+            tree_row("receitas/sopa.md", "sopa.md", false, 1),
+            tree_row("viagem.md", "viagem.md", false, 0),
+        ];
+        // Query vazia (ou só espaços): tudo, na ordem.
+        assert_eq!(filter_tree_rows(&rows, "").len(), 4);
+        assert_eq!(filter_tree_rows(&rows, "   ").len(), 4);
+        // Match na nota: mantém a nota e a pasta ancestral, cai o resto.
+        let kept = filter_tree_rows(&rows, "BOLO");
+        let rels: Vec<&str> = kept.iter().map(|r| r.rel.as_str()).collect();
+        assert_eq!(rels, vec!["receitas", "receitas/bolo.md"]);
+        // Match na raiz: só ela.
+        let kept = filter_tree_rows(&rows, "viagem");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].rel, "viagem.md");
+        // Match só na pasta: a pasta fica, os filhos não vêm de brinde.
+        let kept = filter_tree_rows(&rows, "receitas");
+        let rels: Vec<&str> = kept.iter().map(|r| r.rel.as_str()).collect();
+        assert_eq!(rels, vec!["receitas"]);
+        // Sem match: vazio (a tela mostra "Nenhuma nota correspondente").
+        assert!(filter_tree_rows(&rows, "xyz").is_empty());
     }
 
     #[test]
