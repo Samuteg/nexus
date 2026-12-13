@@ -9,56 +9,27 @@ use crate::list_nav::{
     ListActivate, ListDismiss, ListDown, ListEnd, ListHome, ListNav, ListNavKey, ListUp,
     LIST_KEY_CONTEXT,
 };
+use crate::panels::{
+    one_line_truncate, tag_count_label, truncate_heading, PanelKind, PanelStatus, PanelsState,
+};
 use crate::theme::{Theme, FONT_SANS};
 use crate::widgets;
 use gpui::prelude::*;
 use gpui::{
-    div, px, App, Context, CursorStyle, Entity, FocusHandle, Focusable, InteractiveElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render, ScrollHandle,
-    StatefulInteractiveElement, Window,
+    div, px, App, Context, CursorStyle, ElementId, Entity, FocusHandle, Focusable,
+    InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render,
+    ScrollHandle, StatefulInteractiveElement, Window,
 };
 use nexus_service::service::EditorService;
-use nexus_storage::index::{Index as StorageIndex, IndexedNote};
 use nexus_storage::vault::{TreeNode, Vault};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 pub enum ScreenKind {
     Welcome,
     Workspace(Entity<WorkspaceView>),
-}
-
-/// Índice mínimo de completion a partir dos nomes do vault (títulos/rels;
-/// sem conteúdo) — o mesmo do spike F2.
-fn completion_index(vault: &Vault) -> StorageIndex {
-    let mut index = StorageIndex::default();
-    let mut entries: BTreeMap<String, IndexedNote> = BTreeMap::new();
-    for rel in vault.notes.keys() {
-        let title = Path::new(rel)
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| rel.clone());
-        entries.insert(
-            rel.clone(),
-            IndexedNote {
-                rel: rel.clone(),
-                title,
-                content: String::new(),
-                lower: rel.to_lowercase(),
-                tags: Vec::new(),
-                links: Vec::new(),
-                headings: Vec::new(),
-                words: 0,
-                chars: 0,
-                mtime: None,
-                tasks: Vec::new(),
-            },
-        );
-    }
-    index.entries = entries;
-    index
 }
 
 /// Vault de demonstração temporário (mesmos arquivos do spike F2).
@@ -80,6 +51,28 @@ pub fn demo_vault_dir() -> PathBuf {
             "# Segunda nota\n\nOutra vizinha do completion.\n",
         );
     }
+    dir
+}
+
+/// Vault de demonstração dos painéis (`--panels`, F4 fatia 4a): arquivos
+/// determinísticos (reescritos a cada abertura) com tags, headings e links
+/// nos dois sentidos, para as capturas Search/Tags/Outline/Conexões terem
+/// dado real e estável.
+pub fn panels_demo_vault_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join("nexus-gpui-panels-demo");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(
+        dir.join("receitas.md"),
+        "# Receitas\n\nBolo de cenoura com cobertura.\n\n#cozinha #doce\n\n## Ingredientes\n\n- [ ] comprar cenoura\n\nVeja [[viagem]].\n",
+    );
+    let _ = std::fs::write(
+        dir.join("viagem.md"),
+        "# Viagem\n\nRoteiro para a serra. Veja [[receitas]].\n\n#viagem #cozinha\n",
+    );
+    let _ = std::fs::write(
+        dir.join("trilha.md"),
+        "# Trilha\n\nTrilha na serra.\n\n#viagem\n",
+    );
     dir
 }
 
@@ -132,7 +125,6 @@ struct Tab {
 
 pub struct WorkspaceView {
     service: Rc<RefCell<EditorService>>,
-    index: Rc<StorageIndex>,
     theme: Theme,
     vault_name: String,
     tree: Vec<TreeNode>,
@@ -151,6 +143,13 @@ pub struct WorkspaceView {
     demo_unstarred: HashSet<usize>,
     demo_status: String,
     demo_scroll: ScrollHandle,
+    // Painéis reais da F4 fatia 4a (Search/Tags/Outline/Conexões no painel
+    // direito, sobre o índice do serviço). Favoritos/Hoje ficam reservados
+    // desabilitados até os contratos §3.6/§3.3 — sem dado falso.
+    panels: PanelsState,
+    panel_focus: Option<FocusHandle>,
+    panel_scroll: ScrollHandle,
+    panel_shot_focus: bool,
 }
 
 /// Favoritos de exemplo do painel dev (título, rel).
@@ -206,13 +205,11 @@ fn flatten_tree(
 
 impl WorkspaceView {
     fn from_vault(vault: Vault, theme: Theme, metrics_enabled: bool) -> Self {
-        let index = Rc::new(completion_index(&vault));
         let vault_name = vault.name.clone();
         let tree = vault.tree.clone();
         let notes_count = vault.notes.len();
         Self {
             service: Rc::new(RefCell::new(EditorService::new(vault))),
-            index,
             theme,
             vault_name,
             tree,
@@ -228,6 +225,10 @@ impl WorkspaceView {
             demo_unstarred: HashSet::new(),
             demo_status: String::new(),
             demo_scroll: ScrollHandle::default(),
+            panels: PanelsState::default(),
+            panel_focus: None,
+            panel_scroll: ScrollHandle::default(),
+            panel_shot_focus: false,
         }
     }
 
@@ -269,7 +270,6 @@ impl WorkspaceView {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| rel.to_string());
         let service = self.service.clone();
-        let index = self.index.clone();
         let theme = self.theme.clone();
         let metrics = self.metrics_enabled;
         let rel_owned = rel.to_string();
@@ -279,7 +279,6 @@ impl WorkspaceView {
                 cx.focus_handle(),
                 note,
                 service,
-                Some(index),
                 theme,
                 title_owned,
                 rel_owned,
@@ -335,6 +334,21 @@ impl WorkspaceView {
         self.set_active_read(!self.active_is_read(cx), cx);
     }
 
+    fn on_toggle_panels(
+        &mut self,
+        _ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.panels.open = !self.panels.open;
+        if self.panels.open {
+            self.focus_panel(window, cx);
+        } else {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
     fn active_is_read(&self, cx: &Context<Self>) -> bool {
         self.active
             .and_then(|i| self.tabs.get(i))
@@ -383,6 +397,169 @@ impl WorkspaceView {
                 window.focus(&handle, cx);
             }
         }
+    }
+
+    /// F4 fatia 4a: liga o painel direito real (já nasce aberto; este
+    /// método existe para a CLI `--panels` deixar isso explícito).
+    pub fn set_panels_enabled(&mut self, on: bool) {
+        self.panels.open = on;
+    }
+
+    pub fn set_initial_panel(&mut self, kind: PanelKind) {
+        self.panels.active = kind;
+        self.panels.open = true;
+    }
+
+    /// Query inicial da busca (seed de captura `--search=…`).
+    pub fn set_search_seed(&mut self, query: &str) {
+        self.panels.set_query(query.to_string());
+    }
+
+    /// Para a captura `--shot --panels` nascer com o painel focado (anel
+    /// visível). Num uso normal quem foca o painel é o clique/Enter nele.
+    pub fn set_panel_shot_focus(&mut self, on: bool) {
+        self.panel_shot_focus = on;
+    }
+
+    pub fn ensure_panel_focus(&mut self, cx: &mut Context<Self>) {
+        if self.panel_focus.is_none() {
+            self.panel_focus = Some(cx.focus_handle());
+        }
+    }
+
+    pub fn focus_panel_if_enabled(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel_shot_focus && self.panels.open {
+            if let Some(handle) = &self.panel_focus {
+                let handle = handle.clone();
+                window.focus(&handle, cx);
+            }
+        }
+    }
+
+    /// Drena `poll_events` (incl. `IndexStateChanged`) e sincroniza os
+    /// painéis com o índice real. Chamada no início de cada `render`:
+    /// o estado autoritativo vem de `index_state()` no `refresh`, então
+    /// funciona mesmo quando um `EditorView` drenou a fila antes.
+    fn poll_panels(&mut self) {
+        let active_rel = self.active_tab().map(|t| t.rel.clone());
+        let mut service = self.service.borrow_mut();
+        let _events = service.poll_events();
+        self.panels.refresh(&mut service, active_rel.as_deref());
+    }
+
+    fn focus_panel(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = &self.panel_focus {
+            let handle = handle.clone();
+            window.focus(&handle, cx);
+        }
+    }
+
+    /// Salto do Outline: pede ao editor da aba ativa para ir à linha.
+    fn jump_to_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.active {
+            if let Some(tab) = self.tabs.get(i) {
+                let view = tab.view.clone();
+                view.update(cx, |v, cx| v.go_to_line(line, window, cx));
+            }
+        }
+        self.focus_active(window, cx);
+    }
+
+    /// Enter/click do painel ativo: abre hit/tag→busca/heading/linha.
+    fn activate_selected_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panels.is_building() {
+            return;
+        }
+        match self.panels.active {
+            PanelKind::Search => {
+                if let Some(rel) = self.panels.selected_hit_rel() {
+                    self.open_rel(&rel, window, cx);
+                }
+            }
+            PanelKind::Tags => {
+                if let Some(tag) = self.panels.selected_tag() {
+                    self.panels.apply_tag(&tag);
+                    self.focus_panel(window, cx);
+                }
+            }
+            PanelKind::Outline => {
+                if let Some(heading) = self.panels.selected_heading() {
+                    self.jump_to_line(heading.line, window, cx);
+                }
+            }
+            PanelKind::Connections => {
+                if let Some(row) = self.panels.selected_conn_row().cloned() {
+                    match row.open_rel {
+                        Some(rel) => self.open_rel(&rel, window, cx),
+                        None => {
+                            self.panels.message = format!(
+                                "\"{}\" é um link quebrado — criar a nota chega com os diálogos (§2.11).",
+                                row.label
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Teclado do painel direito (foco dele): ↑↓/Home/End navegam a lista
+    /// do painel ativo, Enter abre, Esc fecha e devolve o foco ao editor.
+    /// Na busca, o campo divide o teclado (setas navegam, o resto digita).
+    fn on_panel_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        match ks.key.as_ref() {
+            "up" => {
+                self.panels.handle_nav_key(ListNavKey::Up);
+            }
+            "down" => {
+                self.panels.handle_nav_key(ListNavKey::Down);
+            }
+            "home" => {
+                self.panels.handle_nav_key(ListNavKey::Home);
+            }
+            "end" => {
+                self.panels.handle_nav_key(ListNavKey::End);
+            }
+            "enter" => {
+                self.activate_selected_panel(window, cx);
+                return;
+            }
+            "escape" => {
+                self.panels.open = false;
+                self.focus_active(window, cx);
+                cx.notify();
+                return;
+            }
+            "backspace" if self.panels.active == PanelKind::Search => {
+                self.panels.backspace_query();
+            }
+            "delete" if self.panels.active == PanelKind::Search => {
+                self.panels.delete_query();
+            }
+            "left" if self.panels.active == PanelKind::Search => {
+                self.panels.query_cursor_left();
+            }
+            "right" if self.panels.active == PanelKind::Search => {
+                self.panels.query_cursor_right();
+            }
+            _ => {
+                if self.panels.active == PanelKind::Search
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.platform
+                {
+                    if let Some(chars) = &ks.key_char {
+                        let text: String = chars.chars().filter(|c| !c.is_control()).collect();
+                        if !text.is_empty() {
+                            self.panels.insert_query(&text);
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn demo_activate_selected(&mut self) {
@@ -687,6 +864,481 @@ impl WorkspaceView {
             )
     }
 
+    /// Painel direito real (F4 fatia 4a): seletor Search/Tags/Estrutura/
+    /// Conexões + slots reservados Favoritos/Hoje (desabilitados até
+    /// §3.6/§3.3) + o conteúdo do painel ativo sobre o índice real.
+    fn right_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl gpui::IntoElement {
+        let theme = self.theme.clone();
+        let panel_focused = self
+            .panel_focus
+            .as_ref()
+            .is_some_and(|h| h.is_focused(window));
+        let active_rel = self.active_tab().map(|t| t.rel.clone());
+
+        // Seletor de painel (com os dois slots aguardando contrato).
+        let mut selector = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(10.0));
+        // Grade 2×2: os quatro rótulos não cabem numa linha só de 300px.
+        let add_kind_row = |kinds: &[PanelKind]| {
+            let mut row = div().flex().items_center().gap(px(6.0));
+            for &kind in kinds {
+                row = row.child(widgets::ghost_button(
+                    match kind {
+                        PanelKind::Search => "panel-sel-search",
+                        PanelKind::Tags => "panel-sel-tags",
+                        PanelKind::Outline => "panel-sel-outline",
+                        PanelKind::Connections => "panel-sel-connections",
+                    },
+                    kind.label(),
+                    &theme,
+                    self.panels.active == kind,
+                    cx.listener(move |this, _ev, window, cx| {
+                        this.panels.active = kind;
+                        this.panels.open = true;
+                        this.focus_panel(window, cx);
+                        cx.notify();
+                    }),
+                ));
+            }
+            row
+        };
+        selector = selector
+            .child(add_kind_row(&[PanelKind::Search, PanelKind::Tags]))
+            .child(add_kind_row(&[PanelKind::Outline, PanelKind::Connections]));
+        let mut row2 = div().flex().items_center().gap(px(6.0));
+        for (id, label) in [
+            ("panel-sel-favorites", "Favoritos"),
+            ("panel-sel-today", "Hoje"),
+        ] {
+            row2 = row2.child(widgets::button(
+                id,
+                label,
+                &theme,
+                widgets::ButtonKind::Ghost,
+                false,
+                false,
+                |_ev, _window, _cx| {},
+            ));
+        }
+        selector = selector
+            .child(row2)
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(theme.faint)
+                    .child("Favoritos e Hoje aguardam os contratos §3.6/§3.3."),
+            )
+            .child(widgets::divider(&theme));
+
+        // Conteúdo do painel ativo.
+        let building = self.panels.building_status();
+        let mut content = div().flex().flex_col().gap(px(8.0));
+        if let Some(PanelStatus::Building { done, total }) = building {
+            let body = if total > 0 {
+                format!(
+                    "{done} de {total} notas indexadas. Os painéis ficam disponíveis em instantes."
+                )
+            } else {
+                "Os painéis ficam disponíveis em instantes.".to_string()
+            };
+            content = content.child(widgets::loading_state("Indexando o vault…", body, &theme));
+        } else {
+            match self.panels.active {
+                PanelKind::Search => {
+                    content = content.child(self.search_panel_content(
+                        &theme,
+                        panel_focused,
+                        &active_rel,
+                        cx,
+                    ));
+                }
+                PanelKind::Tags => {
+                    content = self.tags_panel_content(content, &theme, panel_focused, cx);
+                }
+                PanelKind::Outline => {
+                    content = self.outline_panel_content(content, &theme, panel_focused, cx);
+                }
+                PanelKind::Connections => {
+                    content = self.connections_panel_content(
+                        content,
+                        &theme,
+                        panel_focused,
+                        &active_rel,
+                        cx,
+                    );
+                }
+            }
+        }
+
+        let mut footer = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(theme.border_soft);
+        if !self.panels.message.is_empty() {
+            footer = footer.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.warning)
+                    .child(self.panels.message.clone()),
+            );
+        }
+        footer = footer.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(widgets::kbd("↑↓", &theme))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.faint)
+                        .child("navegar"),
+                )
+                .child(widgets::kbd("Enter", &theme))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.faint)
+                        .child("abrir"),
+                )
+                .child(widgets::kbd("Esc", &theme))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.faint)
+                        .child("fechar"),
+                ),
+        );
+
+        let mut panel = div()
+            .id("nexus-gpui-right-panel")
+            .w(px(300.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme.panel)
+            .border_l_1()
+            .border_color(theme.border)
+            .on_key_down(cx.listener(Self::on_panel_key))
+            .child(selector)
+            .child(
+                div()
+                    .id("nexus-gpui-panels-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.panel_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(10.0))
+                    .child(content),
+            )
+            .child(footer);
+        if let Some(handle) = &self.panel_focus {
+            panel = panel.track_focus(handle);
+        }
+        panel
+    }
+
+    fn search_panel_content(
+        &mut self,
+        theme: &Theme,
+        panel_focused: bool,
+        active_rel: &Option<String>,
+        cx: &mut Context<Self>,
+    ) -> impl gpui::IntoElement {
+        let theme = theme.clone();
+        let query = self.panels.query.clone();
+        let cursor = self.panels.query_cursor.min(query.len());
+        let field_text = if query.is_empty() {
+            None
+        } else {
+            Some(format!("{}▍{}", &query[..cursor], &query[cursor..]))
+        };
+        let field = div()
+            .id("panel-search-field")
+            .h(px(38.0))
+            .w_full()
+            .flex()
+            .items_center()
+            .px(px(12.0))
+            .rounded(px(8.0))
+            .bg(theme.bg)
+            .border_1()
+            .border_color(theme.border)
+            .text_size(px(13.0))
+            .child(match field_text {
+                Some(text) => div().child(text),
+                None => div()
+                    .text_color(theme.faint)
+                    .child("Buscar títulos, textos e #tags…"),
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, cx| {
+                    this.focus_panel(window, cx);
+                }),
+            );
+
+        let mut col = div().flex().flex_col().gap(px(8.0)).child(field);
+        match self.panels.search_status() {
+            PanelStatus::Building { .. } => {}
+            PanelStatus::Empty if query.trim().is_empty() => {
+                col = col
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.muted)
+                            .child("Digite para pesquisar em todo o vault."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(widgets::kbd("Ctrl+F", &theme))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.faint)
+                                    .child("abre a busca"),
+                            ),
+                    );
+            }
+            PanelStatus::Empty => {
+                col = col.child(widgets::empty_state(
+                    Icon::Search,
+                    "Nada encontrado",
+                    "Tente outra palavra ou busque por uma #tag.",
+                    &theme,
+                ));
+            }
+            PanelStatus::Ready => {
+                col = col.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.faint)
+                        .child(format!(
+                            "{} resultado(s) para “{}”",
+                            self.panels.hits.len(),
+                            query
+                        )),
+                );
+                let hits = self.panels.hits.clone();
+                let selected = self.panels.search_nav.selected();
+                for (i, hit) in hits.iter().enumerate() {
+                    let snippet = one_line_truncate(&hit.snippet, 90);
+                    let subtitle = if snippet.is_empty() {
+                        hit.rel.clone()
+                    } else {
+                        snippet
+                    };
+                    let rel = hit.rel.clone();
+                    col = col.child(widgets::list_row_dyn(
+                        ElementId::Name(format!("panel-search-{i}").into()),
+                        &hit.title,
+                        Some(&subtitle),
+                        active_rel.as_deref() == Some(hit.rel.as_str()),
+                        panel_focused && i == selected,
+                        0.0,
+                        &theme,
+                        cx.listener(move |this, _ev, window, cx| {
+                            this.panels.search_nav.select(i);
+                            let rel = rel.clone();
+                            this.open_rel(&rel, window, cx);
+                        }),
+                    ));
+                }
+            }
+        }
+        col
+    }
+
+    fn tags_panel_content(
+        &mut self,
+        col: gpui::Div,
+        theme: &Theme,
+        panel_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = col.child(widgets::section_label("Tags", theme)).child(
+            div()
+                .text_size(px(14.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.strong)
+                .child("Tags do vault"),
+        );
+        if self.panels.tags_status() == PanelStatus::Empty {
+            return col.child(widgets::empty_state(
+                Icon::Tag,
+                "Sem tags ainda",
+                "Escreva #assunto numa nota ou tags no cabeçalho YAML.",
+                theme,
+            ));
+        }
+        let tags = self.panels.tags.clone();
+        let selected = self.panels.tags_nav.selected();
+        for (i, (tag, count)) in tags.iter().enumerate() {
+            let label = format!("#{tag}");
+            let count_label = tag_count_label(*count);
+            let tag_owned = tag.clone();
+            col = col.child(widgets::list_row_dyn(
+                ElementId::Name(format!("panel-tag-{i}").into()),
+                &label,
+                Some(&count_label),
+                false,
+                panel_focused && i == selected,
+                0.0,
+                theme,
+                cx.listener(move |this, _ev, window, cx| {
+                    this.panels.tags_nav.select(i);
+                    this.panels.apply_tag(&tag_owned);
+                    this.focus_panel(window, cx);
+                    cx.notify();
+                }),
+            ));
+        }
+        col
+    }
+
+    fn outline_panel_content(
+        &mut self,
+        col: gpui::Div,
+        theme: &Theme,
+        panel_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = col.child(widgets::section_label("Estrutura", theme)).child(
+            div()
+                .text_size(px(14.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.strong)
+                .child("Títulos da nota"),
+        );
+        if !self.panels.has_active() {
+            return col.child(widgets::empty_state(
+                Icon::ListTree,
+                "Nenhuma nota aberta",
+                "Abra uma nota para ver seus títulos.",
+                theme,
+            ));
+        }
+        if self.panels.outline_status() == PanelStatus::Empty {
+            return col.child(widgets::empty_state(
+                Icon::ListTree,
+                "Sem títulos nesta nota",
+                "Títulos com # aparecem aqui.",
+                theme,
+            ));
+        }
+        let headings = self.panels.headings.clone();
+        let selected = self.panels.outline_nav.selected();
+        for (i, heading) in headings.iter().enumerate() {
+            let title = truncate_heading(&heading.text);
+            let indent = (heading.level.saturating_sub(1) as f32) * 14.0;
+            let line = heading.line;
+            col = col.child(widgets::list_row_dyn(
+                ElementId::Name(format!("panel-outline-{i}").into()),
+                &title,
+                None,
+                false,
+                panel_focused && i == selected,
+                indent,
+                theme,
+                cx.listener(move |this, _ev, window, cx| {
+                    this.panels.outline_nav.select(i);
+                    this.jump_to_line(line, window, cx);
+                }),
+            ));
+        }
+        col
+    }
+
+    fn connections_panel_content(
+        &mut self,
+        col: gpui::Div,
+        theme: &Theme,
+        panel_focused: bool,
+        active_rel: &Option<String>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = col.child(widgets::section_label("Conexões", theme)).child(
+            div()
+                .text_size(px(14.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.strong)
+                .child("Conexões da nota"),
+        );
+        if !self.panels.has_active() {
+            return col.child(widgets::empty_state(
+                Icon::Network,
+                "Nenhuma nota aberta",
+                "Abra uma nota para ver backlinks, links de saída e relacionadas.",
+                theme,
+            ));
+        }
+        if self.panels.connections_status() == PanelStatus::Empty {
+            return col.child(widgets::empty_state(
+                Icon::Network,
+                "Sem conexões",
+                "Links de entrada e saída aparecem aqui.",
+                theme,
+            ));
+        }
+        let rows = self.panels.conn_rows.clone();
+        let selected = self.panels.conn_nav.selected();
+        let mut prev_section: Option<&'static str> = None;
+        for (i, row) in rows.iter().enumerate() {
+            if prev_section != Some(row.section) {
+                col = col.child(widgets::section_label(row.section, theme));
+                prev_section = Some(row.section);
+            }
+            let open_rel = row.open_rel.clone();
+            let label = row.label.clone();
+            col = col.child(widgets::list_row_dyn(
+                ElementId::Name(format!("panel-conn-{i}").into()),
+                &row.label,
+                row.subtitle.as_deref(),
+                row.open_rel.is_some()
+                    && active_rel
+                        .as_deref()
+                        .is_some_and(|active| row.open_rel.as_deref() == Some(active)),
+                panel_focused && i == selected,
+                0.0,
+                theme,
+                cx.listener(move |this, _ev, window, cx| {
+                    this.panels.conn_nav.select(i);
+                    match &open_rel {
+                        Some(rel) => {
+                            let rel = rel.clone();
+                            this.open_rel(&rel, window, cx);
+                        }
+                        None => {
+                            this.panels.message = format!(
+                                "\"{label}\" é um link quebrado — criar a nota chega com os diálogos (§2.11)."
+                            );
+                            cx.notify();
+                        }
+                    }
+                }),
+            ));
+        }
+        col
+    }
+
     fn active_tab(&self) -> Option<&Tab> {
         self.active.and_then(|i| self.tabs.get(i))
     }
@@ -694,6 +1346,7 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.poll_panels();
         let theme = self.theme.clone();
 
         // Sidebar: arvore do vault.
@@ -849,6 +1502,21 @@ impl Render for WorkspaceView {
             tabbar = tabbar.child(chip);
         }
         tabbar = tabbar.child(div().flex_1());
+        tabbar = tabbar.child(
+            div()
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(theme.border)
+                .text_size(px(12.0))
+                .child(if self.panels.open {
+                    "Fechar painéis"
+                } else {
+                    "Painéis"
+                })
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_toggle_panels)),
+        );
         if self.active.is_some() {
             let mode_label = if self.active_is_read(cx) {
                 "Editar"
@@ -925,19 +1593,23 @@ impl Render for WorkspaceView {
             .bg(theme.bg)
             .text_color(theme.text)
             .font_family(FONT_SANS)
-            .child(sidebar);
+            .child(sidebar)
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(main_col)
+                    .child(statusbar),
+            );
+        // Painel direito na extrema direita (§2.4/§2.9), depois do editor.
         if self.demo_widgets {
             root = root.child(self.demo_panel(window, cx));
+        } else if self.panels.open {
+            root = root.child(self.right_panel(window, cx));
         }
-        root.child(
-            div()
-                .flex_1()
-                .h_full()
-                .flex()
-                .flex_col()
-                .child(main_col)
-                .child(statusbar),
-        )
+        root
     }
 }
 
@@ -996,6 +1668,7 @@ impl RootView {
             let ws = ws.clone();
             ws.update(cx, |ws, cx| {
                 ws.ensure_demo_focus(cx);
+                ws.ensure_panel_focus(cx);
                 if let Some(rel) = &pending {
                     ws.open_rel(rel, window, cx);
                     if read {
@@ -1005,6 +1678,7 @@ impl RootView {
                 // Modo dev (--demo-widgets): o painel nasce focado para a
                 // captura mostrar o anel; fora dele, foco é do editor.
                 ws.focus_demo_panel_if_enabled(window, cx);
+                ws.focus_panel_if_enabled(window, cx);
             });
         }
     }
