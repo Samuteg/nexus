@@ -16,8 +16,12 @@
 //!   toca em finais de linha).
 //! - **Conflito de gravação nunca sobrescreve silenciosamente**: retorna
 //!   [`ServiceError::ConflictDetected`] com o texto do disco.
-//! - **`poll_events` P0 mínimo**: [`ServiceEvent::SaveFinished`] e
-//!   [`ServiceEvent::ExternalChangeDetected`].
+//! - **`poll_events` P0**: [`ServiceEvent::SaveFinished`] e
+//!   [`ServiceEvent::ExternalChangeDetected`]; a F4 acrescentou
+//!   [`ServiceEvent::IndexStateChanged`] (única extensão autorizada de §3.5).
+//!
+//! Índice consultável (F4 §3.1) vive em [`crate::index_service`]: o serviço é
+//! dono do índice real (`nexus-storage`), com busca, tags, metadados e estado.
 //!
 //! Undo/redo permanece no buffer do frontend (adendo); o serviço é sem estado
 //! de histórico.
@@ -25,10 +29,12 @@
 use crate::completion::{self, CompletionKind};
 use crate::events::ServiceEvent;
 use nexus_core::markdown::{highlight_ranges, HighlightSpan};
+use nexus_storage::index::{self, Index, IndexMsg, IndexWithSqlite};
 use nexus_storage::vault::Vault;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 
 /// Erro tipado da fronteira de serviço.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +51,8 @@ pub enum ServiceError {
     },
     /// Erro de I/O ou de caminho (mensagem do `Vault`/filesystem).
     Io(String),
+    /// O índice ainda não está pronto para consulta (build em andamento).
+    IndexNotReady,
 }
 
 impl From<String> for ServiceError {
@@ -251,17 +259,37 @@ fn read_note_bytes(path: &Path) -> Result<String, ServiceError> {
     })
 }
 
-/// A fronteira de serviço: leitura/escrita de notas + fila de eventos P0.
+/// A fronteira de serviço: notas, índice real e fila de eventos.
 pub struct EditorService {
     vault: Vault,
     events: VecDeque<ServiceEvent>,
+    index: Option<IndexWithSqlite>,
+    index_rx: Option<Receiver<IndexMsg>>,
+    index_progress: Option<(usize, usize)>,
+    revision: u64,
 }
 
 impl EditorService {
     pub fn new(vault: Vault) -> Self {
+        let root = vault.root.clone();
+        // O serviço é o dono do índice real: abre o SQLite existente (com
+        // migração do JSON legado) e sincroniza com o vault; sem SQLite,
+        // cai para um índice em memória montado na hora.
+        let index = match index::open_or_migrate(root.clone(), &vault) {
+            Ok(hybrid) => Some(hybrid),
+            Err(_) => {
+                let mut inner = Index::default();
+                inner.sync_from_vault(&vault);
+                Some(IndexWithSqlite::from_index(root, inner))
+            }
+        };
         Self {
             vault,
             events: VecDeque::new(),
+            index,
+            index_rx: None,
+            index_progress: None,
+            revision: 1,
         }
     }
 
@@ -312,6 +340,12 @@ impl EditorService {
 
         match self.vault.save(rel, text) {
             Ok(()) => {
+                // O serviço é o dono do índice: a nota salva entra nele agora,
+                // e a revisão muda para o frontend descartar caches.
+                if let Some(index) = self.index.as_mut() {
+                    index.upsert(rel, text);
+                    self.revision += 1;
+                }
                 self.events.push_back(ServiceEvent::SaveFinished {
                     rel: rel.into(),
                     success: true,
@@ -330,14 +364,60 @@ impl EditorService {
         }
     }
 
-    /// Drena a fila de eventos P0 (`SaveFinished`, `ExternalChangeDetected`).
+    /// Drena a fila de eventos (`SaveFinished`, `ExternalChangeDetected`,
+    /// `IndexStateChanged`), consumindo também o progresso do build do índice.
     pub fn poll_events(&mut self) -> Vec<ServiceEvent> {
+        self.poll_index();
         self.events.drain(..).collect()
     }
 
     /// Acesso ao vault (para o frontend reusar rescan/índice).
     pub fn vault(&self) -> &Vault {
         &self.vault
+    }
+
+    // ---------------------------------------------------- índice (internos)
+
+    pub(crate) fn index(&self) -> Option<&IndexWithSqlite> {
+        self.index.as_ref()
+    }
+
+    pub(crate) fn set_index(&mut self, index: Option<IndexWithSqlite>) {
+        self.index = index;
+    }
+
+    pub(crate) fn index_progress(&self) -> Option<(usize, usize)> {
+        self.index_progress
+    }
+
+    pub(crate) fn set_index_progress(&mut self, progress: Option<(usize, usize)>) {
+        self.index_progress = progress;
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn bump_revision(&mut self) {
+        self.revision += 1;
+    }
+
+    pub(crate) fn push_event(&mut self, event: ServiceEvent) {
+        self.events.push_back(event);
+    }
+
+    pub(crate) fn begin_build(&mut self, total: usize) {
+        self.index_progress = Some((0, total));
+        let state = self.index_state();
+        self.push_event(ServiceEvent::IndexStateChanged { state });
+    }
+
+    pub(crate) fn take_index_rx(&mut self) -> Option<Receiver<IndexMsg>> {
+        self.index_rx.take()
+    }
+
+    pub(crate) fn put_index_rx(&mut self, rx: Option<Receiver<IndexMsg>>) {
+        self.index_rx = rx;
     }
 }
 

@@ -6,8 +6,8 @@
 //! drenar (o frontend drena no frame ou no evento de notificação). Sem callback
 //! obrigatório, sem canal obrigatório (spec-backend-nexus-service.md §3.3).
 //!
-//! P0 mínimo, conforme adendo do CTO: apenas `SaveFinished` e
-//! `ExternalChangeDetected`. Conflito de gravação não é evento — é o erro
+//! P0 (`SaveFinished`, `ExternalChangeDetected`) e a extensão autorizada da
+//! F4: `IndexStateChanged`. Conflito de gravação não é evento — é o erro
 //! `ServiceError::ConflictDetected` retornado por [`crate::service::EditorService::save`].
 
 /// Evento de serviço para o frontend consumir via
@@ -22,4 +22,8 @@ pub enum ServiceEvent {
     },
     /// O texto em disco mudou externamente para a nota indicada.
     ExternalChangeDetected { rel: String },
+    /// O estado do índice mudou (build iniciou, progrediu ou terminou).
+    IndexStateChanged {
+        state: crate::index_service::IndexState,
+    },
 }

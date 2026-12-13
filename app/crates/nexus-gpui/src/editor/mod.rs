@@ -295,6 +295,9 @@ impl EditorView {
                         eprintln!("NEXUS_GPUI_METRICS events_external rel={rel}");
                     }
                 }
+                // F4: o índice pertence ao serviço; o shell só liga os
+                // painéis quando eles existirem (Onda seguinte do Frontend).
+                ServiceEvent::IndexStateChanged { .. } => {}
             }
         }
     }
