@@ -68,6 +68,15 @@ const SLIDERS: &str = svg_data!(
     "<path d='M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3'/><path d='M14 2v4M8 10v4M16 18v4'/>"
 );
 const DOT: &str = svg_data!("<circle cx='12' cy='12' r='4' fill='currentColor' stroke='none'/>");
+const SPARKLES: &str = svg_data!(
+    "<path d='M12 3l1.9 5.7 5.6 1.6-5.6 1.6L12 17.6l-1.9-5.7L4.5 10.3l5.6-1.6Z'/><path d='M19 15l.9 2.6L22.5 18l-2.6.9L19 21.5l-.9-2.6L15.5 18l2.6-.4Z'/>"
+);
+const COMMAND: &str = svg_data!(
+    "<path d='M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3'/>"
+);
+const SETTINGS: &str = svg_data!(
+    "<circle cx='12' cy='12' r='3.5'/><path d='M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.2 5.2l2.1 2.1M16.7 16.7l2.1 2.1M18.8 5.2l-2.1 2.1M7.3 16.7l-2.1 2.1'/>"
+);
 
 /// Mesmos nomes do `Icon` do egui (subconjunto da fatia 2; cresce com as telas).
 #[allow(dead_code)]
@@ -98,6 +107,12 @@ pub enum Icon {
     Link,
     Sliders,
     Dot,
+    /// Assistente (rail da casca §2.2).
+    Sparkles,
+    /// Paleta de comandos (rail §2.2; a paleta em si é a fatia do item 10).
+    Command,
+    /// Configurações (rail §2.2; a tela é o item 11).
+    Settings,
 }
 
 impl Icon {
@@ -128,6 +143,9 @@ impl Icon {
         Icon::Link,
         Icon::Sliders,
         Icon::Dot,
+        Icon::Sparkles,
+        Icon::Command,
+        Icon::Settings,
     ];
 
     /// Os bytes SVG inline deste ícone.
@@ -158,6 +176,9 @@ impl Icon {
             Icon::Link => LINK,
             Icon::Sliders => SLIDERS,
             Icon::Dot => DOT,
+            Icon::Sparkles => SPARKLES,
+            Icon::Command => COMMAND,
+            Icon::Settings => SETTINGS,
         }
     }
 

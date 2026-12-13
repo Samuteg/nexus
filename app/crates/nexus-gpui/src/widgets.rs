@@ -477,6 +477,62 @@ pub fn list_row_trailing(
         )
 }
 
+/// Linha com ícone trailing clicável e id dinâmico (favoritos reais: a
+/// lista vem do serviço, sem tamanho conhecido em tempo de compilação).
+#[allow(clippy::too_many_arguments)]
+pub fn list_row_trailing_dyn(
+    id: gpui::ElementId,
+    title: &str,
+    subtitle: Option<&str>,
+    active: bool,
+    focused: bool,
+    trailing: Icon,
+    trailing_color: Hsla,
+    theme: &Theme,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    on_trailing: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let height = if subtitle.is_some() {
+        ROW_HEIGHT_WITH_SUBTITLE
+    } else {
+        ROW_HEIGHT_SINGLE
+    };
+    let hover = theme.hover;
+    div()
+        .id(id)
+        .w_full()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    on_click(ev, window, cx)
+                })
+                .child(
+                    row_container(theme, active, focused, height)
+                        .child(row_bar(active, theme, height))
+                        .child(row_texts(title, subtitle, active, theme)),
+                ),
+        )
+        .child(
+            div()
+                .size(px(30.0))
+                .flex()
+                .items-center()
+                .justify_center()
+                .rounded(px(6.0))
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |s| s.bg(hover))
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    on_trailing(ev, window, cx)
+                })
+                .child(trailing.element(15.0, trailing_color)),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

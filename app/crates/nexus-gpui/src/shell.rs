@@ -20,7 +20,7 @@ use gpui::{
     InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render,
     ScrollHandle, StatefulInteractiveElement, Window,
 };
-use nexus_service::service::EditorService;
+use nexus_service::service::{EditorService, ServiceError};
 use nexus_storage::vault::{TreeNode, Vault};
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -74,6 +74,39 @@ pub fn panels_demo_vault_dir() -> PathBuf {
         "# Trilha\n\nTrilha na serra.\n\n#viagem\n",
     );
     dir
+}
+
+/// Mensagem em português para um erro tipado do serviço (Welcome/toasts).
+pub fn service_error_message(err: &ServiceError) -> String {
+    match err {
+        ServiceError::InvalidName { name } => {
+            if name.trim().is_empty() {
+                "Dê um nome (não pode ser vazio).".to_string()
+            } else {
+                format!("Nome inválido: {name}")
+            }
+        }
+        ServiceError::NotFound { rel } => format!("Não encontrado: {rel}"),
+        ServiceError::NotADirectory { rel } => format!("Não é uma pasta: {rel}"),
+        ServiceError::NotANote { rel } => format!("Não é uma nota: {rel}"),
+        ServiceError::InvalidPath { rel } => format!("Caminho inválido: {rel}"),
+        ServiceError::InvalidUtf8 { path } => {
+            format!("Arquivo não é texto UTF-8 válido: {}", path.display())
+        }
+        ServiceError::ConflictDetected { rel, .. } => {
+            format!("Conflito em {rel}: o disco mudou — nada foi sobrescrito.")
+        }
+        ServiceError::IndexNotReady => "O índice ainda está sendo construído.".to_string(),
+        ServiceError::Io(msg) => msg.clone(),
+    }
+}
+
+/// Título de arquivo de um `rel` (nome com extensão), como nas abas.
+pub fn rel_file_name(rel: &str) -> String {
+    Path::new(rel)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| rel.to_string())
 }
 
 fn expand_home(raw: &str) -> PathBuf {
@@ -143,9 +176,8 @@ pub struct WorkspaceView {
     demo_unstarred: HashSet<usize>,
     demo_status: String,
     demo_scroll: ScrollHandle,
-    // Painéis reais da F4 fatia 4a (Search/Tags/Outline/Conexões no painel
-    // direito, sobre o índice do serviço). Favoritos/Hoje ficam reservados
-    // desabilitados até os contratos §3.6/§3.3 — sem dado falso.
+    // Painéis reais da F4 (Search/Tags/Outline/Conexões/Favoritos/Hoje no
+    // painel direito, sobre o índice e o workspace do serviço).
     panels: PanelsState,
     panel_focus: Option<FocusHandle>,
     panel_scroll: ScrollHandle,
@@ -454,6 +486,70 @@ impl WorkspaceView {
         }
     }
 
+    /// Recarrega árvore/contagem do snapshot do vault no serviço (depois
+    /// de create/rename/move/trash/daily pelo serviço §3.3).
+    fn refresh_tree(&mut self) {
+        let service = self.service.borrow();
+        self.tree = service.vault().tree.clone();
+        self.notes_count = service.vault().notes.len();
+    }
+
+    /// Alterna o favorito no serviço (§3.6, persistido) e invalida os
+    /// painéis — favorito não muda a revisão do índice.
+    fn toggle_favorite_rel(&mut self, rel: &str, cx: &mut Context<Self>) {
+        self.service.borrow_mut().toggle_favorite(rel);
+        self.panels.invalidate();
+        cx.notify();
+    }
+
+    pub fn is_favorite_rel(&self, rel: &str) -> bool {
+        self.panels.is_favorite(rel)
+    }
+
+    /// Garante o favorito (semente dev das capturas `--panels`, sem
+    /// duplicar se já estiver favoritado).
+    pub fn ensure_favorite(&mut self, rel: &str) {
+        let root = self.service.borrow().vault().root.clone();
+        let already = self
+            .service
+            .borrow()
+            .workspace_state(&root)
+            .favorites
+            .iter()
+            .any(|fav| fav == rel);
+        if !already {
+            self.service.borrow_mut().toggle_favorite(rel);
+        }
+        self.panels.invalidate();
+    }
+
+    /// Semente dev (capturas `--panels`): favorito + recentes locais sobre
+    /// o vault de demonstração dos painéis. Só-desenvolvimento.
+    pub fn seed_panel_demo_data(&mut self) {
+        self.ensure_favorite("receitas.md");
+        let mut service = self.service.borrow_mut();
+        service.push_recent("viagem.md");
+        service.push_recent("receitas.md");
+        drop(service);
+        self.panels.invalidate();
+    }
+
+    /// Abre (ou cria) a nota diária pelo serviço (§3.3) e a põe em aba.
+    /// Erro tipado vira mensagem no painel, nunca crash.
+    fn open_daily_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.service.borrow_mut().open_daily(None) {
+            Ok(rel) => {
+                self.refresh_tree();
+                self.open_rel(&rel, window, cx);
+            }
+            Err(err) => {
+                self.panels.message =
+                    format!("Não consegui abrir a nota de hoje: {}", service_error_message(&err));
+                cx.notify();
+            }
+        }
+    }
+
     /// Salto do Outline: pede ao editor da aba ativa para ir à linha.
     fn jump_to_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self.active {
@@ -497,6 +593,21 @@ impl WorkspaceView {
                                 row.label
                             );
                         }
+                    }
+                }
+            }
+            PanelKind::Favorites => {
+                if let Some(rel) = self.panels.selected_favorite_rel() {
+                    self.open_rel(&rel, window, cx);
+                }
+            }
+            PanelKind::Today => {
+                if let Some(row) = self.panels.selected_today_row() {
+                    let rel = row.rel().to_string();
+                    let line = row.line();
+                    self.open_rel(&rel, window, cx);
+                    if line > 0 {
+                        self.jump_to_line(line, window, cx);
                     }
                 }
             }
@@ -864,9 +975,8 @@ impl WorkspaceView {
             )
     }
 
-    /// Painel direito real (F4 fatia 4a): seletor Search/Tags/Estrutura/
-    /// Conexões + slots reservados Favoritos/Hoje (desabilitados até
-    /// §3.6/§3.3) + o conteúdo do painel ativo sobre o índice real.
+    /// Painel direito real (F4): seletor dos seis painéis + o conteúdo do
+    /// painel ativo sobre o índice/workspace reais do serviço.
     fn right_panel(
         &mut self,
         window: &mut Window,
@@ -896,6 +1006,8 @@ impl WorkspaceView {
                         PanelKind::Tags => "panel-sel-tags",
                         PanelKind::Outline => "panel-sel-outline",
                         PanelKind::Connections => "panel-sel-connections",
+                        PanelKind::Favorites => "panel-sel-favorites",
+                        PanelKind::Today => "panel-sel-today",
                     },
                     kind.label(),
                     &theme,
@@ -912,30 +1024,8 @@ impl WorkspaceView {
         };
         selector = selector
             .child(add_kind_row(&[PanelKind::Search, PanelKind::Tags]))
-            .child(add_kind_row(&[PanelKind::Outline, PanelKind::Connections]));
-        let mut row2 = div().flex().items_center().gap(px(6.0));
-        for (id, label) in [
-            ("panel-sel-favorites", "Favoritos"),
-            ("panel-sel-today", "Hoje"),
-        ] {
-            row2 = row2.child(widgets::button(
-                id,
-                label,
-                &theme,
-                widgets::ButtonKind::Ghost,
-                false,
-                false,
-                |_ev, _window, _cx| {},
-            ));
-        }
-        selector = selector
-            .child(row2)
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(theme.faint)
-                    .child("Favoritos e Hoje aguardam os contratos §3.6/§3.3."),
-            )
+            .child(add_kind_row(&[PanelKind::Outline, PanelKind::Connections]))
+            .child(add_kind_row(&[PanelKind::Favorites, PanelKind::Today]))
             .child(widgets::divider(&theme));
 
         // Conteúdo do painel ativo.
@@ -974,6 +1064,19 @@ impl WorkspaceView {
                         &active_rel,
                         cx,
                     );
+                }
+                PanelKind::Favorites => {
+                    content = self.favorites_panel_content(
+                        content,
+                        &theme,
+                        panel_focused,
+                        &active_rel,
+                        cx,
+                    );
+                }
+                PanelKind::Today => {
+                    content =
+                        self.today_panel_content(content, &theme, panel_focused, window, cx);
                 }
             }
         }
@@ -1333,6 +1436,146 @@ impl WorkspaceView {
                             cx.notify();
                         }
                     }
+                }),
+            ));
+        }
+        col
+    }
+
+    /// Favoritos (§2.4): lista persistida do workspace; estrela desfavorita.
+    fn favorites_panel_content(
+        &mut self,
+        col: gpui::Div,
+        theme: &Theme,
+        panel_focused: bool,
+        active_rel: &Option<String>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = col.child(widgets::section_label("Favoritos", theme)).child(
+            div()
+                .text_size(px(14.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.strong)
+                .child("Notas favoritas"),
+        );
+        if self.panels.favorites_status() == PanelStatus::Empty {
+            return col.child(widgets::empty_state(
+                Icon::Star,
+                "Nenhuma nota favorita ainda",
+                "Use a estrela na aba ou na árvore para favoritar uma nota.",
+                theme,
+            ));
+        }
+        let favorites = self.panels.favorites.clone();
+        let selected = self.panels.fav_nav.selected();
+        for (i, rel) in favorites.iter().enumerate() {
+            let title = widgets::note_title(rel);
+            let rel_open = rel.clone();
+            let rel_star = rel.clone();
+            col = col.child(widgets::list_row_trailing_dyn(
+                ElementId::Name(format!("panel-fav-{i}").into()),
+                &title,
+                Some(rel.as_str()),
+                active_rel.as_deref() == Some(rel.as_str()),
+                panel_focused && i == selected,
+                Icon::StarFilled,
+                theme.warning,
+                theme,
+                cx.listener(move |this, _ev, window, cx| {
+                    this.panels.fav_nav.select(i);
+                    this.open_rel(&rel_open, window, cx);
+                }),
+                cx.listener(move |this, _ev, _window, cx| {
+                    this.toggle_favorite_rel(&rel_star, cx);
+                }),
+            ));
+        }
+        col
+    }
+
+    /// Hoje (§2.4 + tarefas do §3.1): chave do dia, botão da nota diária,
+    /// recentes navegáveis e tarefas abertas com prazo de hoje.
+    fn today_panel_content(
+        &mut self,
+        col: gpui::Div,
+        theme: &Theme,
+        panel_focused: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = col.child(widgets::section_label("Hoje", theme)).child(
+            div()
+                .text_size(px(14.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.strong)
+                .child(self.panels.today_key.clone()),
+        );
+        col = col.child(widgets::primary_button(
+            "today-open-daily",
+            "Nota de hoje",
+            theme,
+            cx.listener(|this, _ev, window, cx| {
+                this.open_daily_note(window, cx);
+            }),
+        ));
+
+        col = col.child(widgets::section_label("Recentes", theme));
+        if self.panels.recents.is_empty() {
+            col = col.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted)
+                    .child("As notas abertas aparecem aqui."),
+            );
+        }
+        let recents = self.panels.recents.clone();
+        let selected = self.panels.today_nav.selected();
+        for (i, rel) in recents.iter().enumerate() {
+            let title = widgets::note_title(rel);
+            let rel_open = rel.clone();
+            col = col.child(widgets::list_row_dyn(
+                ElementId::Name(format!("panel-today-recent-{i}").into()),
+                &title,
+                Some(rel.as_str()),
+                false,
+                panel_focused && i == selected,
+                0.0,
+                theme,
+                cx.listener(move |this, _ev, window, cx| {
+                    this.panels.today_nav.select(i);
+                    this.open_rel(&rel_open, window, cx);
+                }),
+            ));
+        }
+
+        col = col.child(widgets::section_label("Tarefas de hoje", theme));
+        if self.panels.today_tasks.is_empty() {
+            col = col.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted)
+                    .child("Nenhuma tarefa aberta com prazo para hoje."),
+            );
+        }
+        let tasks = self.panels.today_tasks.clone();
+        let base = recents.len();
+        for (j, task) in tasks.iter().enumerate() {
+            let i = base + j;
+            let rel_open = task.rel.clone();
+            let line = task.line;
+            let subtitle = widgets::note_title(&task.rel);
+            col = col.child(widgets::list_row_dyn(
+                ElementId::Name(format!("panel-today-task-{j}").into()),
+                &task.text,
+                Some(&subtitle),
+                false,
+                panel_focused && i == selected,
+                0.0,
+                theme,
+                cx.listener(move |this, _ev, window, cx| {
+                    this.panels.today_nav.select(i);
+                    this.open_rel(&rel_open, window, cx);
+                    this.jump_to_line(line, window, cx);
                 }),
             ));
         }
