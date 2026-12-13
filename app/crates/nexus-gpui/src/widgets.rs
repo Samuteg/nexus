@@ -570,6 +570,44 @@ pub fn ghost_button_dyn(
         .child(label.into())
 }
 
+/// Botão fantasma compacto (26px) para grupos de filtro densos do painel
+/// de Tarefas: seis fileiras de botões de 32px empurrariam as linhas para
+/// fora da dobra do painel de 300px.
+pub fn compact_ghost_button(
+    id: gpui::ElementId,
+    label: impl Into<gpui::SharedString>,
+    theme: &Theme,
+    active: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (bg, fg, border) = button_colors(ButtonKind::Ghost, theme, active, true);
+    let hover_bg = if active {
+        theme.accent_soft
+    } else {
+        theme.hover
+    };
+    div()
+        .id(id)
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |s| s.bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            on_click(ev, window, cx)
+        })
+        .child(label.into())
+}
+
 // --------------------------------------------------------------- task rows
 
 /// Cores (título, subtítulo) da linha de tarefa, como no egui: vencida
@@ -618,12 +656,14 @@ pub fn task_row_dyn(
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(title_color)
+                .truncate()
                 .child(display_text),
         )
         .child(
             div()
                 .text_size(px(11.0))
                 .text_color(subtitle_color)
+                .truncate()
                 .child(subtitle.to_string()),
         );
     let mut checkbox = div()

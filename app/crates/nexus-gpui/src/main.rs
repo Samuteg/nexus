@@ -3,7 +3,7 @@
 //! F2: spike do editor. F3: casca P0 mínima (Welcome + workspace com
 //! sidebar/abas/estado, modo leitura).
 //!
-//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=search|tags|outline|connections|favorites|today|tasks] [--search=<query>] [--tasks-done]`
+//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=search|tags|outline|connections|favorites|today|tasks] [--search=<query>] [--tasks-done] [--tasks-project=<nome>] [--tasks-priority=<all|high|medium|low|none>]`
 //! - Sem caminho, abre o Welcome (ou a demo, com `--bench`).
 //! - Caminho para pasta abre o vault; para arquivo `.md`, o vault da pasta
 //!   pai com a nota aberta em aba (igual ao `nexus <vault>` do egui).
@@ -77,6 +77,8 @@ struct Cli {
     dialog_kind: Option<String>,
     ctx_menu_demo: bool,
     tasks_show_done: bool,
+    tasks_project_seed: Option<String>,
+    tasks_priority_seed: Option<String>,
 }
 
 fn parse_cli() -> Cli {
@@ -93,6 +95,8 @@ fn parse_cli() -> Cli {
     let mut dialog_kind: Option<String> = None;
     let mut ctx_menu_demo = false;
     let mut tasks_show_done = false;
+    let mut tasks_project_seed: Option<String> = None;
+    let mut tasks_priority_seed: Option<String> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -117,6 +121,12 @@ fn parse_cli() -> Cli {
             // Dev/smoke (F4 fatia 7): painel de Tarefas já com o filtro
             // "mostrar concluídas" ligado para a captura --shot.
             tasks_show_done = true;
+        } else if let Some(v) = arg.strip_prefix("--tasks-project=") {
+            // Dev/smoke (fatia 7): filtro de projeto já aplicado na captura.
+            tasks_project_seed = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--tasks-priority=") {
+            // Dev/smoke (fatia 7): filtro de prioridade já aplicado na captura.
+            tasks_priority_seed = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--dialog=") {
             // Dev/smoke (F4 fatia 6): abre um diálogo sobre o vault demo
             // para captura --shot (new-note|new-folder|rename|trash|move).
@@ -156,6 +166,8 @@ fn parse_cli() -> Cli {
         dialog_kind,
         ctx_menu_demo,
         tasks_show_done,
+        tasks_project_seed,
+        tasks_priority_seed,
     }
 }
 
@@ -223,6 +235,29 @@ fn main() {
                 }
                 if args.tasks_show_done {
                     ws_view.set_tasks_show_done(true);
+                }
+                if let Some(project) = &args.tasks_project_seed {
+                    ws_view.set_tasks_project(Some(project.clone()));
+                }
+                if let Some(raw) = &args.tasks_priority_seed {
+                    let priority = match raw.as_str() {
+                        "high" | "alta" => {
+                            Some(nexus_service::index_service::TaskPriorityFilter::High)
+                        }
+                        "medium" | "media" | "média" => {
+                            Some(nexus_service::index_service::TaskPriorityFilter::Medium)
+                        }
+                        "low" | "baixa" => {
+                            Some(nexus_service::index_service::TaskPriorityFilter::Low)
+                        }
+                        "none" | "sem" => {
+                            Some(nexus_service::index_service::TaskPriorityFilter::Unprioritized)
+                        }
+                        _ => None,
+                    };
+                    if let Some(priority) = priority {
+                        ws_view.set_tasks_priority(priority);
+                    }
                 }
             }
             if let Some(kind) = &args.dialog_kind {

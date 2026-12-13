@@ -2172,6 +2172,18 @@ impl WorkspaceView {
         self.panels.set_tasks_show_done(show_done);
     }
 
+    /// Semente dev das capturas (fatia 7): `--tasks-project=<nome>` abre o
+    /// painel de Tarefas já com o filtro de projeto aplicado.
+    pub fn set_tasks_project(&mut self, project: Option<String>) {
+        self.panels.set_task_project(project);
+    }
+
+    /// Semente dev das capturas (fatia 7): `--tasks-priority=<valor>` abre
+    /// o painel de Tarefas já com o filtro de prioridade aplicado.
+    pub fn set_tasks_priority(&mut self, priority: TaskPriorityFilter) {
+        self.panels.set_task_priority(priority);
+    }
+
     /// Semente dev (capturas `--panels`): favorito + recentes locais sobre
     /// o vault de demonstração dos painéis. Só-desenvolvimento.
     pub fn seed_panel_demo_data(&mut self) {
@@ -3265,7 +3277,7 @@ impl WorkspaceView {
                 .text_color(theme.muted)
                 .child(text.to_string())
         };
-        let mut filters = div().flex().flex_col().gap(px(4.0));
+        let mut filters = div().flex().flex_col().gap(px(2.0));
 
         // Prioridade (mesmos rótulos do ComboBox do egui).
         filters = filters.child(mini_label("Prioridade"));
@@ -3286,8 +3298,8 @@ impl WorkspaceView {
                 "task-filter-pri-none",
             ),
         ] {
-            row = row.child(widgets::ghost_button(
-                id,
+            row = row.child(widgets::compact_ghost_button(
+                ElementId::Name(id.into()),
                 label,
                 theme,
                 priority == value,
@@ -3303,7 +3315,7 @@ impl WorkspaceView {
         filters = filters.child(mini_label("Projeto"));
         let mut row = div().flex().flex_wrap().gap(px(4.0));
         let current_project = self.panels.tasks_project.clone();
-        row = row.child(widgets::ghost_button_dyn(
+        row = row.child(widgets::compact_ghost_button(
             ElementId::Name("task-filter-proj-all".into()),
             "Todos",
             theme,
@@ -3316,7 +3328,7 @@ impl WorkspaceView {
         for (i, name) in self.panels.tasks_projects.clone().iter().enumerate() {
             let project = name.clone();
             let active = current_project.as_deref() == Some(name.as_str());
-            row = row.child(widgets::ghost_button_dyn(
+            row = row.child(widgets::compact_ghost_button(
                 ElementId::Name(format!("task-filter-proj-{i}").into()),
                 name.clone(),
                 theme,
@@ -3347,8 +3359,8 @@ impl WorkspaceView {
                 "task-filter-due-without",
             ),
         ] {
-            row = row.child(widgets::ghost_button(
-                id,
+            row = row.child(widgets::compact_ghost_button(
+                ElementId::Name(id.into()),
                 label,
                 theme,
                 due == value,
@@ -3363,7 +3375,7 @@ impl WorkspaceView {
         // Mostrar concluídas liga/desliga (checkbox do egui).
         let show_done = self.panels.tasks_show_done;
         filters = filters.child(div().flex().flex_wrap().gap(px(4.0)).child(
-            widgets::ghost_button_dyn(
+            widgets::compact_ghost_button(
                 ElementId::Name("task-filter-show-done".into()),
                 "Mostrar concluídas",
                 theme,
@@ -3431,11 +3443,14 @@ impl WorkspaceView {
             let rel_open = task.rel.clone();
             let rel_check = task.rel.clone();
             let line = task.line;
-            let subtitle = task_secondary(task, &today);
+            // Cabe no painel de 300px (o egui recorta na pintura; aqui o
+            // texto é truncado com … antes, para a linha não estourar).
+            let subtitle = one_line_truncate(&task_secondary(task, &today), 42);
+            let title = one_line_truncate(&task.text, 36);
             let overdue = task_is_overdue(task, &today);
             col = col.child(widgets::task_row_dyn(
                 ElementId::Name(format!("panel-task-{i}").into()),
-                &task.text,
+                &title,
                 &subtitle,
                 task.done,
                 overdue,
