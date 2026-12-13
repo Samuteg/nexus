@@ -32,5 +32,6 @@ pub mod editor_cache;
 pub mod editor_session;
 pub mod editor_sync;
 pub mod events;
+pub mod graph_service;
 pub mod index_service;
 pub mod service;

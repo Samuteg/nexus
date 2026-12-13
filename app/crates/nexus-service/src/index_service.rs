@@ -150,7 +150,7 @@ impl EditorService {
         Ok(index.search(query, limit))
     }
 
-    /// Tags do vault com contagem, ordenadas por frequência (como o egui).
+    /// Tags do vault com contagem, ordenadas por frequência (como na referência).
     pub fn tags(&self) -> Vec<(String, usize)> {
         self.index_ref().map(Index::all_tags).unwrap_or_default()
     }
@@ -162,7 +162,7 @@ impl EditorService {
             .map(NoteMeta::from_indexed)
     }
 
-    /// Tarefas do índice, filtradas e ordenadas como o painel do egui.
+    /// Tarefas do índice, filtradas e ordenadas como o painel de referência.
     pub fn tasks(&self, filter: &TaskFilter) -> Result<TaskPage, ServiceError> {
         let revision = self.revision();
         let Some(index) = self.index_ref() else {
@@ -203,7 +203,7 @@ impl EditorService {
 
     // ------------------------------------------------------------ internos
 
-    fn index_ref(&self) -> Option<&Index> {
+    pub(crate) fn index_ref(&self) -> Option<&Index> {
         self.index().map(|hybrid| &**hybrid)
     }
 
@@ -269,7 +269,7 @@ impl EditorService {
     }
 }
 
-/// Ordenação de tarefas do egui: abertas primeiro, prioridade 1→3 (sem
+/// Ordenação de tarefas da referência: abertas primeiro, prioridade 1→3 (sem
 /// prioridade por último), prazo ascendente (sem prazo por último), desempate
 /// por rel/linha (espelha `app.rs::task_order`).
 pub(crate) fn task_order(a: &TaskItem, b: &TaskItem) -> std::cmp::Ordering {
