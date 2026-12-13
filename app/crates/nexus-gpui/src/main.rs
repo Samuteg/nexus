@@ -14,6 +14,7 @@
 //!   ferramenta de smoke visual, como o `--screenshot` do egui.
 //! - Métricas de frame/edição em stderr com `NEXUS_GPUI_METRICS=1` (ou `--bench`).
 
+mod dialog;
 mod editor;
 // Conjunto mínimo da F4 fatia 2: ícones/widgets/ListNav para os painéis da
 // fatia 4 — parte ainda sem consumidor fora dos testes (mesmo espírito do
@@ -73,6 +74,7 @@ struct Cli {
     panels: bool,
     panel_kind: Option<panels::PanelKind>,
     search_seed: Option<String>,
+    dialog_kind: Option<String>,
 }
 
 fn parse_cli() -> Cli {
@@ -86,6 +88,7 @@ fn parse_cli() -> Cli {
     let mut panels_flag = false;
     let mut panel_kind: Option<panels::PanelKind> = None;
     let mut search_seed: Option<String> = None;
+    let mut dialog_kind: Option<String> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -106,6 +109,10 @@ fn parse_cli() -> Cli {
             panel_kind = panels::PanelKind::from_name(v);
         } else if let Some(v) = arg.strip_prefix("--search=") {
             search_seed = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--dialog=") {
+            // Dev/smoke (F4 fatia 6): abre um diálogo sobre o vault demo
+            // para captura --shot (new-note|new-folder|rename|trash|move).
+            dialog_kind = Some(v.to_string());
         } else if arg == "--read" {
             read = true;
         } else if arg == "--shot" {
@@ -135,6 +142,7 @@ fn parse_cli() -> Cli {
         panels: panels_flag,
         panel_kind,
         search_seed,
+        dialog_kind,
     }
 }
 
@@ -200,6 +208,9 @@ fn main() {
                 if let Some(query) = &args.search_seed {
                     ws_view.set_search_seed(query);
                 }
+            }
+            if let Some(kind) = &args.dialog_kind {
+                ws_view.set_initial_dialog(kind);
             }
             let title = ws_view.vault_name().to_string();
             (Some(ws_view), pending, title)

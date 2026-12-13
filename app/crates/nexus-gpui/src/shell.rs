@@ -3,6 +3,7 @@
 //! filha por aba; o serviço é compartilhado (`Rc<RefCell<EditorService>>`)
 //! entre as abas — um dono só do vault.
 
+use crate::dialog::{DialogState, DialogSubmit};
 use crate::editor::EditorView;
 use crate::icons::Icon;
 use crate::list_nav::{
@@ -456,6 +457,13 @@ pub struct WorkspaceView {
     sidebar_search_mode: bool,
     sidebar_focus: Option<FocusHandle>,
     tree_nav: ListNav,
+    // Diálogo modal (§2.11, fatia 6): estado puro em `dialog.rs`, pintura e
+    // listeners aqui. O foco é pedido na abertura (pending) e entregue no
+    // próximo render, quando o cartão já está rastreado.
+    dialog: Option<DialogState>,
+    dialog_focus: Option<FocusHandle>,
+    dialog_focus_pending: bool,
+    dialog_scroll: ScrollHandle,
 }
 
 /// Favoritos de exemplo do painel dev (título, rel).
@@ -514,7 +522,7 @@ fn flatten_tree(
 /// mantém as linhas cujo nome casa (sem distinguir caixa) e todas as
 /// pastas ancestrais delas, para a árvore filtrada continuar navegável.
 /// Opera sobre as linhas visíveis (já achatadas); query vazia = tudo.
-pub fn filter_tree_rows(rows: &[TreeRow], query: &str) -> Vec<TreeRow> {
+fn filter_tree_rows(rows: &[TreeRow], query: &str) -> Vec<TreeRow> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return rows.to_vec();
@@ -541,12 +549,29 @@ pub fn filter_tree_rows(rows: &[TreeRow], query: &str) -> Vec<TreeRow> {
 
 impl WorkspaceView {
     fn from_vault(vault: Vault, theme: Theme, metrics_enabled: bool, demo_vault: bool) -> Self {
-        let vault_name = vault.name.clone();
-        let vault_root = vault.root.clone();
-        let tree = vault.tree.clone();
-        let notes_count = vault.notes.len();
-        let note_rels: HashSet<String> = vault.notes.keys().cloned().collect();
-        let service = Rc::new(RefCell::new(EditorService::new(vault)));
+        let service = EditorService::new(vault);
+        Self::from_vault_service(service, theme, metrics_enabled, demo_vault)
+    }
+
+    /// Como [`Self::from_vault`], mas com o serviço já construído — os testes
+    /// injetam `new_with_settings_path` para nunca tocar o perfil real.
+    fn from_vault_service(
+        service: EditorService,
+        theme: Theme,
+        metrics_enabled: bool,
+        demo_vault: bool,
+    ) -> Self {
+        let (vault_name, vault_root, tree, notes_count, note_rels) = {
+            let vault = service.vault();
+            (
+                vault.name.clone(),
+                vault.root.clone(),
+                vault.tree.clone(),
+                vault.notes.len(),
+                vault.notes.keys().cloned().collect::<HashSet<String>>(),
+            )
+        };
+        let service = Rc::new(RefCell::new(service));
 
         // Restaura o workspace salvo (§3.6), como o egui em `open_vault`:
         // expandidos, painéis abertos/ativos, última nota e modo leitura.
@@ -606,6 +631,10 @@ impl WorkspaceView {
             sidebar_search_mode: false,
             sidebar_focus: None,
             tree_nav: ListNav::new(),
+            dialog: None,
+            dialog_focus: None,
+            dialog_focus_pending: false,
+            dialog_scroll: ScrollHandle::default(),
         }
     }
 
@@ -1018,6 +1047,16 @@ impl WorkspaceView {
                     }
                 }
             }
+            "delete" => {
+                if let Some(row) = rows.get(self.tree_nav.selected()).cloned() {
+                    self.open_dialog(DialogState::trash(&row.rel, row.is_dir), cx);
+                }
+            }
+            "f2" => {
+                if let Some(row) = rows.get(self.tree_nav.selected()).cloned() {
+                    self.open_dialog(DialogState::rename(&row.rel, row.is_dir), cx);
+                }
+            }
             "escape" => self.focus_active(window, cx),
             _ => {}
         }
@@ -1070,6 +1109,517 @@ impl WorkspaceView {
         self.left_open = !self.left_open;
         self.persist_workspace(cx);
         cx.notify();
+    }
+
+    // ---------- diálogos (§2.11) e ações rápidas da sidebar (§2.3)
+
+    /// Pasta-mãe de nota/pasta nova: a selecionada na árvore, se ainda existir.
+    fn new_item_parent(&self) -> String {
+        if self.selected_dir.is_empty() {
+            return String::new();
+        }
+        let mut dirs = Vec::new();
+        collect_dir_rels(&self.tree, &mut dirs);
+        if dirs.contains(&self.selected_dir) {
+            self.selected_dir.clone()
+        } else {
+            String::new()
+        }
+    }
+
+    fn open_dialog(&mut self, dialog: DialogState, cx: &mut Context<Self>) {
+        self.dialog = Some(dialog);
+        self.dialog_focus_pending = true;
+        cx.notify();
+    }
+
+    fn on_new_note_action(
+        &mut self,
+        _ev: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let parent = self.new_item_parent();
+        let templates = self.service.borrow().templates();
+        self.open_dialog(DialogState::new_note(&parent, templates), cx);
+    }
+
+    fn on_new_folder_action(
+        &mut self,
+        _ev: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let parent = self.new_item_parent();
+        self.open_dialog(DialogState::new_folder(&parent), cx);
+    }
+
+    fn on_today_action(
+        &mut self,
+        _ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_daily_note(window, cx);
+    }
+
+    /// Abertura dev para captura (`--dialog=<kind>`, cfg. de `--shot`):
+    /// diálogo sobre a nota de demonstração dos painéis.
+    pub fn set_initial_dialog(&mut self, kind: &str) {
+        let mut dirs = Vec::new();
+        collect_dir_rels(&self.tree, &mut dirs);
+        let dialog = match kind {
+            "new-note" => {
+                let templates = self.service.borrow().templates();
+                DialogState::new_note("", templates)
+            }
+            "new-folder" => DialogState::new_folder(""),
+            "rename" => DialogState::rename("receitas.md", false),
+            "trash" => DialogState::trash("receitas.md", false),
+            "move" => DialogState::move_("receitas.md", false, dirs),
+            _ => return,
+        };
+        self.dialog = Some(dialog);
+        self.dialog_focus_pending = true;
+    }
+
+    pub fn service_create_note(
+        &mut self,
+        parent: &str,
+        name: &str,
+        template: Option<&str>,
+    ) -> Result<String, String> {
+        self.service
+            .borrow_mut()
+            .create_note(parent, name, template)
+            .map_err(|err| service_error_message(&err))
+    }
+
+    pub fn service_create_folder(&mut self, parent: &str, name: &str) -> Result<String, String> {
+        self.service
+            .borrow_mut()
+            .create_folder(parent, name)
+            .map_err(|err| service_error_message(&err))
+    }
+
+    /// Executa o plano confirmado pelo serviço (§3.3), atualiza árvore e
+    /// avisa com toast (textos do egui). `Ok(Some(rel))` só na criação de
+    /// nota — a casca abre a nota logo depois, como o egui.
+    fn execute_plan(&mut self, plan: &DialogSubmit) -> Result<Option<String>, String> {
+        match plan {
+            DialogSubmit::CreateNote {
+                parent,
+                name,
+                template,
+            } => {
+                let rel = self.service_create_note(parent, name, template.as_deref())?;
+                if !parent.is_empty() {
+                    self.collapsed.remove(parent);
+                }
+                self.refresh_tree();
+                self.push_toast(ToastKind::Success, "Nota criada", Some(rel.clone()));
+                Ok(Some(rel))
+            }
+            DialogSubmit::CreateFolder { parent, name } => {
+                let rel = self.service_create_folder(parent, name)?;
+                if !parent.is_empty() {
+                    self.collapsed.remove(parent);
+                }
+                self.collapsed.remove(&rel);
+                self.selected_dir = rel.clone();
+                self.refresh_tree();
+                self.push_toast(ToastKind::Success, "Pasta criada", Some(rel));
+                Ok(None)
+            }
+            DialogSubmit::Rename { rel, name } => {
+                let new_rel = self.service_rename(rel, name)?;
+                self.refresh_tree();
+                self.push_toast(ToastKind::Success, "Renomeado", Some(new_rel));
+                Ok(None)
+            }
+            DialogSubmit::Trash { rel } => {
+                self.service_trash(rel)?;
+                self.refresh_tree();
+                // O toast "lixeira" vem do VaultChanged na drenagem seguinte.
+                Ok(None)
+            }
+            DialogSubmit::Move { rel, destination } => {
+                let new_rel = self.service_move(rel, destination)?;
+                if !destination.is_empty() {
+                    self.collapsed.remove(destination);
+                }
+                self.refresh_tree();
+                self.push_toast(ToastKind::Success, "Item movido", Some(new_rel));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Confirmar (núcleo sem janela, testável): valida, executa pelo
+    /// serviço e fecha; em erro, o diálogo fica aberto com o erro na tela.
+    /// Cancelar nunca chega aqui — nada acontece sem este gesto.
+    fn confirm_dialog(&mut self) -> Result<Option<String>, String> {
+        let Some(dialog) = self.dialog.clone() else {
+            return Ok(None);
+        };
+        let Some(plan) = dialog.plan() else {
+            let message = dialog
+                .validation_error()
+                .unwrap_or_else(|| "Verifique o diálogo".to_string());
+            if let Some(current) = &mut self.dialog {
+                current.error = Some(message.clone());
+            }
+            return Err(message);
+        };
+        match self.execute_plan(&plan) {
+            Ok(created) => {
+                self.dialog = None;
+                Ok(created)
+            }
+            Err(message) => {
+                if let Some(current) = &mut self.dialog {
+                    current.error = Some(message.clone());
+                }
+                Err(message)
+            }
+        }
+    }
+
+    fn submit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.confirm_dialog() {
+            Ok(created) => {
+                self.persist_workspace(cx);
+                if let Some(rel) = created {
+                    self.open_rel(&rel, window, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            Err(_) => cx.notify(),
+        }
+    }
+
+    fn cancel_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog = None;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn on_dialog_confirm(
+        &mut self,
+        _ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_dialog(window, cx);
+    }
+
+    fn on_dialog_cancel(
+        &mut self,
+        _ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_dialog(window, cx);
+    }
+
+    fn on_dialog_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_none() {
+            return;
+        }
+        match ev.keystroke.key.as_str() {
+            "escape" => self.cancel_dialog(window, cx),
+            "enter" => self.submit_dialog(window, cx),
+            _ => {
+                if let Some(dialog) = &mut self.dialog {
+                    apply_text_key(&mut dialog.value, &mut dialog.cursor, ev);
+                    dialog.error = None;
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn set_dialog_template(&mut self, template: Option<String>, cx: &mut Context<Self>) {
+        if let Some(dialog) = &mut self.dialog {
+            dialog.template = template;
+        }
+        cx.notify();
+    }
+
+    fn set_dialog_destination(&mut self, destination: String, cx: &mut Context<Self>) {
+        if let Some(dialog) = &mut self.dialog {
+            dialog.destination = destination;
+            dialog.error = None;
+        }
+        cx.notify();
+    }
+
+    /// Pintura do diálogo modal (§2.11): backdrop que engole cliques +
+    /// cartão central (título, campo/seletores, confirmar/cancelar).
+    fn dialog_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let dialog = self.dialog.clone()?;
+        let theme = self.theme.clone();
+        let backdrop = {
+            let mut color = theme.bg;
+            color.a = 0.72;
+            color
+        };
+        let cursor = dialog.cursor.min(dialog.value.len());
+        let field_text = format!("{}▍{}", &dialog.value[..cursor], &dialog.value[cursor..]);
+
+        let mut card = div()
+            .id("nexus-gpui-dialog")
+            .w(px(380.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(20.0))
+            .rounded(px(12.0))
+            .bg(theme.card)
+            .border_1()
+            .border_color(theme.border)
+            .on_key_down(cx.listener(Self::on_dialog_key))
+            .child(
+                div()
+                    .text_size(px(16.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.strong)
+                    .child(dialog.title()),
+            );
+        if let Some(hint) = dialog.hint() {
+            card = card.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.muted)
+                    .child(hint),
+            );
+        }
+        if let Some(consequence) = dialog.consequence() {
+            card = card.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.muted)
+                    .child(consequence),
+            );
+        }
+        if let Some(label) = dialog.field_label() {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.muted)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .id("dialog-field")
+                            .h(px(36.0))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_size(px(13.0))
+                            .child(field_text),
+                    ),
+            );
+        }
+        // Seletor de template (nova nota com modelos no vault).
+        if matches!(dialog.kind, crate::dialog::DialogKind::NewNote { .. })
+            && !dialog.templates.is_empty()
+        {
+            let mut list = div()
+                .id("dialog-template-list")
+                .max_h(px(120.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.dialog_scroll)
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            let mut options: Vec<(Option<String>, String)> =
+                vec![(None, "Nenhuma (nota vazia)".to_string())];
+            for (rel, label) in &dialog.templates {
+                options.push((Some(rel.clone()), label.clone()));
+            }
+            for (value, label) in options {
+                let selected = dialog.template == value;
+                list = list.child(
+                    div()
+                        .h(px(28.0))
+                        .flex()
+                        .items_center()
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .bg(if selected {
+                            theme.accent_soft
+                        } else {
+                            theme.card
+                        })
+                        .hover(|s| s.bg(theme.hover))
+                        .text_size(px(12.0))
+                        .text_color(if selected {
+                            theme.accent_text
+                        } else {
+                            theme.text
+                        })
+                        .child(label)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                this.set_dialog_template(value.clone(), cx)
+                            }),
+                        ),
+                );
+            }
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.muted)
+                            .child("Template"),
+                    )
+                    .child(list),
+            );
+        }
+        // Seletor de destino (mover): raiz + pastas, menos a própria.
+        if let crate::dialog::DialogKind::Move { rel, .. } = &dialog.kind {
+            let mut list = div()
+                .id("dialog-move-list")
+                .max_h(px(160.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.dialog_scroll)
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            let mut options: Vec<String> = vec![String::new()];
+            for dir in &dialog.dirs {
+                if dir != rel {
+                    options.push(dir.clone());
+                }
+            }
+            for dir in options {
+                let selected = dialog.destination == dir;
+                let label = if dir.is_empty() {
+                    "Raiz do vault".to_string()
+                } else {
+                    dir.clone()
+                };
+                list = list.child(
+                    div()
+                        .h(px(28.0))
+                        .flex()
+                        .items_center()
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .bg(if selected {
+                            theme.accent_soft
+                        } else {
+                            theme.card
+                        })
+                        .hover(|s| s.bg(theme.hover))
+                        .text_size(px(12.0))
+                        .text_color(if selected {
+                            theme.accent_text
+                        } else {
+                            theme.text
+                        })
+                        .child(label)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                this.set_dialog_destination(dir.clone(), cx)
+                            }),
+                        ),
+                );
+            }
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.muted)
+                            .child("Destino"),
+                    )
+                    .child(list),
+            );
+        }
+        // Erro na tela: o do confirmar (campo) ou o destino inválido ao vivo.
+        let shown_error = dialog.error.clone().or_else(|| {
+            if matches!(dialog.kind, crate::dialog::DialogKind::Move { .. }) {
+                dialog.validation_error()
+            } else {
+                None
+            }
+        });
+        if let Some(error) = shown_error {
+            card = card.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.danger)
+                    .child(error),
+            );
+        }
+        let confirm_kind = if dialog.confirm_danger() {
+            widgets::ButtonKind::Danger
+        } else {
+            widgets::ButtonKind::Primary
+        };
+        card = card.child(
+            div()
+                .flex()
+                .gap(px(8.0))
+                .child(widgets::button(
+                    "dialog-confirm",
+                    dialog.confirm_label(),
+                    &theme,
+                    confirm_kind,
+                    false,
+                    dialog.validation_error().is_none(),
+                    cx.listener(Self::on_dialog_confirm),
+                ))
+                .child(widgets::ghost_button(
+                    "dialog-cancel",
+                    "Cancelar",
+                    &theme,
+                    false,
+                    cx.listener(Self::on_dialog_cancel),
+                )),
+        );
+        if let Some(handle) = &self.dialog_focus {
+            let handle = handle.clone();
+            card = card.track_focus(&handle);
+        }
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(backdrop)
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_this, _ev, _window, cx| cx.notify()),
+                )
+                .child(card),
+        )
     }
 
     fn active_is_read(&self, cx: &Context<Self>) -> bool {
@@ -2468,6 +3018,17 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Foco do diálogo recém-aberto: entregue agora que o cartão existe
+        // no próximo frame (track_focus), como o foco inicial do Welcome.
+        if self.dialog_focus_pending {
+            self.dialog_focus_pending = false;
+            if self.dialog.is_some() && self.dialog_focus.is_none() {
+                self.dialog_focus = Some(cx.focus_handle());
+            }
+            if let Some(handle) = self.dialog_focus.clone() {
+                window.focus(&handle, cx);
+            }
+        }
         self.poll_service(window, cx);
         self.prune_toasts();
         let theme = self.theme.clone();
@@ -2609,7 +3170,13 @@ impl Render for WorkspaceView {
                                 .text_size(px(12.0))
                                 .text_color(theme.muted)
                                 .child("Crie sua primeira nota para começar"),
-                        ),
+                        )
+                        .child(widgets::primary_button(
+                            "sidebar-empty-new-note",
+                            "Nova nota",
+                            &theme,
+                            cx.listener(Self::on_new_note_action),
+                        )),
                 );
             }
         }
@@ -2688,6 +3255,63 @@ impl Render for WorkspaceView {
                     .child(self.vault_name.clone()),
             )
             .child(search_block)
+            .child({
+                let action_chip = |id: &'static str,
+                                   icon: Icon,
+                                   label: &'static str,
+                                   handler: fn(
+                    &mut WorkspaceView,
+                    &MouseDownEvent,
+                    &mut Window,
+                    &mut Context<WorkspaceView>,
+                ),
+                                   cx: &mut Context<Self>| {
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .h(px(28.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(theme.border_soft)
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|s| s.bg(theme.hover))
+                        .text_size(px(11.0))
+                        .text_color(theme.muted)
+                        .child(icon.element(13.0, theme.muted))
+                        .child(label)
+                        .on_mouse_down(MouseButton::Left, cx.listener(handler))
+                };
+                div()
+                    .px(px(12.0))
+                    .pb(px(6.0))
+                    .flex()
+                    .gap(px(6.0))
+                    .child(action_chip(
+                        "sidebar-new-note",
+                        Icon::Plus,
+                        "Nova nota",
+                        Self::on_new_note_action,
+                        cx,
+                    ))
+                    .child(action_chip(
+                        "sidebar-new-folder",
+                        Icon::Folder,
+                        "Nova pasta",
+                        Self::on_new_folder_action,
+                        cx,
+                    ))
+                    .child(action_chip(
+                        "sidebar-today",
+                        Icon::Clock,
+                        "Hoje",
+                        Self::on_today_action,
+                        cx,
+                    ))
+            })
             .child(
                 div()
                     .px(px(12.0))
@@ -3113,7 +3737,11 @@ impl Render for WorkspaceView {
                 }
                 stack = stack.child(card);
             }
-            div().relative().size_full().child(root).child(stack)
+            let mut wrapper = div().relative().size_full().child(root).child(stack);
+            if let Some(overlay) = self.dialog_overlay(cx) {
+                wrapper = wrapper.child(overlay);
+            }
+            wrapper
         }
     }
 }
@@ -3906,5 +4534,155 @@ mod tests {
         assert!(out.contains('…'));
         assert!(out.starts_with("abcde"));
         assert!(out.ends_with("6789"));
+    }
+
+    // ---------- diálogos/operações (§2.11 + §2.3) sobre vault real ----------
+    //
+    // Service com settings temporário (nunca o perfil): `from_vault_service`
+    // injeta o `new_with_settings_path` dos testes de painéis.
+
+    fn seeded_ws(tag: &str) -> (WorkspaceView, PathBuf) {
+        let dir = temp_parent(tag);
+        std::fs::create_dir_all(dir.join("pasta")).unwrap();
+        std::fs::create_dir_all(dir.join("Templates")).unwrap();
+        std::fs::write(dir.join("receitas.md"), "# Receitas\n").unwrap();
+        std::fs::write(dir.join("pasta/nota.md"), "# Nota\n").unwrap();
+        std::fs::write(dir.join("Templates/base.md"), "# {{title}}\n{{date}}\n").unwrap();
+        let settings_path = dir.with_extension("settings-test.json");
+        let service =
+            EditorService::new_with_settings_path(Vault::open(dir.clone()).unwrap(), settings_path);
+        (
+            WorkspaceView::from_vault_service(service, Theme::dark(), false, false),
+            dir,
+        )
+    }
+
+    fn tree_file_rels(nodes: &[TreeNode], out: &mut Vec<String>) {
+        for node in nodes {
+            if !node.is_dir {
+                out.push(node.rel.clone());
+            }
+            tree_file_rels(&node.children, out);
+        }
+    }
+
+    fn ws_file_rels(ws: &WorkspaceView) -> Vec<String> {
+        let mut rels = Vec::new();
+        tree_file_rels(&ws.tree, &mut rels);
+        rels
+    }
+
+    #[test]
+    fn dialog_create_note_collision_and_template_expand() {
+        let (mut ws, dir) = seeded_ws("dlg-create");
+        let templates = ws.service.borrow().templates();
+        assert!(templates.iter().any(|(rel, _)| rel == "Templates/base.md"));
+        let mut dialog = DialogState::new_note("pasta", templates.clone());
+        dialog.value = "nova nota".to_string();
+        dialog.cursor = dialog.value.len();
+        ws.dialog = Some(dialog);
+        let created = ws.confirm_dialog().unwrap();
+        assert_eq!(created.as_deref(), Some("pasta/nova nota.md"));
+        assert!(dir.join("pasta/nova nota.md").is_file());
+        assert!(ws.dialog.is_none());
+        assert!(ws_file_rels(&ws).iter().any(|r| r == "pasta/nova nota.md"));
+
+        // Colisão numera via serviço, sem sobrescrever.
+        let mut dialog = DialogState::new_note("pasta", vec![]);
+        dialog.value = "nova nota".to_string();
+        ws.dialog = Some(dialog);
+        let created = ws.confirm_dialog().unwrap();
+        assert_eq!(created.as_deref(), Some("pasta/nova nota 1.md"));
+
+        // Template expande o título pedido.
+        let mut dialog = DialogState::new_note("", templates);
+        dialog.value = "com modelo".to_string();
+        dialog.template = Some("Templates/base.md".to_string());
+        ws.dialog = Some(dialog);
+        let created = ws.confirm_dialog().unwrap();
+        assert_eq!(created.as_deref(), Some("com modelo.md"));
+        let content = std::fs::read_to_string(dir.join("com modelo.md")).unwrap();
+        assert!(content.contains("com modelo"));
+        assert!(!content.contains("{{title}}"));
+    }
+
+    #[test]
+    fn dialog_trash_only_deletes_on_confirm() {
+        let (mut ws, dir) = seeded_ws("dlg-trash");
+        ws.dialog = Some(DialogState::trash("pasta/nota.md", false));
+        // Abrir o diálogo não apaga nada.
+        assert!(dir.join("pasta/nota.md").is_file());
+        let result = ws.confirm_dialog().unwrap();
+        assert_eq!(result, None);
+        assert!(!dir.join("pasta/nota.md").exists());
+        assert!(ws.dialog.is_none());
+        assert!(!ws_file_rels(&ws).iter().any(|r| r == "pasta/nota.md"));
+        let entries = ws.service.borrow().trash_entries().unwrap();
+        assert!(entries.iter().any(|e| e.trash_name.contains("nota")));
+    }
+
+    #[test]
+    fn dialog_empty_name_blocks_submit_without_side_effects() {
+        let (mut ws, dir) = seeded_ws("dlg-empty");
+        let before = std::fs::read_dir(dir.join("pasta")).unwrap().count();
+        ws.dialog = Some(DialogState::new_note("pasta", vec![]));
+        let err = ws.confirm_dialog().unwrap_err();
+        assert_eq!(err, "Dê um nome à nota");
+        // Diálogo continua aberto, com o erro para a tela; nada foi criado.
+        let dialog = ws.dialog.as_ref().unwrap();
+        assert_eq!(dialog.error.as_deref(), Some("Dê um nome à nota"));
+        assert_eq!(
+            std::fs::read_dir(dir.join("pasta")).unwrap().count(),
+            before
+        );
+    }
+
+    #[test]
+    fn dialog_rename_and_move_go_through_service() {
+        let (mut ws, dir) = seeded_ws("dlg-move");
+        // Renomear pela casca (o remap p/ abas fica registrado no wrapper).
+        let mut dialog = DialogState::rename("pasta/nota.md", false);
+        dialog.value = "renomeada".to_string();
+        ws.dialog = Some(dialog);
+        ws.confirm_dialog().unwrap();
+        assert!(dir.join("pasta/renomeada.md").is_file());
+        assert!(!dir.join("pasta/nota.md").exists());
+        assert!(ws_file_rels(&ws).iter().any(|r| r == "pasta/renomeada.md"));
+
+        // Mover para outra pasta.
+        let mut dirs = Vec::new();
+        collect_dir_rels(&ws.tree, &mut dirs);
+        let mut dialog = DialogState::move_("receitas.md", false, dirs);
+        dialog.destination = "pasta".to_string();
+        ws.dialog = Some(dialog);
+        ws.confirm_dialog().unwrap();
+        assert!(dir.join("pasta/receitas.md").is_file());
+        assert!(!dir.join("receitas.md").exists());
+
+        // Mover para a mesma pasta é no-op do serviço (rel devolvido intacto).
+        let mut dirs = Vec::new();
+        collect_dir_rels(&ws.tree, &mut dirs);
+        let mut dialog = DialogState::move_("pasta/receitas.md", false, dirs);
+        dialog.destination = "pasta".to_string();
+        ws.dialog = Some(dialog);
+        ws.confirm_dialog().unwrap();
+        assert!(dir.join("pasta/receitas.md").is_file());
+    }
+
+    #[test]
+    fn vault_changed_refresh_replaces_tree_snapshot() {
+        // O caminho que `handle_vault_changed` usa primeiro: refresh_tree
+        // relê o snapshot do serviço — item novo aparece, morto some.
+        let (mut ws, _dir) = seeded_ws("tree-refresh");
+        assert!(!ws_file_rels(&ws).iter().any(|r| r == "externa.md"));
+        ws.service
+            .borrow_mut()
+            .create_note("", "externa", None)
+            .unwrap();
+        ws.refresh_tree();
+        assert!(ws_file_rels(&ws).iter().any(|r| r == "externa.md"));
+        ws.service.borrow_mut().trash_item("externa.md").unwrap();
+        ws.refresh_tree();
+        assert!(!ws_file_rels(&ws).iter().any(|r| r == "externa.md"));
     }
 }
