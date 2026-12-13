@@ -81,6 +81,7 @@ struct Cli {
     tasks_project_seed: Option<String>,
     tasks_priority_seed: Option<String>,
     drag_demo: bool,
+    find_demo: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -100,6 +101,7 @@ fn parse_cli() -> Cli {
     let mut tasks_project_seed: Option<String> = None;
     let mut tasks_priority_seed: Option<String> = None;
     let mut drag_demo = false;
+    let mut find_demo = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -134,6 +136,10 @@ fn parse_cli() -> Cli {
             // Dev/smoke (DnD §2.3): árvore já com arraste em curso sobre alvo
             // válido, para a captura --shot mostrar o destaque sem gesto.
             drag_demo = true;
+        } else if arg == "--find-demo" {
+            // Dev/smoke (fatia 8): barra de find aberta sobre a nota demo
+            // dos painéis para a captura --shot (query "Bolo" → "Torta").
+            find_demo = true;
         } else if let Some(v) = arg.strip_prefix("--dialog=") {
             // Dev/smoke (F4 fatia 6): abre um diálogo sobre o vault demo
             // para captura --shot (new-note|new-folder|rename|trash|move).
@@ -176,6 +182,7 @@ fn parse_cli() -> Cli {
         tasks_project_seed,
         tasks_priority_seed,
         drag_demo,
+        find_demo,
     }
 }
 
@@ -206,8 +213,8 @@ fn main() {
                 None
             }
         },
-        None if args.bench || args.demo_widgets || args.panels => {
-            let file = if args.panels && !args.bench && !args.demo_widgets {
+        None if args.bench || args.demo_widgets || args.panels || args.find_demo => {
+            let file = if (args.panels || args.find_demo) && !args.bench && !args.demo_widgets {
                 shell::panels_demo_vault_dir().join("receitas.md")
             } else {
                 shell::demo_vault_dir().join("demonstracao.md")
@@ -230,7 +237,7 @@ fn main() {
             if args.demo_widgets {
                 ws_view.set_demo_widgets(true);
             }
-            if args.panels {
+            if args.panels || args.find_demo {
                 ws_view.set_panels_enabled(true);
                 ws_view.set_panel_shot_focus(true);
                 // Semente dev das capturas (favorito/recentes locais).
@@ -276,6 +283,9 @@ fn main() {
             }
             if args.ctx_menu_demo {
                 ws_view.set_initial_ctx_menu();
+            }
+            if args.find_demo {
+                ws_view.set_initial_find("Bolo", "Torta");
             }
             let title = ws_view.vault_name().to_string();
             (Some(ws_view), pending, title)

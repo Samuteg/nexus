@@ -11,6 +11,7 @@
 pub mod buffer;
 pub mod code_highlight;
 pub mod completion;
+pub mod find;
 pub mod highlight;
 pub mod layout;
 pub mod read_clean;
@@ -22,9 +23,10 @@ use gpui::prelude::*;
 use gpui::{
     actions, div, fill, point, px, size, App, Bounds, ClipboardItem, Context, CursorStyle, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight,
-    GlobalElementId, InteractiveElement, IntoElement, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render,
-    ScrollDelta, ScrollEvent, Style, TextAlign, TextRun, UTF16Selection, Window, WrappedLine,
+    GlobalElementId, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, Style, TextAlign, TextRun, UTF16Selection, Window,
+    WrappedLine,
 };
 use layout::{visual_rows, LineIndex, WrapCache};
 use nexus_core::markdown::HighlightSpan;
@@ -73,8 +75,20 @@ actions!(
         TabAction,
         DismissAction,
         ToggleReadAction,
+        OpenFindAction,
+        OpenReplaceAction,
+        BoldAction,
+        ItalicAction,
+        LinkAction,
     ]
 );
+
+/// Campo da barra de find/replace que está com o teclado (fatia 8).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FindField {
+    Query,
+    Replace,
+}
 
 pub const KEY_CONTEXT: &str = "NexusGpuiEditor";
 const PAD_X: f32 = 16.0;
@@ -232,6 +246,17 @@ pub struct EditorView {
     goal_x: Option<f32>,
     ime_snapshot: Option<ImeSnapshot>,
     metrics_enabled: bool,
+    /// Barra de find/replace (§2.5): estado puro em `find.rs`, foco próprio
+    /// por campo (o teclado edita o campo, nunca a nota, enquanto aberto).
+    find: find::FindState,
+    find_field: Option<FindField>,
+    find_query_focus: Option<FocusHandle>,
+    find_replace_focus: Option<FocusHandle>,
+    find_query_cursor: usize,
+    find_replace_cursor: usize,
+    /// Versão do texto de trabalho (bump a cada `apply_replacement`): é a
+    /// chave que invalida os matches do find, como o digest do egui.
+    text_version: u64,
 }
 
 /// Divide o texto recem-lido em (trabalho, base salva) compartilhando a
@@ -289,6 +314,13 @@ impl EditorView {
             goal_x: None,
             ime_snapshot: None,
             metrics_enabled,
+            find: find::FindState::default(),
+            find_field: None,
+            find_query_focus: None,
+            find_replace_focus: None,
+            find_query_cursor: 0,
+            find_replace_cursor: 0,
+            text_version: 0,
         }
     }
 
@@ -325,6 +357,9 @@ impl EditorView {
         if read {
             self.buffer.marked = None;
             self.completion = None;
+            // A barra de find só existe no modo Edição (como no egui).
+            self.find.open = false;
+            self.find_field = None;
         }
         cx.notify();
     }
@@ -605,6 +640,29 @@ impl EditorView {
         record_undo: bool,
         need_visible: Option<&gpui::WindowTextSystem>,
     ) -> EditOutcome {
+        self.apply_replacement_inner(
+            range,
+            replacement,
+            new_cursor,
+            record_undo,
+            None,
+            need_visible,
+        )
+    }
+
+    /// `apply_replacement` com o `UndoRecord` já construído por quem chama
+    /// (substituir-tudo do find: UM registro do documento inteiro, montado
+    /// em `find::replace_all_edit` — um desfazer volta ao texto anterior).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_replacement_inner(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        new_cursor: usize,
+        record_undo: bool,
+        prebuilt_record: Option<UndoRecord>,
+        need_visible: Option<&gpui::WindowTextSystem>,
+    ) -> EditOutcome {
         let t0 = Instant::now();
         let range = range.start.min(self.text.len())..range.end.min(self.text.len());
         let removed = self.text[range.clone()].to_string();
@@ -646,13 +704,14 @@ impl EditorView {
         }
 
         if record_undo {
-            self.undo_stack.push(UndoRecord {
+            let record = prebuilt_record.unwrap_or(UndoRecord {
                 range: range.clone(),
                 removed: removed.clone(),
                 inserted: replacement.to_string(),
                 selection_before: self.buffer.selection.clone(),
                 reversed_before: self.buffer.reversed,
             });
+            self.undo_stack.push(record);
             if self.undo_stack.len() > 200 {
                 self.undo_stack.remove(0);
             }
@@ -660,6 +719,7 @@ impl EditorView {
         }
         let t_note = t_svc.elapsed();
         self.text = Rc::new(std::mem::take(&mut self.note.text));
+        self.text_version = self.text_version.wrapping_add(1);
         self.buffer.set_cursor(&self.text, outcome.selection_byte);
         let t_lines = Instant::now();
         {
@@ -1336,6 +1396,564 @@ impl EditorView {
         self.set_read_mode(next, cx);
     }
 
+    // ---- find/replace + formatação (fatia 8, §2.5) ----
+
+    fn refresh_find(&mut self) {
+        let version = self.text_version;
+        self.find.refresh(&self.text, version);
+    }
+
+    fn ensure_find_focus(&mut self, field: FindField, cx: &mut Context<Self>) -> FocusHandle {
+        let slot = match field {
+            FindField::Query => &mut self.find_query_focus,
+            FindField::Replace => &mut self.find_replace_focus,
+        };
+        if slot.is_none() {
+            *slot = Some(cx.focus_handle());
+        }
+        slot.clone().expect("focus handle recém-criado")
+    }
+
+    /// Abre a barra (Ctrl+F/Ctrl+H) já focando o campo pedido, como no egui.
+    fn open_find(&mut self, field: FindField, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_mode {
+            return;
+        }
+        self.find.open = true;
+        self.refresh_find();
+        self.find_field = Some(field);
+        let handle = self.ensure_find_focus(field, cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Esc/botão ×: fecha e devolve o foco ao editor SEM mexer na seleção
+    /// da nota (o match selecionado continua selecionado, como no egui).
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.open = false;
+        self.find_field = None;
+        window.focus(&self.focus_handle, cx);
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn find_step(&mut self, dir: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_mode {
+            return;
+        }
+        self.refresh_find();
+        let Some(range) = self.find.step(dir) else {
+            cx.notify();
+            return;
+        };
+        self.buffer.set_selection(&self.text, range, false);
+        self.goal_x = None;
+        self.completion = None;
+        self.ensure_cursor_visible(window.text_system());
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    /// Substituir (um): troca o match corrente pelo funil único (um undo) e
+    /// recalcula — a versão do texto muda, então `current` zera como o
+    /// digest do egui fazia.
+    fn find_replace_one(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_mode {
+            return;
+        }
+        self.refresh_find();
+        let Some(range) = self.find.matches.get(self.find.current).cloned() else {
+            return;
+        };
+        if self.find.replace.is_empty() && range.is_empty() {
+            return;
+        }
+        let replacement = self.find.replace.clone();
+        let cursor = range.start + replacement.len();
+        self.apply_replacement(
+            range,
+            &replacement,
+            cursor,
+            true,
+            Some(window.text_system()),
+        );
+        self.buffer.marked = None;
+        self.goal_x = None;
+        self.refresh_find();
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    /// Substituir tudo: UMA edição pelo funil (range do documento inteiro,
+    /// um UndoRecord de `find::replace_all_edit`) — um Ctrl+Z desfaz tudo.
+    /// Depois, query/replacement/matches limpam como no egui.
+    fn find_replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_mode {
+            return;
+        }
+        self.refresh_find();
+        if self.find.matches.is_empty() {
+            return;
+        }
+        let (new_text, record) = find::replace_all_edit(
+            &self.text,
+            &self.find.matches,
+            &self.find.replace.clone(),
+            self.buffer.selection.clone(),
+            self.buffer.reversed,
+        );
+        self.apply_replacement_inner(
+            0..self.text.len(),
+            &new_text,
+            0,
+            true,
+            Some(record),
+            Some(window.text_system()),
+        );
+        self.find.clear_after_replace_all();
+        self.find_query_cursor = 0;
+        self.find_replace_cursor = 0;
+        self.buffer.marked = None;
+        self.goal_x = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    /// Ctrl+B/Ctrl+I/Ctrl+K fiéis ao egui: `wrap_selection` sobre a seleção.
+    /// Com seleção, ela continua selecionada por dentro dos marcadores; sem
+    /// seleção, os marcadores entram juntos e o cursor fica no vão entre
+    /// eles (onde o usuário digita o texto/link) — igual ao egui.
+    fn apply_format(
+        &mut self,
+        before: &str,
+        after: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_mode {
+            return;
+        }
+        let range = self.buffer.selection.clone();
+        let selected = self.text[range.clone()].to_string();
+        let (_, inner) = find::wrap_selection(&self.text, range.clone(), before, after);
+        let replacement = format!("{before}{selected}{after}");
+        self.apply_replacement(
+            range,
+            &replacement,
+            inner.start,
+            true,
+            Some(window.text_system()),
+        );
+        self.buffer.set_selection(&self.text, inner, false);
+        self.buffer.marked = None;
+        self.goal_x = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn on_open_find(&mut self, _: &OpenFindAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(FindField::Query, window, cx);
+    }
+
+    fn on_open_replace(
+        &mut self,
+        _: &OpenReplaceAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_find(FindField::Replace, window, cx);
+    }
+
+    fn on_bold(&mut self, _: &BoldAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_format("**", "**", window, cx);
+    }
+
+    fn on_italic(&mut self, _: &ItalicAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_format("_", "_", window, cx);
+    }
+
+    fn on_link(&mut self, _: &LinkAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_format("[", "]()", window, cx);
+    }
+
+    /// Teclado da barra: enquanto um campo está focado, TODA tecla é do
+    /// campo (nada chega às ações do editor — `stop_propagation`). Enter =
+    /// próximo, Shift+Enter = anterior, Esc fecha devolvendo o foco.
+    fn on_find_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.find_field else {
+            return;
+        };
+        if !self.find.open {
+            return;
+        }
+        cx.stop_propagation();
+        let modifiers = &ev.keystroke.modifiers;
+        let key = ev.keystroke.key.as_str();
+        if modifiers.control && (key == "f" || key == "h") {
+            self.open_find(
+                if key == "f" {
+                    FindField::Query
+                } else {
+                    FindField::Replace
+                },
+                window,
+                cx,
+            );
+            return;
+        }
+        match key {
+            "escape" => {
+                self.close_find(window, cx);
+                return;
+            }
+            "enter" => {
+                self.find_step(if modifiers.shift { -1 } else { 1 }, window, cx);
+                return;
+            }
+            _ => {}
+        }
+        match field {
+            FindField::Query => {
+                crate::shell::apply_text_key(&mut self.find.query, &mut self.find_query_cursor, ev)
+            }
+            FindField::Replace => crate::shell::apply_text_key(
+                &mut self.find.replace,
+                &mut self.find_replace_cursor,
+                ev,
+            ),
+        }
+        self.refresh_find();
+        cx.notify();
+    }
+
+    fn on_find_bar_mouse_down(
+        &mut self,
+        _ev: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A barra não é texto: o clique não pode virar cursor na nota.
+        cx.stop_propagation();
+    }
+
+    fn on_find_field_mouse_down(
+        &mut self,
+        field: FindField,
+        _ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        self.find_field = Some(field);
+        let handle = self.ensure_find_focus(field, cx);
+        window.focus(&handle, cx);
+        // Sem hit-test de clique no campo: cursor para o fim, como o clique
+        // da busca da sidebar (§2.3). QA manual pode refinar.
+        match field {
+            FindField::Query => self.find_query_cursor = self.find.query.len(),
+            FindField::Replace => self.find_replace_cursor = self.find.replace.len(),
+        }
+        cx.notify();
+    }
+
+    /// A barra de find/replace (§2.5): Buscar/Substituir com contagem,
+    /// Anterior/Próximo, Substituir/Substituir tudo (só quando há match e
+    /// replacement, como no egui) e fechar. Fica entre o header e o texto.
+    fn render_find_bar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = self.theme.clone();
+        self.refresh_find();
+        let has_matches = !self.find.matches.is_empty();
+        let can_replace = has_matches && !self.find.replace.is_empty();
+        let count_label = self.find.count_label();
+
+        let field_text = |text: &str, cursor: usize, active: bool, hint: &str| -> String {
+            if text.is_empty() {
+                return if active {
+                    "▍".to_string()
+                } else {
+                    hint.to_string()
+                };
+            }
+            if active {
+                let cursor = cursor.min(text.len());
+                format!("{}▍{}", &text[..cursor], &text[cursor..])
+            } else {
+                text.to_string()
+            }
+        };
+        let query_active = self.find_field == Some(FindField::Query);
+        let replace_active = self.find_field == Some(FindField::Replace);
+        let query_text = field_text(
+            &self.find.query.clone(),
+            self.find_query_cursor,
+            query_active,
+            "texto na nota",
+        );
+        let replace_text = field_text(
+            &self.find.replace.clone(),
+            self.find_replace_cursor,
+            replace_active,
+            "texto para substituir",
+        );
+        let query_hint = self.find.query.is_empty() && !query_active;
+        let replace_hint = self.find.replace.is_empty() && !replace_active;
+
+        let query_handle = self
+            .find_query_focus
+            .clone()
+            .expect("handle do campo de busca criado ao abrir");
+        let replace_handle = self
+            .find_replace_focus
+            .clone()
+            .expect("handle do campo de substituir criado ao abrir");
+
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .bg(theme.panel)
+            .border_b_1()
+            .border_color(theme.border)
+            .on_key_down(cx.listener(Self::on_find_key))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_find_bar_mouse_down))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted)
+                    .child("Buscar:"),
+            )
+            .child(
+                div()
+                    .id("nexus-find-query")
+                    .track_focus(&query_handle)
+                    .w(px(190.0))
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.bg)
+                    .border_1()
+                    .border_color(if query_active {
+                        theme.accent
+                    } else {
+                        theme.border_soft
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(13.0))
+                            .text_color(if query_hint { theme.faint } else { theme.text })
+                            .child(query_text),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev, window, cx| {
+                            this.on_find_field_mouse_down(FindField::Query, ev, window, cx)
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted)
+                    .child("Substituir:"),
+            )
+            .child(
+                div()
+                    .id("nexus-find-replace")
+                    .track_focus(&replace_handle)
+                    .w(px(150.0))
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.bg)
+                    .border_1()
+                    .border_color(if replace_active {
+                        theme.accent
+                    } else {
+                        theme.border_soft
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(13.0))
+                            .text_color(if replace_hint {
+                                theme.faint
+                            } else {
+                                theme.text
+                            })
+                            .child(replace_text),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev, window, cx| {
+                            this.on_find_field_mouse_down(FindField::Replace, ev, window, cx)
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted)
+                    .child(count_label),
+            );
+
+        let nav_color = if has_matches {
+            theme.muted
+        } else {
+            theme.faint
+        };
+        bar = bar
+            .child(
+                div()
+                    .id("nexus-find-prev")
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(theme.hover))
+                    .text_size(px(12.0))
+                    .text_color(nav_color)
+                    .child("Anterior")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, window, cx| {
+                            cx.stop_propagation();
+                            this.find_step(-1, window, cx);
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("nexus-find-next")
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(theme.hover))
+                    .text_size(px(12.0))
+                    .text_color(nav_color)
+                    .child("Próximo")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, window, cx| {
+                            cx.stop_propagation();
+                            this.find_step(1, window, cx);
+                        }),
+                    ),
+            );
+        if can_replace {
+            bar = bar
+                .child(
+                    div()
+                        .id("nexus-find-replace-one")
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(theme.border_soft)
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|s| s.bg(theme.hover))
+                        .text_size(px(12.0))
+                        .text_color(theme.positive)
+                        .child("Substituir")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                cx.stop_propagation();
+                                this.find_replace_one(window, cx);
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("nexus-find-replace-all")
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(theme.border_soft)
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|s| s.bg(theme.hover))
+                        .text_size(px(12.0))
+                        .text_color(theme.positive)
+                        .child("Substituir tudo")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                cx.stop_propagation();
+                                this.find_replace_all(window, cx);
+                            }),
+                        ),
+                );
+        }
+        bar = bar.child(
+            div()
+                .id("nexus-find-close")
+                .h(px(26.0))
+                .w(px(26.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .cursor(CursorStyle::PointingHand)
+                .hover(|s| s.bg(theme.hover))
+                .text_size(px(13.0))
+                .text_color(theme.muted)
+                .child("×")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.close_find(window, cx);
+                    }),
+                ),
+        );
+        bar
+    }
+
+    /// Semente dev (`--find-demo`, capturas --shot): barra aberta já com
+    /// query/replacement e o primeiro match selecionado na nota.
+    pub fn demo_open_find(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.find.open = true;
+        self.find.query = query.to_string();
+        self.find.replace = replacement.to_string();
+        self.find_query_cursor = self.find.query.len();
+        self.find_replace_cursor = self.find.replace.len();
+        self.refresh_find();
+        if let Some(range) = self.find.matches.first().cloned() {
+            self.buffer.set_selection(&self.text, range, false);
+            self.ensure_cursor_visible(window.text_system());
+        }
+        self.find_field = Some(FindField::Query);
+        let handle = self.ensure_find_focus(FindField::Query, cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
     // ---- mouse / scroll ----
 
     fn index_for_mouse(&self, position: Point<Pixels>) -> usize {
@@ -1379,6 +1997,9 @@ impl EditorView {
         if self.read_mode {
             return;
         }
+        // Clicar no texto devolve o teclado à nota (a barra continua aberta,
+        // só perde o foco de campo — o Esc dela volta ao editor também).
+        self.find_field = None;
         self.is_selecting = true;
         window.request_virtual_keyboard();
         let idx = self.index_for_mouse(event.position);
@@ -1945,6 +2566,11 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_tab))
             .on_action(cx.listener(Self::on_dismiss))
             .on_action(cx.listener(Self::on_toggle_read))
+            .on_action(cx.listener(Self::on_open_find))
+            .on_action(cx.listener(Self::on_open_replace))
+            .on_action(cx.listener(Self::on_bold))
+            .on_action(cx.listener(Self::on_italic))
+            .on_action(cx.listener(Self::on_link))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -2043,6 +2669,9 @@ impl Render for EditorView {
             }
         }
 
+        if self.find.open && !self.read_mode {
+            root = root.child(self.render_find_bar(cx));
+        }
         root = root.child(container);
         root
     }
@@ -2359,6 +2988,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KB::new("tab", TabAction, ctx),
         KB::new("escape", DismissAction, ctx),
         KB::new("ctrl-e", ToggleReadAction, ctx),
+        KB::new("ctrl-f", OpenFindAction, ctx),
+        KB::new("ctrl-h", OpenReplaceAction, ctx),
+        KB::new("ctrl-b", BoldAction, ctx),
+        KB::new("ctrl-i", ItalicAction, ctx),
+        KB::new("ctrl-k", LinkAction, ctx),
     ]
 }
 

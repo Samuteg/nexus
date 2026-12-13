@@ -491,6 +491,9 @@ pub struct WorkspaceView {
     ctx_menu: Option<CtxMenuState>,
     ctx_focus: Option<FocusHandle>,
     ctx_focus_pending: bool,
+    /// Semente dev (`--find-demo`, fatia 8): (query, replacement) para a
+    /// barra de find nascer aberta na captura --shot. Consumida uma vez.
+    find_demo: Option<(String, String)>,
 }
 
 /// Favoritos de exemplo do painel dev (título, rel).
@@ -776,6 +779,7 @@ impl WorkspaceView {
             ctx_menu: None,
             ctx_focus: None,
             ctx_focus_pending: false,
+            find_demo: None,
         }
     }
 
@@ -1573,6 +1577,25 @@ impl WorkspaceView {
     pub fn set_initial_ctx_menu(&mut self) {
         self.ctx_menu = Some(CtxMenuState::new("receitas.md", false, (30.0, 170.0)));
         self.ctx_focus_pending = true;
+    }
+
+    /// Dev para captura (`--find-demo`, fatia 8): a aba ativa nasce com a
+    /// barra de find aberta (query + replacement semeados, 1º match
+    /// selecionado). Aplicada uma vez, logo após a abertura inicial.
+    pub fn set_initial_find(&mut self, query: &str, replacement: &str) {
+        self.find_demo = Some((query.to_string(), replacement.to_string()));
+    }
+
+    fn apply_find_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((query, replacement)) = self.find_demo.take() else {
+            return;
+        };
+        if let Some(tab) = self.active_tab() {
+            let view = tab.view.clone();
+            view.update(cx, |editor, cx| {
+                editor.demo_open_find(&query, &replacement, window, cx);
+            });
+        }
     }
 
     fn close_ctx_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4615,7 +4638,7 @@ impl Render for WorkspaceView {
 /// Edição de campo de texto simples do Welcome (caminho/nome): setas,
 /// Home/End, Backspace/Delete e caracteres sem modificador. Sem IME aqui —
 /// o campo do editor (com IME) é o do `EditorView`.
-fn apply_text_key(text: &mut String, cursor: &mut usize, ev: &KeyDownEvent) {
+pub(crate) fn apply_text_key(text: &mut String, cursor: &mut usize, ev: &KeyDownEvent) {
     let cur = (*cursor).min(text.len());
     match ev.keystroke.key.as_ref() {
         "backspace" => {
@@ -4765,6 +4788,7 @@ impl RootView {
                 if daily {
                     ws.open_daily_note(window, cx);
                 }
+                ws.apply_find_demo(window, cx);
                 // Modo dev (--demo-widgets): o painel nasce focado para a
                 // captura mostrar o anel; fora dele, foco é do editor.
                 ws.focus_demo_panel_if_enabled(window, cx);
