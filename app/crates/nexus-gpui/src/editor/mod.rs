@@ -326,6 +326,9 @@ impl EditorView {
                 // F4: o índice pertence ao serviço; o shell só liga os
                 // painéis quando eles existirem (Onda seguinte do Frontend).
                 ServiceEvent::IndexStateChanged { .. } => {}
+                // F4 §3.3: quem tem abas é o shell GPUI; o contrato de
+                // settings/workspace (§3.6) não abre abas ainda.
+                ServiceEvent::VaultChanged { .. } => {}
             }
         }
     }

@@ -39,3 +39,4 @@ pub mod events;
 pub mod graph_service;
 pub mod index_service;
 pub mod service;
+pub mod workspace_service;

@@ -26,4 +26,8 @@ pub enum ServiceEvent {
     IndexStateChanged {
         state: crate::index_service::IndexState,
     },
+    /// Uma operação de vault mudou caminhos: `rel` é o caminho **novo** (ou o
+    /// removido, na lixeira). O frontend GPUI decide o que fazer com abas
+    /// abertas (fechar/reabrir/re-enfileirar) — o serviço não tem abas.
+    VaultChanged { rel: String },
 }
