@@ -12,7 +12,7 @@
 //! - [`service::EditorService`] — `open_note`/`open_note_at` (erros tipados,
 //!   CRLF preservado), `save` (conflito nunca sobrescreve:
 //!   `ServiceError::ConflictDetected` com o texto do disco) e `poll_events`
-//!   P0 (`SaveFinished`, `ExternalChangeDetected`).
+//!   (`SaveFinished`, `ExternalChangeDetected`, `IndexStateChanged`).
 //! - [`service::apply_edit`] — devolve DELTA obrigatório
 //!   (`EditOutcome`: delta em bytes + inserção, highlights invalidados,
 //!   seleção pós-edição em bytes).
@@ -20,6 +20,10 @@
 //!   `highlights_in_range` para atualização incremental.
 //! - [`service::CompletionSuggestion`] — `{label, insert_text, replace_range,
 //!   kind}` com `replace_range` em bytes.
+//! - [`index_service`] (F4 §3.1) — índice real: `search`, `tags`,
+//!   `note_meta`, `tasks`, `index_state` (Ready/Building + revision).
+//! - [`graph_service`] (F4 §3.2) — `connections`, `graph_snapshot`
+//!   (signature/truncated) e `orphans`.
 //! - [`editor_cache::ReaderCache`] + [`editor_cache::domain`] — cache de
 //!   leitura e modelos de domínio.
 //!
