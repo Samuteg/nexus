@@ -12,6 +12,7 @@ pub mod buffer;
 pub mod completion;
 pub mod highlight;
 pub mod layout;
+pub mod read_clean;
 
 use crate::theme::{Theme, FONT_MONO, FONT_SANS};
 use buffer::{spliced, Buffer, UndoRecord};
@@ -99,9 +100,36 @@ struct ImeSnapshot {
 #[derive(Clone)]
 struct PaintedLine {
     start_byte: usize,
+    /// Bytes moldados: na leitura limpa é o comprimento do DISPLAY; na
+    /// edição, o da fonte. Quem precisa de offset da fonte traduz via
+    /// `clean` (nos demais casos os dois são iguais).
     shaped_len: usize,
     top: f32,
     wrapped: Arc<WrappedLine>,
+    clean: Option<Arc<read_clean::CleanLine>>,
+}
+
+impl PaintedLine {
+    /// Comprimento da linha na fonte (para limites em offsets da fonte).
+    fn source_len(&self) -> usize {
+        self.clean
+            .as_ref()
+            .map_or(self.shaped_len, |c| c.source_len)
+    }
+
+    fn display_to_source(&self, rel: usize) -> usize {
+        match &self.clean {
+            Some(c) => c.display_to_source(rel),
+            None => rel.min(self.shaped_len),
+        }
+    }
+
+    fn source_to_display(&self, rel: usize) -> usize {
+        match &self.clean {
+            Some(c) => c.source_to_display(rel),
+            None => rel.min(self.shaped_len),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1191,11 +1219,12 @@ impl EditorView {
                 {
                     Ok(i) | Err(i) => i.min(line.shaped_len),
                 };
-                return line.start_byte + idx;
+                // idx é offset do display moldado; traduz para a fonte.
+                return line.start_byte + line.display_to_source(idx);
             }
         }
         let last = state.painted.lines.last().expect("checked non-empty");
-        last.start_byte + last.shaped_len
+        last.start_byte + last.display_to_source(last.shaped_len)
     }
 
     fn on_mouse_down(
@@ -1334,8 +1363,8 @@ impl Focusable for EditorView {
 fn position_for_byte(painted: &PaintedInfo, byte: usize) -> Option<Point<Pixels>> {
     let bounds = painted.bounds.as_ref()?;
     for line in &painted.lines {
-        if byte >= line.start_byte && byte <= line.start_byte + line.shaped_len {
-            let local = (byte - line.start_byte).min(line.shaped_len);
+        if byte >= line.start_byte && byte <= line.start_byte + line.source_len() {
+            let local = line.source_to_display((byte - line.start_byte).min(line.source_len()));
             let pos = line.wrapped.position_for_index(local, line_height())?;
             return Some(point(
                 bounds.left() + px(PAD_X) + pos.x,
@@ -1363,6 +1392,7 @@ enum ReadKind {
     Code,
     Quote,
     Heading,
+    Frontmatter,
 }
 
 fn read_kind_for_line(blocks: &[(usize, MdBlock)], line_start: usize) -> Option<ReadKind> {
@@ -1373,6 +1403,7 @@ fn read_kind_for_line(blocks: &[(usize, MdBlock)], line_start: usize) -> Option<
                 MdBlock::Code { .. } => Some(ReadKind::Code),
                 MdBlock::Quote { .. } => Some(ReadKind::Quote),
                 MdBlock::Heading { .. } => Some(ReadKind::Heading),
+                MdBlock::Frontmatter(_) => Some(ReadKind::Frontmatter),
                 _ => None,
             };
         }
@@ -1409,7 +1440,7 @@ fn apply_read_block_style(
                 run.font.weight = FontWeight::BOLD;
             }
         }
-        None => {}
+        Some(ReadKind::Frontmatter) | None => {}
     }
 }
 
@@ -1480,32 +1511,63 @@ impl Element for EditorElement {
                 range.end
             };
             let shaped_len = shaped_end - range.start;
-            let mut runs = highlight::runs_for_line(
-                range.start,
-                shaped_len,
-                view.note.highlights(),
-                view.buffer.marked.clone(),
-                &view.theme,
-            );
+            // Leitura limpa (F4): no modo leitura moldamos o texto PROJETADO
+            // (sintaxe escondida, ver read_clean), exceto em blocos de código
+            // e frontmatter, que ficam opacos como na fonte. O texto da aba
+            // não muda — só o shaping. Display vazio (linha só de marcadores)
+            // cai de volta para a fonte, para nunca moldar string vazia aqui.
+            let source_slice = &view.text[range.start..shaped_end];
+            let clean: Option<Arc<read_clean::CleanLine>> = if view.read_mode {
+                let kind = read_kind_for_line(&view.read_blocks, range.start);
+                if matches!(kind, Some(ReadKind::Code | ReadKind::Frontmatter)) {
+                    None
+                } else {
+                    let projected = read_clean::CleanLine::project(source_slice);
+                    if projected.hidden_ranges().is_empty() || projected.display.is_empty() {
+                        None
+                    } else {
+                        Some(Arc::new(projected))
+                    }
+                }
+            } else {
+                None
+            };
+            let mut runs = if let Some(clean) = &clean {
+                let source_runs = highlight::runs_for_line(
+                    range.start,
+                    shaped_len,
+                    view.note.highlights(),
+                    None,
+                    &view.theme,
+                );
+                highlight::runs_for_clean_line(clean, &source_runs, &view.theme)
+            } else {
+                highlight::runs_for_line(
+                    range.start,
+                    shaped_len,
+                    view.note.highlights(),
+                    view.buffer.marked.clone(),
+                    &view.theme,
+                )
+            };
             if view.read_mode {
                 apply_read_block_style(&mut runs, &view.read_blocks, range.start, &view.theme);
             }
-            let Some(wrapped) = state.wrap.get_or_shape(
-                line_ix,
-                &view.text[range.start..shaped_end],
-                &runs,
-                font_size(),
-                wrap_w,
-                &ts,
-            ) else {
+            let display_slice: &str = clean.as_ref().map_or(source_slice, |c| c.display.as_str());
+            let Some(wrapped) =
+                state
+                    .wrap
+                    .get_or_shape(line_ix, display_slice, &runs, font_size(), wrap_w, &ts)
+            else {
                 break;
             };
             let rows = visual_rows(&wrapped) as f32 * LINE_HEIGHT_PX;
             painted_lines.push(PaintedLine {
                 start_byte: range.start,
-                shaped_len,
+                shaped_len: display_slice.len(),
                 top: y,
                 wrapped,
+                clean: clean.clone(),
             });
             y += rows;
             if y >= state.viewport_h + LINE_HEIGHT_PX {
@@ -1527,8 +1589,10 @@ impl Element for EditorElement {
             let rows = visual_rows(&line.wrapped);
             for row in 0..rows {
                 let (row_start, row_end) = row_byte_range(&line.wrapped, row, line.shaped_len);
-                let abs_start = line.start_byte + row_start;
-                let abs_end = line.start_byte + row_end;
+                // row_start/row_end são offsets do DISPLAY (leitura limpa);
+                // seleção/cursor vivem em offsets da FONTE: traduz na fronteira.
+                let abs_start = line.start_byte + line.display_to_source(row_start);
+                let abs_end = line.start_byte + line.display_to_source(row_end);
                 let row_top = bounds.top() + px(line.top + row as f32 * LINE_HEIGHT_PX);
                 if !selection_range.is_empty()
                     && abs_end > selection_range.start
@@ -1538,12 +1602,18 @@ impl Element for EditorElement {
                     let seg_end = selection_range.end.min(abs_end);
                     let x0 = line
                         .wrapped
-                        .position_for_index(seg_start - line.start_byte, line_height())
+                        .position_for_index(
+                            line.source_to_display(seg_start - line.start_byte),
+                            line_height(),
+                        )
                         .map(|p| p.x)
                         .unwrap_or(px(0.0));
                     let x1 = line
                         .wrapped
-                        .position_for_index(seg_end - line.start_byte, line_height())
+                        .position_for_index(
+                            line.source_to_display(seg_end - line.start_byte),
+                            line_height(),
+                        )
                         .map(|p| p.x)
                         .unwrap_or(px(0.0));
                     selection_quads.push(fill(
@@ -1557,9 +1627,10 @@ impl Element for EditorElement {
                 if selection_range.is_empty() && !view.read_mode {
                     let cursor = view.buffer.cursor();
                     if cursor >= abs_start
-                        && cursor <= abs_end.min(line.start_byte + line.shaped_len)
+                        && cursor <= abs_end.min(line.start_byte + line.source_len())
                     {
-                        let local = (cursor - line.start_byte).min(line.shaped_len);
+                        let local = line
+                            .source_to_display((cursor - line.start_byte).min(line.source_len()));
                         if let Some(pos) = line.wrapped.position_for_index(local, line_height()) {
                             // position_for_index já devolve y da fila visual.
                             if (f32::from(pos.y) / LINE_HEIGHT_PX) as usize == row {
@@ -2052,8 +2123,8 @@ impl EntityInputHandler for EditorView {
             let rows = visual_rows(&line.wrapped);
             for row in 0..rows {
                 let (rs, re) = row_byte_range(&line.wrapped, row, line.shaped_len);
-                let abs_start = line.start_byte + rs;
-                let abs_end = line.start_byte + re;
+                let abs_start = line.start_byte + line.display_to_source(rs);
+                let abs_end = line.start_byte + line.display_to_source(re);
                 if abs_end <= range.start || abs_start >= range.end {
                     continue;
                 }
@@ -2061,12 +2132,18 @@ impl EntityInputHandler for EditorView {
                 let seg_end = range.end.min(abs_end);
                 let x0 = line
                     .wrapped
-                    .position_for_index(seg_start - line.start_byte, line_height())
+                    .position_for_index(
+                        line.source_to_display(seg_start - line.start_byte),
+                        line_height(),
+                    )
                     .map(|p| p.x)
                     .unwrap_or(px(0.0));
                 let x1 = line
                     .wrapped
-                    .position_for_index(seg_end - line.start_byte, line_height())
+                    .position_for_index(
+                        line.source_to_display(seg_end - line.start_byte),
+                        line_height(),
+                    )
                     .map(|p| p.x)
                     .unwrap_or(px(0.0));
                 out.push(Bounds::new(
@@ -2144,6 +2221,27 @@ mod tests {
         let (work, saved) = text_pair("nota grande 🐴\nsegunda linha".to_string());
         assert!(Rc::ptr_eq(&work, &saved));
         assert_eq!(&*work, &*saved);
+    }
+
+    #[test]
+    fn clean_read_projection_preserves_text_cursor_and_selection() {
+        // Leitura limpa (F4) é projeção de leitura: projetar cada linha não
+        // toca o texto-fonte nem o cursor/seleção do Buffer — é essa a
+        // preservação que o toggle leitura<->edição promete (set_read_mode
+        // só liga a projeção no prepaint; o Buffer nem sabe dela).
+        let text = "# Título\n\ncorpo **negrito** e [[nota]] aqui";
+        let mut buffer = buffer::Buffer::default();
+        buffer.set_selection(text, 11..16, false);
+        let displays: Vec<String> = text
+            .split('\n')
+            .map(|line| read_clean::CleanLine::project(line).display)
+            .collect();
+        assert_eq!(displays[0], "Título");
+        assert_eq!(displays[2], "corpo negrito e nota aqui");
+        assert_eq!(buffer.selection, 11..16);
+        assert_eq!(buffer.cursor(), 16);
+        assert_eq!(&text[buffer.selection.clone()], "corpo");
+        assert_eq!(text, "# Título\n\ncorpo **negrito** e [[nota]] aqui");
     }
 
     #[test]

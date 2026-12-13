@@ -176,6 +176,46 @@ pub fn runs_for_line(
     runs
 }
 
+/// Runs da linha JÁ PROJETADA (leitura limpa, F4): reaproveita o estilo de
+/// cada run da fonte, cortando os trechos escondidos. A soma dos `len`
+/// é o comprimento do display — é o que o shaping precisa para moldar o
+/// texto projetado com os mesmos estilos do modo edição.
+pub fn runs_for_clean_line(
+    clean: &crate::editor::read_clean::CleanLine,
+    source_runs: &[TextRun],
+    theme: &Theme,
+) -> Vec<TextRun> {
+    let visible = clean.visible_ranges();
+    let mut out: Vec<TextRun> = Vec::new();
+    let mut src_off = 0usize;
+    for run in source_runs {
+        let run_start = src_off;
+        let run_end = src_off + run.len;
+        src_off = run_end;
+        for vr in &visible {
+            let s = run_start.max(vr.start);
+            let e = run_end.min(vr.end);
+            if s < e {
+                out.push(TextRun {
+                    len: e - s,
+                    ..run.clone()
+                });
+            }
+        }
+    }
+    if out.is_empty() && !clean.display.is_empty() {
+        out.push(TextRun {
+            len: clean.display.len(),
+            font: gpui::font(FONT_SANS),
+            color: theme.text,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    out
+}
+
 /// F-07: se `byte` cai sobre o checkbox de uma linha de tarefa `- [ ]`/`- [x]`,
 /// devolve (range do caractere interno, novo valor). Só o miolo `[ ]` conta
 /// como alvo — clicar no texto da tarefa só posiciona o cursor.
@@ -258,6 +298,29 @@ mod tests {
         assert_eq!(task_toggle_at(text, &spans, 22), Some((22..23, " ")));
         assert_eq!(task_toggle_at(text, &spans, 6), None); // texto da tarefa
         assert_eq!(task_toggle_at(text, &spans, 0), None);
+    }
+
+    #[test]
+    fn clean_runs_keep_style_and_drop_hidden_syntax() {
+        // Leitura limpa (F4): os runs do display somam o display, o trecho
+        // que era "**negrito**" continua BOLD sem os asteriscos.
+        use crate::editor::read_clean::CleanLine;
+        let theme = Theme::dark();
+        let source = "um **negrito** aqui";
+        let spans = vec![span(HighlightKind::Bold, 3..14)];
+        let source_runs = runs_for_line(0, source.len(), &spans, None, &theme);
+        let clean = CleanLine::project(source);
+        assert_eq!(clean.display, "um negrito aqui");
+        let runs = runs_for_clean_line(&clean, &source_runs, &theme);
+        assert_eq!(
+            runs.iter().map(|r| r.len).sum::<usize>(),
+            clean.display.len()
+        );
+        let bold = runs
+            .iter()
+            .find(|r| r.font.weight == FontWeight::BOLD)
+            .expect("run negrito no display");
+        assert_eq!(bold.len, "negrito".len());
     }
 
     #[test]
