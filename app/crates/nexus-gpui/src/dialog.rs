@@ -17,11 +17,30 @@ use crate::widgets::note_title;
 /// Qual diálogo está aberto e sobre o quê.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DialogKind {
-    NewNote { parent: String },
-    NewFolder { parent: String },
-    Rename { rel: String, is_dir: bool },
-    Trash { rel: String, is_dir: bool },
-    Move { rel: String, is_dir: bool },
+    NewNote {
+        parent: String,
+    },
+    NewFolder {
+        parent: String,
+    },
+    Rename {
+        rel: String,
+        is_dir: bool,
+    },
+    Trash {
+        rel: String,
+        is_dir: bool,
+    },
+    Move {
+        rel: String,
+        is_dir: bool,
+    },
+    /// Link quebrado do painel de Conexões (fatia 12, §2.9): criar a nota
+    /// do alvo em escopo, editável no campo, ao lado de `from`.
+    Link {
+        target: String,
+        from: String,
+    },
 }
 
 /// O que confirmar significa, já validado — a casca executa pelo serviço.
@@ -46,6 +65,10 @@ pub enum DialogSubmit {
     Move {
         rel: String,
         destination: String,
+    },
+    CreateLink {
+        target: String,
+        from: String,
     },
 }
 
@@ -130,6 +153,18 @@ impl DialogState {
         )
     }
 
+    /// Link quebrado: o campo nasce com o alvo sugerido (editável), como
+    /// no painel de Conexões do egui (`Dialog::Link`).
+    pub fn link(target: &str, from: &str) -> Self {
+        Self::blank(
+            DialogKind::Link {
+                target: target.to_string(),
+                from: from.to_string(),
+            },
+            target.to_string(),
+        )
+    }
+
     /// Mover: destino inicial é a pasta atual do item (mover para cá é
     /// no-op no serviço); `dirs` vem da árvore no momento da abertura.
     pub fn move_(rel: &str, is_dir: bool, dirs: Vec<String>) -> Self {
@@ -161,15 +196,21 @@ impl DialogState {
             DialogKind::Move { is_dir, .. } => {
                 format!("Mover {}?", if *is_dir { "pasta" } else { "nota" })
             }
+            DialogKind::Link { .. } => "Link para nota inexistente".to_string(),
         }
     }
 
     /// Caminho do item sob o título (renomear/lixeira/mover), como no egui.
+    /// No link quebrado: a frase do egui sobre criar ao lado da origem.
     pub fn hint(&self) -> Option<String> {
         match &self.kind {
             DialogKind::Rename { rel, .. }
             | DialogKind::Trash { rel, .. }
             | DialogKind::Move { rel, .. } => Some(rel.clone()),
+            DialogKind::Link { from, .. } => Some(format!(
+                "Nenhuma nota com esse nome existe. Criar na mesma pasta de {}?",
+                note_title(from)
+            )),
             _ => None,
         }
     }
@@ -180,6 +221,7 @@ impl DialogState {
             DialogKind::NewNote { .. } => Some("Nome da nota:"),
             DialogKind::NewFolder { .. } => Some("Nome da pasta:"),
             DialogKind::Rename { .. } => Some("Novo nome:"),
+            DialogKind::Link { .. } => Some("Nome da nota:"),
             _ => None,
         }
     }
@@ -200,6 +242,7 @@ impl DialogState {
             DialogKind::Rename { .. } => "Renomear",
             DialogKind::Trash { .. } => "Mover para a lixeira",
             DialogKind::Move { .. } => "Mover",
+            DialogKind::Link { .. } => "Criar nota",
         }
     }
 
@@ -238,6 +281,9 @@ impl DialogState {
             DialogKind::Move { .. } if self.move_invalid() => {
                 Some("Escolha uma pasta fora da pasta selecionada.".to_string())
             }
+            DialogKind::Link { .. } if self.value.trim().is_empty() => {
+                Some("Dê um nome à nota".to_string())
+            }
             _ => None,
         }
     }
@@ -267,6 +313,10 @@ impl DialogState {
             DialogKind::Move { rel, .. } => DialogSubmit::Move {
                 rel: rel.clone(),
                 destination: self.destination.clone(),
+            },
+            DialogKind::Link { from, .. } => DialogSubmit::CreateLink {
+                target: name,
+                from: from.clone(),
             },
         })
     }
@@ -364,6 +414,37 @@ mod tests {
         d.destination = String::new();
         assert!(!d.move_invalid());
         assert!(d.plan().is_some());
+    }
+
+    #[test]
+    fn link_dialog_suggests_target_editable_and_plans_create() {
+        let mut d = DialogState::link("rascunho", "pasta/viagem.md");
+        assert_eq!(d.title(), "Link para nota inexistente");
+        // Alvo sugerido editável no campo, origem nomeada na dica.
+        assert_eq!(d.value, "rascunho");
+        assert_eq!(d.cursor, "rascunho".len());
+        assert_eq!(d.field_label(), Some("Nome da nota:"));
+        assert_eq!(d.confirm_label(), "Criar nota");
+        assert!(d.hint().unwrap().contains("viagem"), "{:?}", d.hint());
+        assert_eq!(
+            d.plan(),
+            Some(DialogSubmit::CreateLink {
+                target: "rascunho".to_string(),
+                from: "pasta/viagem.md".to_string(),
+            })
+        );
+        // Editar o alvo muda o plano; apagar tudo barra sem plano.
+        d.value = "  destino final  ".to_string();
+        assert_eq!(
+            d.plan(),
+            Some(DialogSubmit::CreateLink {
+                target: "destino final".to_string(),
+                from: "pasta/viagem.md".to_string(),
+            })
+        );
+        d.value = "   ".to_string();
+        assert_eq!(d.validation_error().as_deref(), Some("Dê um nome à nota"));
+        assert_eq!(d.plan(), None);
     }
 
     #[test]
