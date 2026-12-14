@@ -552,6 +552,31 @@ impl TabHistory {
     }
 }
 
+/// Espelho da tela de Settings a partir do tema APLICADO (fatia 10):
+/// modo/acento/escala vêm do `Theme` corrente (a flag `--theme`/env vence
+/// a sessão na abertura), o restante é o `Settings` salvo pelo serviço.
+/// Sem isso, abrir com `--theme=light` sobre um salvo escuro mostraria o
+/// chip errado selecionado.
+fn settings_from_applied(base: &Settings, theme: &Theme) -> Settings {
+    let mut settings = base.clone();
+    settings.theme = if theme.dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    settings.accent = accent_idx_of(theme);
+    settings.font_size = theme.font_scale * 15.0;
+    settings
+}
+
+fn accent_idx_of(theme: &Theme) -> usize {
+    let r: gpui::Rgba = theme.accent.into();
+    let rgb = ((r.r * 255.0).round() as u32) << 16
+        | ((r.g * 255.0).round() as u32) << 8
+        | (r.b * 255.0).round() as u32;
+    ACCENTS.iter().position(|(_, hex)| *hex == rgb).unwrap_or(0)
+}
+
 pub struct WorkspaceView {
     service: Rc<RefCell<EditorService>>,
     theme: Theme,
@@ -909,8 +934,9 @@ impl WorkspaceView {
         panels.open = ws.right_open;
         panels.active = PanelKind::from_key(&ws.sidebar).unwrap_or(PanelKind::Search);
         // Espelho das Settings para a tela (fatia 10), antes do `service`
-        // se mover para o Self.
-        let settings_snapshot = service.borrow().settings().clone();
+        // se mover para o Self: tema/acento/escala vêm do tema APLICADO
+        // (precedência flag/env da abertura), o resto do salvo.
+        let settings_snapshot = settings_from_applied(&service.borrow().settings().clone(), &theme);
 
         Self {
             service,
@@ -2581,7 +2607,8 @@ impl WorkspaceView {
         if self.settings_blocked() || self.settings_open {
             return false;
         }
-        self.settings_working = self.service.borrow().settings().clone();
+        self.settings_working =
+            settings_from_applied(&self.service.borrow().settings().clone(), &self.theme);
         self.settings_ui.resync(&self.settings_working);
         self.settings_return_focus = return_focus;
         self.settings_open = true;
@@ -2608,7 +2635,8 @@ impl WorkspaceView {
     /// Dev para captura (`--settings=<aba>`, fatia 10): tela aberta já na
     /// aba pedida.
     pub fn set_initial_settings(&mut self, tab: SettingsTab) {
-        self.settings_working = self.service.borrow().settings().clone();
+        self.settings_working =
+            settings_from_applied(&self.service.borrow().settings().clone(), &self.theme);
         self.settings_ui.tab = tab;
         self.settings_ui.resync(&self.settings_working);
         self.settings_open = true;
