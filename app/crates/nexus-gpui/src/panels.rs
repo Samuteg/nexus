@@ -15,7 +15,7 @@ use nexus_core::markdown::Heading;
 use nexus_service::graph_service::Connections;
 use nexus_service::index_service::SearchHit;
 use nexus_service::index_service::{
-    IndexPhase, IndexState, TaskDueFilter, TaskFilter, TaskItem, TaskPriorityFilter,
+    IndexPhase, IndexState, NoteMeta, TaskDueFilter, TaskFilter, TaskItem, TaskPriorityFilter,
 };
 use nexus_service::service::EditorService;
 
@@ -135,40 +135,78 @@ pub enum PanelStatus {
     Ready,
 }
 
-/// Uma linha achatada de Conexões (backlink, saída ou relacionada).
+/// O que ativar uma linha de Conexões faz (fatia 12, §2.9): abrir a nota,
+/// abrir o backlink já na linha do `[[link]]`, ou abrir o diálogo Link
+/// para criar a nota do alvo quebrado ao lado da origem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnAction {
+    Open(String),
+    /// `target` é a nota ativa dona do painel, para a qual o link aponta.
+    OpenBacklink {
+        rel: String,
+        target: String,
+    },
+    CreateLink {
+        target: String,
+        from: String,
+    },
+}
+
+/// Uma linha achatada de Conexões (backlink, saída, relacionada ou órfã).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnRow {
     /// Seção na ordem do painel direito do egui.
     pub section: &'static str,
     pub label: String,
     pub subtitle: Option<String>,
-    /// Nota a abrir no clique; `None` para link quebrado (só leitura aqui).
+    /// Nota a abrir no clique; `None` para link quebrado (criação via
+    /// [`ConnAction::CreateLink`], nunca um clique fingindo abrir).
     pub open_rel: Option<String>,
+    pub action: Option<ConnAction>,
 }
 
 pub const SECTION_BACKLINKS: &str = "Links de entrada";
 pub const SECTION_OUTGOING: &str = "Links de saída";
 pub const SECTION_RELATED: &str = "Relacionadas";
+pub const SECTION_ORPHANS: &str = "Notas órfãs";
 
-/// Achata as três seções de [`Connections`] numa lista navegável.
+/// Achata as seções de [`Connections`] numa lista navegável (a contagem do
+/// selo do cabeçalho é backlinks + saídas, como no egui).
 pub fn connection_rows(conn: &Connections) -> Vec<ConnRow> {
     let mut rows = Vec::new();
     for backlink in &conn.backlinks {
         rows.push(ConnRow {
             section: SECTION_BACKLINKS,
             label: backlink.title.clone(),
-            subtitle: Some(one_line_truncate(&backlink.context, 90)),
+            subtitle: Some(crate::properties::backlink_context_display(
+                &backlink.context,
+                90,
+            ))
+            .filter(|s| !s.is_empty()),
             open_rel: Some(backlink.rel.clone()),
+            action: Some(ConnAction::OpenBacklink {
+                rel: backlink.rel.clone(),
+                target: conn.rel.clone(),
+            }),
         });
     }
     for (target, resolved) in &conn.outgoing {
+        let (subtitle, action) = match resolved {
+            Some(dst) => (Some(dst.clone()), Some(ConnAction::Open(dst.clone()))),
+            None => (
+                Some("link quebrado".to_string()),
+                Some(ConnAction::CreateLink {
+                    target: target.clone(),
+                    from: conn.rel.clone(),
+                }),
+            ),
+        };
         rows.push(ConnRow {
             section: SECTION_OUTGOING,
             label: target.clone(),
-            subtitle: resolved
-                .clone()
-                .or_else(|| Some("link quebrado".to_string())),
+            subtitle,
             open_rel: resolved.clone(),
+            action,
         });
     }
     for (rel, shared) in &conn.related {
@@ -180,9 +218,25 @@ pub fn connection_rows(conn: &Connections) -> Vec<ConnRow> {
                 if *shared == 1 { "tag" } else { "tags" }
             )),
             open_rel: Some(rel.clone()),
+            action: Some(ConnAction::Open(rel.clone())),
         });
     }
     rows
+}
+
+/// Linhas das órfãs globais do índice (§3.2 `orphans()`), última seção do
+/// painel como no egui.
+pub fn orphan_rows(orphans: &[String]) -> Vec<ConnRow> {
+    orphans
+        .iter()
+        .map(|rel| ConnRow {
+            section: SECTION_ORPHANS,
+            label: crate::widgets::note_title(rel),
+            subtitle: Some(rel.clone()),
+            open_rel: Some(rel.clone()),
+            action: Some(ConnAction::Open(rel.clone())),
+        })
+        .collect()
 }
 
 /// Byte inicial da linha `line` (zero-based) em `text`: a conversão
@@ -324,6 +378,15 @@ pub struct PanelsState {
     pub tags: Vec<(String, usize)>,
     pub headings: Vec<Heading>,
     pub conn_rows: Vec<ConnRow>,
+    /// Metadados da nota ativa (§3.1): tags/contagens da seção de
+    /// Propriedades do painel direito (fatia 12), `None` sem aba.
+    pub active_meta: Option<NoteMeta>,
+    /// Órfãs globais do índice (§3.2), última seção de Conexões.
+    pub orphans: Vec<String>,
+    /// Selo do cabeçalho: backlinks + saídas da nota ativa (como no egui).
+    pub conn_badge: usize,
+    /// Drafts da seção Propriedades (modelo puro em `properties.rs`).
+    pub props: crate::properties::PropertiesState,
     // -- Favoritos / Hoje (§3.6/§3.3, fatia 5)
     /// Favoritos do workspace, só os que ainda existem no índice.
     pub favorites: Vec<String>,
@@ -379,6 +442,10 @@ impl Default for PanelsState {
             tags: Vec::new(),
             headings: Vec::new(),
             conn_rows: Vec::new(),
+            active_meta: None,
+            orphans: Vec::new(),
+            conn_badge: 0,
+            props: crate::properties::PropertiesState::default(),
             favorites: Vec::new(),
             recents: Vec::new(),
             today_tasks: Vec::new(),
@@ -466,14 +533,29 @@ impl PanelsState {
                 .unwrap_or_default()
         };
         self.tags = service.tags();
-        self.headings = active_rel
-            .and_then(|rel| service.note_meta(rel))
-            .map(|meta| meta.headings)
+        self.active_meta = active_rel.and_then(|rel| service.note_meta(rel));
+        self.headings = self
+            .active_meta
+            .as_ref()
+            .map(|meta| meta.headings.clone())
             .unwrap_or_default();
-        self.conn_rows = active_rel
-            .and_then(|rel| service.connections(rel).ok())
-            .map(|conn| connection_rows(&conn))
-            .unwrap_or_default();
+        // Conexões completas (fatia 12): backlinks/saídas/relacionadas do
+        // §3.2 + órfãs globais do índice na última seção.
+        self.orphans = service.orphans();
+        let conn = active_rel.and_then(|rel| service.connections(rel).ok());
+        self.conn_badge = conn
+            .as_ref()
+            .map(|c| c.backlinks.len() + c.outgoing.len())
+            .unwrap_or(0);
+        self.conn_rows = conn
+            .map(|c| {
+                let mut rows = connection_rows(&c);
+                rows.extend(orphan_rows(&self.orphans));
+                rows
+            })
+            .unwrap_or_else(|| orphan_rows(&self.orphans));
+        // Drafts de Propriedades são por nota: trocar de aba zera.
+        self.props.reset_for(active_owned.as_deref());
         // Favoritos/Hoje (§3.6): favoritos do workspace (só os vivos),
         // recentes do serviço e tarefas com prazo de hoje (§3.1).
         // `toggle_favorite`/`push_recent` não mudam a revisão do índice —
@@ -600,11 +682,14 @@ impl PanelsState {
         }
     }
 
+    #[allow(dead_code)] // consumido pelos testes; a pintura lê as linhas
     pub fn connections_status(&self) -> PanelStatus {
         if let Some(status) = self.building_status() {
             return status;
         }
-        if self.conn_rows.is_empty() {
+        // Sem nota ativa o painel é o vazio honesto, mesmo com órfãs no
+        // índice (elas só aparecem como seção com uma nota aberta).
+        if !self.has_active || self.conn_rows.is_empty() {
             PanelStatus::Empty
         } else {
             PanelStatus::Ready
@@ -957,6 +1042,80 @@ mod tests {
             .conn_rows
             .iter()
             .any(|r| r.section == SECTION_RELATED && r.open_rel.as_deref() == Some("viagem.md")));
+    }
+
+    #[test]
+    fn connections_carry_create_link_backlink_and_orphan_actions() {
+        // Fatia 12: o link quebrado carrega a ação Criar (diálogo), o
+        // backlink carrega a nota-alvo para abrir na linha, e as órfãs
+        // globais fecham a lista — tudo do §3.1/§3.2, sem reler arquivos.
+        let dir = temp_dir("conn-actions");
+        std::fs::write(
+            dir.join("receitas.md"),
+            "---\nstatus: ativa\n---\n# Receitas\n\nVeja [[viagem]] e [[rascunho]] 🐴.\n\n#cozinha #doce\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("viagem.md"),
+            "# Viagem\n\n日本語の行。\n\nVeja [[receitas]] aqui.\n\n#cozinha\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("trilha.md"), "# Trilha\n\nSem links.\n").unwrap();
+        let settings_path = dir.with_extension("settings-test.json");
+        let mut service =
+            EditorService::new_with_settings_path(Vault::open(dir).unwrap(), settings_path);
+        let mut panels = PanelsState {
+            active: PanelKind::Connections,
+            ..Default::default()
+        };
+        panels.refresh(&mut service, Some("receitas.md"));
+
+        // Metadados da nota ativa para a seção do painel direito.
+        let meta = panels.active_meta.as_ref().expect("meta da ativa");
+        assert!(meta.tags.contains(&"cozinha".to_string()));
+        assert!(meta.words > 0 && meta.chars > 0);
+        // Selo: 1 backlink (viagem) + 2 saídas (viagem, rascunho).
+        assert_eq!(panels.conn_badge, 3);
+
+        let backlink = panels
+            .conn_rows
+            .iter()
+            .find(|r| r.section == SECTION_BACKLINKS)
+            .expect("backlink da viagem");
+        assert_eq!(
+            backlink.action,
+            Some(ConnAction::OpenBacklink {
+                rel: "viagem.md".to_string(),
+                target: "receitas.md".to_string(),
+            })
+        );
+
+        let broken = panels
+            .conn_rows
+            .iter()
+            .find(|r| r.section == SECTION_OUTGOING && r.open_rel.is_none())
+            .expect("saída quebrada [[rascunho]]");
+        assert_eq!(broken.label, "rascunho");
+        assert_eq!(broken.subtitle.as_deref(), Some("link quebrado"));
+        assert_eq!(
+            broken.action,
+            Some(ConnAction::CreateLink {
+                target: "rascunho".to_string(),
+                from: "receitas.md".to_string(),
+            })
+        );
+
+        // Órfãs globais: a trilha (ninguém linka para ela), seção própria.
+        assert!(panels.orphans.contains(&"trilha.md".to_string()));
+        let orphan = panels
+            .conn_rows
+            .iter()
+            .find(|r| r.section == SECTION_ORPHANS)
+            .expect("linha da órfã");
+        assert_eq!(
+            orphan.action,
+            Some(ConnAction::Open("trilha.md".to_string()))
+        );
     }
 
     #[test]
