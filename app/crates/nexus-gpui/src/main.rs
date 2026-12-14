@@ -16,6 +16,7 @@
 
 mod dialog;
 mod editor;
+mod graph_layout;
 // Conjunto mínimo da F4 fatia 2: ícones/widgets/ListNav para os painéis da
 // fatia 4 — parte ainda sem consumidor fora dos testes (mesmo espírito do
 // #[allow(dead_code)] do icons.rs do egui).
