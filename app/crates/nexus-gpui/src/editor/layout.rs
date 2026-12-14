@@ -190,6 +190,12 @@ pub struct WrapCache {
 }
 
 impl WrapCache {
+    /// Esvazia o cache (troca de fonte de leitura, fatia 10: a moldagem
+    /// antiga não serve para o novo tamanho).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     /// Devolve a linha lógica moldada e quebrada na largura dada.
     /// `shaped_text` não deve conter `\n` (o chamador tira `\n` e o `\r` final).
     pub fn get_or_shape(

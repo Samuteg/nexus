@@ -95,11 +95,10 @@ const PAD_X: f32 = 16.0;
 const FONT_SIZE_PX: f32 = 15.0;
 const LINE_HEIGHT_PX: f32 = 22.0;
 
-fn font_size() -> Pixels {
-    px(FONT_SIZE_PX)
-}
-fn line_height() -> Pixels {
-    px(LINE_HEIGHT_PX)
+/// Altura de linha para uma fonte de leitura dada (fatia 10): proporção
+/// histórica 22/15 do editor GPUI, aplicada ao `reading_size` clampado.
+fn line_height_for(body_px: f32) -> f32 {
+    body_px * LINE_HEIGHT_PX / FONT_SIZE_PX
 }
 
 struct ImeSnapshot {
@@ -154,6 +153,9 @@ struct PaintedInfo {
     /// Largura da coluna do gutter no último prepaint (0 no modo leitura):
     /// todo offset x de texto (mouse, IME, cursor) soma PAD_X + isto.
     gutter_w: f32,
+    /// Altura de linha do último prepaint (fonte de leitura, fatia 10):
+    /// width/height derivados vivem aqui para as funções livres de IME.
+    line_height_px: f32,
 }
 
 #[derive(Default)]
@@ -266,6 +268,10 @@ pub struct EditorView {
     /// Versão do texto de trabalho (bump a cada `apply_replacement`): é a
     /// chave que invalida os matches do find, como o digest do egui.
     text_version: u64,
+    /// Fonte de leitura corrente (px, `Settings.reading_size`, fatia 10):
+    /// campo simples da vista — lido sem borrow do layout em todo o
+    /// hit-test/pintura. Default histórico do GPUI: 15px.
+    body_px: f32,
 }
 
 /// Divide o texto recem-lido em (trabalho, base salva) compartilhando a
@@ -276,6 +282,7 @@ struct WrapCtx<'a> {
     marked: &'a Option<Range<usize>>,
     note: &'a OpenNote,
     theme: &'a Theme,
+    body_px: f32,
 }
 
 fn text_pair(text: String) -> (Rc<String>, Rc<String>) {
@@ -330,6 +337,7 @@ impl EditorView {
             find_query_cursor: 0,
             find_replace_cursor: 0,
             text_version: 0,
+            body_px: FONT_SIZE_PX,
         }
     }
 
@@ -367,6 +375,34 @@ impl EditorView {
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
+    }
+
+    /// Fonte de leitura (`Settings.reading_size`, §2.10): troca o corpo e
+    /// re-molda tudo — caches de wrap e do gutter limpos e bump da versão
+    /// do texto (o mesmo gesto que invalida find/gutter na fatia 8), sem
+    /// tocar no texto nem na seleção.
+    pub fn set_reading_size(&mut self, reading_px: f32, cx: &mut Context<Self>) {
+        let value = crate::settings::clamp_reading_size(reading_px);
+        if (value - self.body_px).abs() < f32::EPSILON {
+            return;
+        }
+        self.body_px = value;
+        {
+            let mut state = self.layout.borrow_mut();
+            state.wrap.clear();
+            state.gutter_cache.clear();
+        }
+        self.text_version += 1;
+        cx.notify();
+    }
+
+    /// Fonte de leitura corrente (px).
+    pub fn reading_size(&self) -> f32 {
+        self.body_px
+    }
+
+    fn body_line_px(&self) -> f32 {
+        line_height_for(self.body_px)
     }
 
     pub fn set_read_mode(&mut self, read: bool, cx: &mut Context<Self>) {
@@ -508,6 +544,7 @@ impl EditorView {
                 marked: &self.buffer.marked,
                 note: &self.note,
                 theme: &self.theme,
+                body_px: self.body_px,
             },
             &mut state,
             line_ix,
@@ -550,7 +587,7 @@ impl EditorView {
             line_ix,
             &text[range.start..shaped_end],
             &runs,
-            font_size(),
+            px(ctx.body_px),
             wrap_width,
             text_system,
         )
@@ -573,10 +610,10 @@ impl EditorView {
         let wrapped = self.wrapped_for(line_ix, self.wrap_width(), text_system)?;
         let start = self.layout.borrow().lines.starts[line_ix];
         let local = (cursor - start).min(self.shaped_len_of(line_ix));
-        let pos = wrapped.position_for_index(local, line_height())?;
+        let pos = wrapped.position_for_index(local, px(self.body_line_px()))?;
         Some((
             line_ix,
-            (f32::from(pos.y) / LINE_HEIGHT_PX) as usize,
+            (f32::from(pos.y) / self.body_line_px()) as usize,
             f32::from(pos.x),
         ))
     }
@@ -589,11 +626,11 @@ impl EditorView {
         let mut state = self.layout.borrow_mut();
         if line_ix < state.scroll_line {
             state.scroll_line = line_ix;
-            state.scroll_sub_px = row as f32 * LINE_HEIGHT_PX;
+            state.scroll_sub_px = row as f32 * self.body_line_px();
             return;
         }
         if line_ix == state.scroll_line {
-            let top = row as f32 * LINE_HEIGHT_PX;
+            let top = row as f32 * self.body_line_px();
             if top < state.scroll_sub_px {
                 state.scroll_sub_px = top;
             }
@@ -607,7 +644,7 @@ impl EditorView {
         // Ctrl+End; o cache paga isso uma vez só).
         if line_ix - state.scroll_line > 200 {
             state.scroll_line = line_ix;
-            state.scroll_sub_px = row as f32 * LINE_HEIGHT_PX;
+            state.scroll_sub_px = row as f32 * self.body_line_px();
             return;
         }
         // Perto: avança linha a linha até a linha do cursor caber.
@@ -620,6 +657,7 @@ impl EditorView {
                     marked: &self.buffer.marked,
                     note: &self.note,
                     theme: &self.theme,
+                    body_px: self.body_px,
                 },
                 &mut state,
                 lx,
@@ -628,10 +666,10 @@ impl EditorView {
             )
             .map(|w| visual_rows(&w))
             .unwrap_or(1);
-            top += rows as f32 * LINE_HEIGHT_PX;
+            top += rows as f32 * self.body_line_px();
             lx += 1;
         }
-        top += row as f32 * LINE_HEIGHT_PX;
+        top += row as f32 * self.body_line_px();
         while top >= viewport_h && state.scroll_line < line_ix {
             let scroll_line = state.scroll_line;
             let rows = Self::wrapped_in_state(
@@ -640,6 +678,7 @@ impl EditorView {
                     marked: &self.buffer.marked,
                     note: &self.note,
                     theme: &self.theme,
+                    body_px: self.body_px,
                 },
                 &mut state,
                 scroll_line,
@@ -648,7 +687,7 @@ impl EditorView {
             )
             .map(|w| visual_rows(&w))
             .unwrap_or(1);
-            let advance = rows as f32 * LINE_HEIGHT_PX - state.scroll_sub_px;
+            let advance = rows as f32 * self.body_line_px() - state.scroll_sub_px;
             state.scroll_line += 1;
             state.scroll_sub_px = 0.0;
             top -= advance;
@@ -1117,14 +1156,14 @@ impl EditorView {
         let start_byte = self.layout.borrow().lines.starts[line_ix];
         let shaped_len = self.shaped_len_of(line_ix);
         let at = |x: f32, y: f32| -> usize {
-            match wrapped.closest_index_for_position(point(px(x), px(y)), line_height()) {
+            match wrapped.closest_index_for_position(point(px(x), px(y)), px(self.body_line_px())) {
                 Ok(i) | Err(i) => i.min(shaped_len),
             }
         };
-        let y = row as f32 * LINE_HEIGHT_PX;
+        let y = row as f32 * self.body_line_px();
         Some((
             start_byte + at(0.0, y),
-            start_byte + at(99999.0, y + LINE_HEIGHT_PX / 2.0),
+            start_byte + at(99999.0, y + self.body_line_px() / 2.0),
         ))
     }
 
@@ -1236,8 +1275,8 @@ impl EditorView {
             return self.layout.borrow().lines.starts[line_ix];
         };
         let start = self.layout.borrow().lines.starts[line_ix];
-        let y = row as f32 * LINE_HEIGHT_PX;
-        let local = match wrapped.closest_index_for_position(point(px(x_px), px(y)), line_height())
+        let y = row as f32 * self.body_line_px();
+        let local = match wrapped.closest_index_for_position(point(px(x_px), px(y)), px(self.body_line_px()))
         {
             Ok(i) | Err(i) => i.min(self.shaped_len_of(line_ix)),
         };
@@ -1259,7 +1298,7 @@ impl EditorView {
 
     fn on_page(&mut self, dir: i32, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.layout.borrow();
-        let visible = (state.viewport_h / LINE_HEIGHT_PX).max(1.0) as i64;
+        let visible = (state.viewport_h / self.body_line_px()).max(1.0) as i64;
         let line_ix = state.lines.line_of_byte(self.buffer.cursor()) as i64;
         let count = state.lines.line_count() as i64;
         let start_byte_cursor = self.buffer.cursor() - state.lines.starts[line_ix as usize];
@@ -1999,12 +2038,12 @@ impl EditorView {
             return first.start_byte;
         }
         for line in &state.painted.lines {
-            let rows = visual_rows(&line.wrapped) as f32 * LINE_HEIGHT_PX;
+            let rows = visual_rows(&line.wrapped) as f32 * self.body_line_px();
             if y_rel < line.top + rows {
                 let local_y = (y_rel - line.top).max(0.0);
                 let idx = match line
                     .wrapped
-                    .closest_index_for_position(point(px(x_rel), px(local_y)), line_height())
+                    .closest_index_for_position(point(px(x_rel), px(local_y)), px(self.body_line_px()))
                 {
                     Ok(i) | Err(i) => i.min(line.shaped_len),
                 };
@@ -2085,24 +2124,24 @@ impl EditorView {
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let delta_px = match event.delta {
             ScrollDelta::Pixels(p) => -f32::from(p.y),
-            ScrollDelta::Lines(p) => -p.y * LINE_HEIGHT_PX * 2.0,
+            ScrollDelta::Lines(p) => -p.y * self.body_line_px() * 2.0,
         };
         let mut state = self.layout.borrow_mut();
         let count = state.lines.line_count();
         state.scroll_sub_px += delta_px;
-        while state.scroll_sub_px >= LINE_HEIGHT_PX && state.scroll_line + 1 < count {
+        while state.scroll_sub_px >= self.body_line_px() && state.scroll_line + 1 < count {
             state.scroll_line += 1;
-            state.scroll_sub_px -= LINE_HEIGHT_PX;
+            state.scroll_sub_px -= self.body_line_px();
         }
         while state.scroll_sub_px < 0.0 && state.scroll_line > 0 {
             state.scroll_line -= 1;
-            state.scroll_sub_px += LINE_HEIGHT_PX;
+            state.scroll_sub_px += self.body_line_px();
         }
         if state.scroll_sub_px < 0.0 {
             state.scroll_sub_px = 0.0;
         }
-        if state.scroll_sub_px >= LINE_HEIGHT_PX {
-            state.scroll_sub_px = LINE_HEIGHT_PX - 0.01;
+        if state.scroll_sub_px >= self.body_line_px() {
+            state.scroll_sub_px = self.body_line_px() - 0.01;
         }
         drop(state);
         cx.notify();
@@ -2157,7 +2196,7 @@ fn position_for_byte(painted: &PaintedInfo, byte: usize) -> Option<Point<Pixels>
     for line in &painted.lines {
         if byte >= line.start_byte && byte <= line.start_byte + line.source_len() {
             let local = line.source_to_display((byte - line.start_byte).min(line.source_len()));
-            let pos = line.wrapped.position_for_index(local, line_height())?;
+            let pos = line.wrapped.position_for_index(local, px(painted.line_height_px))?;
             return Some(point(
                 bounds.left() + px(PAD_X + painted.gutter_w) + pos.x,
                 bounds.top() + px(line.top) + pos.y,
@@ -2167,15 +2206,20 @@ fn position_for_byte(painted: &PaintedInfo, byte: usize) -> Option<Point<Pixels>
     None
 }
 
-fn row_byte_range(wrapped: &WrappedLine, row: usize, shaped_len: usize) -> (usize, usize) {
+fn row_byte_range(
+    wrapped: &WrappedLine,
+    row: usize,
+    shaped_len: usize,
+    line_height_px: f32,
+) -> (usize, usize) {
     let at = |x: f32, y: f32| -> usize {
-        match wrapped.closest_index_for_position(point(px(x), px(y)), line_height()) {
+        match wrapped.closest_index_for_position(point(px(x), px(y)), px(line_height_px)) {
             Ok(i) | Err(i) => i.min(shaped_len),
         }
     };
-    let y = row as f32 * LINE_HEIGHT_PX;
+    let y = row as f32 * line_height_px;
     let start = at(0.0, y);
-    let end = at(99999.0, y + LINE_HEIGHT_PX / 2.0);
+    let end = at(99999.0, y + line_height_px / 2.0);
     (start, end.max(start))
 }
 
@@ -2247,6 +2291,8 @@ struct PrepaintState {
     /// Rótulos do gutter já moldados: (topo relativo px, linha do número).
     gutter: Vec<(f32, Arc<gpui::WrappedLine>)>,
     gutter_w: f32,
+    /// Altura de linha da fonte de leitura corrente (fatia 10).
+    line_height_px: f32,
 }
 
 impl Element for EditorElement {
@@ -2368,11 +2414,11 @@ impl Element for EditorElement {
             let Some(wrapped) =
                 state
                     .wrap
-                    .get_or_shape(line_ix, display_slice, &runs, font_size(), wrap_w, &ts)
+                    .get_or_shape(line_ix, display_slice, &runs, px(view.body_px), wrap_w, &ts)
             else {
                 break;
             };
-            let rows = visual_rows(&wrapped) as f32 * LINE_HEIGHT_PX;
+            let rows = visual_rows(&wrapped) as f32 * view.body_line_px();
             painted_lines.push(PaintedLine {
                 line_ix,
                 start_byte: range.start,
@@ -2382,7 +2428,7 @@ impl Element for EditorElement {
                 clean: clean.clone(),
             });
             y += rows;
-            if y >= state.viewport_h + LINE_HEIGHT_PX {
+            if y >= state.viewport_h + view.body_line_px() {
                 break;
             }
             line_ix += 1;
@@ -2456,12 +2502,17 @@ impl Element for EditorElement {
         for line in &painted_lines {
             let rows = visual_rows(&line.wrapped);
             for row in 0..rows {
-                let (row_start, row_end) = row_byte_range(&line.wrapped, row, line.shaped_len);
+                let (row_start, row_end) = row_byte_range(
+                    &line.wrapped,
+                    row,
+                    line.shaped_len,
+                    view.body_line_px(),
+                );
                 // row_start/row_end são offsets do DISPLAY (leitura limpa);
                 // seleção/cursor vivem em offsets da FONTE: traduz na fronteira.
                 let abs_start = line.start_byte + line.display_to_source(row_start);
                 let abs_end = line.start_byte + line.display_to_source(row_end);
-                let row_top = bounds.top() + px(line.top + row as f32 * LINE_HEIGHT_PX);
+                let row_top = bounds.top() + px(line.top + row as f32 * view.body_line_px());
                 if !selection_range.is_empty()
                     && abs_end > selection_range.start
                     && abs_start < selection_range.end
@@ -2472,7 +2523,7 @@ impl Element for EditorElement {
                         .wrapped
                         .position_for_index(
                             line.source_to_display(seg_start - line.start_byte),
-                            line_height(),
+                            px(view.body_line_px()),
                         )
                         .map(|p| p.x)
                         .unwrap_or(px(0.0));
@@ -2480,14 +2531,14 @@ impl Element for EditorElement {
                         .wrapped
                         .position_for_index(
                             line.source_to_display(seg_end - line.start_byte),
-                            line_height(),
+                            px(view.body_line_px()),
                         )
                         .map(|p| p.x)
                         .unwrap_or(px(0.0));
                     selection_quads.push(fill(
                         Bounds::new(
                             point(bounds.left() + px(PAD_X + gutter_w) + x0, row_top),
-                            size((x1 - x0).max(px(1.0)), line_height()),
+                            size((x1 - x0).max(px(1.0)), px(view.body_line_px())),
                         ),
                         view.theme.selection,
                     ));
@@ -2499,18 +2550,18 @@ impl Element for EditorElement {
                     {
                         let local = line
                             .source_to_display((cursor - line.start_byte).min(line.source_len()));
-                        if let Some(pos) = line.wrapped.position_for_index(local, line_height()) {
+                        if let Some(pos) = line.wrapped.position_for_index(local, px(view.body_line_px())) {
                             // position_for_index já devolve y da fila visual.
-                            if (f32::from(pos.y) / LINE_HEIGHT_PX) as usize == row {
+                            if (f32::from(pos.y) / view.body_line_px()) as usize == row {
                                 let x = bounds.left() + px(PAD_X + gutter_w) + pos.x;
                                 let top = bounds.top() + px(line.top) + pos.y;
                                 cursor_quad = Some(fill(
-                                    Bounds::new(point(x, top), size(px(2.0), line_height())),
+                                    Bounds::new(point(x, top), size(px(2.0), px(view.body_line_px()))),
                                     view.theme.accent,
                                 ));
                                 cursor_bounds_local = Some(Bounds::new(
                                     point(px(PAD_X + gutter_w) + pos.x, px(line.top) + pos.y),
-                                    size(px(2.0), line_height()),
+                                    size(px(2.0), px(view.body_line_px())),
                                 ));
                             }
                         }
@@ -2523,6 +2574,7 @@ impl Element for EditorElement {
             lines: painted_lines.clone(),
             cursor_bounds: cursor_bounds_local,
             gutter_w,
+            line_height_px: view.body_line_px(),
         };
         let n_lines = painted_lines.len();
         drop(state);
@@ -2537,6 +2589,7 @@ impl Element for EditorElement {
             selection: selection_quads,
             gutter: gutter_lines,
             gutter_w,
+            line_height_px: view.body_line_px(),
         }
     }
 
@@ -2564,7 +2617,7 @@ impl Element for EditorElement {
         for (top, label) in prepaint.gutter.drain(..) {
             let right = bounds.left() + px(PAD_X + prepaint.gutter_w - 8.0);
             let origin = point(right - label.width(), bounds.top() + px(top));
-            let _ = label.paint(origin, line_height(), TextAlign::Left, None, window, cx);
+            let _ = label.paint(origin, px(prepaint.line_height_px), TextAlign::Left, None, window, cx);
         }
         let lines = std::mem::take(&mut prepaint.lines);
         for line in &lines {
@@ -2574,7 +2627,7 @@ impl Element for EditorElement {
             );
             let _ = line.wrapped.paint_background(
                 origin,
-                line_height(),
+                px(prepaint.line_height_px),
                 TextAlign::Left,
                 None,
                 window,
@@ -2582,7 +2635,7 @@ impl Element for EditorElement {
             );
             let _ = line
                 .wrapped
-                .paint(origin, line_height(), TextAlign::Left, None, window, cx);
+                .paint(origin, px(prepaint.line_height_px), TextAlign::Left, None, window, cx);
         }
         if focus_handle.is_focused(window) {
             if let Some(cursor) = prepaint.cursor.take() {
@@ -2986,7 +3039,7 @@ impl EntityInputHandler for EditorView {
         let end = position_for_byte(painted, range.end)?;
         Some(Bounds::from_corners(
             point(start.x.min(end.x), start.y.min(end.y)),
-            point(start.x.max(end.x), (start.y.max(end.y)) + line_height()),
+            point(start.x.max(end.x), (start.y.max(end.y)) + px(self.body_line_px())),
         ))
     }
 
@@ -3011,7 +3064,12 @@ impl EntityInputHandler for EditorView {
         for line in &painted.lines {
             let rows = visual_rows(&line.wrapped);
             for row in 0..rows {
-                let (rs, re) = row_byte_range(&line.wrapped, row, line.shaped_len);
+                let (rs, re) = row_byte_range(
+                    &line.wrapped,
+                    row,
+                    line.shaped_len,
+                    painted.line_height_px,
+                );
                 let abs_start = line.start_byte + line.display_to_source(rs);
                 let abs_end = line.start_byte + line.display_to_source(re);
                 if abs_end <= range.start || abs_start >= range.end {
@@ -3023,7 +3081,7 @@ impl EntityInputHandler for EditorView {
                     .wrapped
                     .position_for_index(
                         line.source_to_display(seg_start - line.start_byte),
-                        line_height(),
+                        px(self.body_line_px()),
                     )
                     .map(|p| p.x)
                     .unwrap_or(px(0.0));
@@ -3031,16 +3089,16 @@ impl EntityInputHandler for EditorView {
                     .wrapped
                     .position_for_index(
                         line.source_to_display(seg_end - line.start_byte),
-                        line_height(),
+                        px(self.body_line_px()),
                     )
                     .map(|p| p.x)
                     .unwrap_or(px(0.0));
                 out.push(Bounds::new(
                     point(
                         element_bounds.left() + px(PAD_X + painted.gutter_w) + x0,
-                        element_bounds.top() + px(line.top + row as f32 * LINE_HEIGHT_PX),
+                        element_bounds.top() + px(line.top + row as f32 * self.body_line_px()),
                     ),
-                    size((x1 - x0).max(px(1.0)), line_height()),
+                    size((x1 - x0).max(px(1.0)), px(self.body_line_px())),
                 ));
             }
         }
@@ -3107,6 +3165,15 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_height_scales_with_reading_size() {
+        // Fatia 10: a altura de linha acompanha a fonte de leitura na
+        // proporção histórica 22/15 (15px -> 22px como sempre foi).
+        assert!((line_height_for(15.0) - 22.0).abs() < 0.001);
+        assert!((line_height_for(30.0) - 44.0).abs() < 0.001);
+        assert!((line_height_for(16.5) - 24.2).abs() < 0.001);
+    }
 
     #[test]
     fn text_pair_shares_one_allocation_at_open() {
