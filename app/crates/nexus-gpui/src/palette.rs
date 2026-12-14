@@ -166,10 +166,11 @@ pub const COMMANDS: &[CommandSpec] = &[
 /// finge sucesso. O conjunto é explícito e testado pelo nome. Buscar e
 /// painel direito NÃO estão aqui: têm superfície real na casca (painel
 /// Search do §2.4 e `panels.open`), então foram ligados de verdade.
-/// Configurações saiu na fatia 10 (§2.10): a tela existe e o comando abre.
+/// Configurações saiu na fatia 10 (§2.10) e o grafo na fatia 11 (§2.7):
+/// o conjunto pendente está VAZIO — os 17 comandos têm superfície real.
 /// Consumido pelo teste do conjunto pendente; o despacho usa o efeito.
-#[allow(dead_code)]
-pub const PENDING_COMMANDS: &[PaletteCommand] = &[PaletteCommand::ToggleGraph];
+#[allow(dead_code)] // só o teste do conjunto (vazio) o lê fora dos testes
+pub const PENDING_COMMANDS: &[PaletteCommand] = &[];
 
 /// O que executar um comando significa na casca GPUI (o despacho em si mora
 /// no `shell.rs`, que tem as superfícies). `Pending` = sem tela ainda.
@@ -191,6 +192,8 @@ pub enum PaletteEffect {
     ToggleOutline,
     GoHome,
     OpenSettings,
+    ToggleGraph,
+    #[allow(dead_code)] // nenhum comando mapeia mais para cá (conjunto vazio)
     Pending,
 }
 
@@ -213,11 +216,11 @@ pub fn effect_for(command: PaletteCommand) -> PaletteEffect {
         C::ToggleOutline => PaletteEffect::ToggleOutline,
         C::Home => PaletteEffect::GoHome,
         C::Settings => PaletteEffect::OpenSettings,
-        C::ToggleGraph => PaletteEffect::Pending,
+        C::ToggleGraph => PaletteEffect::ToggleGraph,
     }
 }
 
-#[allow(dead_code)] // consumido pelo teste do conjunto pendente
+#[allow(dead_code)] // só o teste do conjunto pendente (vazio) o chama
 pub fn is_pending(command: PaletteCommand) -> bool {
     PENDING_COMMANDS.contains(&command)
 }
@@ -604,34 +607,29 @@ mod tests {
 
     #[test]
     fn pending_set_is_explicit_by_name() {
-        // Ruling do CTO: só o grafo aparece sem superfície ainda (§2.7/F4.8).
-        // Configurações ganhou tela na fatia 10 (§2.10) e saiu do conjunto.
-        // Buscar e painel direito têm superfície real (Search §2.4,
-        // `panels.open`) — ligados.
+        // Ruling do CTO (fatia 9) cumprido: nenhum comando pendente.
+        // Buscar e painel direito são reais (Search §2.4, `panels.open`),
+        // Configurações ganhou tela na fatia 10 (§2.10) e o grafo na
+        // fatia 11 (§2.7, Ctrl+G) — o conjunto pendente está vazio.
         let pending_labels: Vec<&str> = COMMANDS
             .iter()
             .filter(|s| is_pending(s.command))
             .map(|s| s.label)
             .collect();
-        assert_eq!(pending_labels, vec!["Abrir grafo"]);
+        assert!(pending_labels.is_empty(), "pendentes: {pending_labels:?}");
         for spec in COMMANDS {
-            if is_pending(spec.command) {
-                assert_eq!(
-                    effect_for(spec.command),
-                    PaletteEffect::Pending,
-                    "{}",
-                    spec.label
-                );
-            } else {
-                assert_ne!(
-                    effect_for(spec.command),
-                    PaletteEffect::Pending,
-                    "{}",
-                    spec.label
-                );
-            }
+            assert_ne!(
+                effect_for(spec.command),
+                PaletteEffect::Pending,
+                "{}",
+                spec.label
+            );
         }
-        assert_eq!(PENDING_COMMANDS.len(), 1);
+        assert_eq!(PENDING_COMMANDS.len(), 0);
+        assert_eq!(
+            effect_for(PaletteCommand::ToggleGraph),
+            PaletteEffect::ToggleGraph
+        );
         assert_eq!(
             effect_for(PaletteCommand::Settings),
             PaletteEffect::OpenSettings

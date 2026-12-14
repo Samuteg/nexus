@@ -5,6 +5,11 @@
 
 use crate::dialog::{DialogState, DialogSubmit};
 use crate::editor::EditorView;
+use crate::graph_layout::{
+    folder_list, is_dimmed, label_lines, neighbors_of, node_at, node_radius_screen, short_title,
+    suggestions as graph_suggestions, tag_counts, to_screen_rel, GNodeInput, GraphCache,
+    GraphUiState, Pos, GRAPH_LIMIT, ZOOM_STEP,
+};
 use crate::icons::Icon;
 use crate::list_nav::{
     ListActivate, ListDismiss, ListDown, ListEnd, ListHome, ListNav, ListNavKey, ListUp,
@@ -27,9 +32,11 @@ use crate::tree_drag::{
 use crate::widgets;
 use gpui::prelude::*;
 use gpui::{
-    div, px, App, Context, CursorStyle, DragMoveEvent, ElementId, Entity, FocusHandle, Focusable,
-    InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render,
-    ScrollHandle, StatefulInteractiveElement, Window,
+    div, fill, point, px, App, Bounds, Context, CursorStyle, Div, DragMoveEvent, Element,
+    ElementId, Entity, FocusHandle, Focusable, Hsla, InteractiveElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Path as GpuiPath,
+    PathBuilder, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle,
+    StatefulInteractiveElement, TextAlign, TextRun, Window, WrappedLine,
 };
 use nexus_service::events::ServiceEvent;
 use nexus_service::index_service::{TaskDueFilter, TaskPriorityFilter};
@@ -38,10 +45,12 @@ use nexus_service::workspace_service::load_settings;
 use nexus_storage::settings::{Settings, ThemeMode, WorkspaceState};
 use nexus_storage::vault::{TreeNode, Vault};
 use std::any::Any;
+use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub enum ScreenKind {
@@ -101,6 +110,35 @@ pub fn panels_demo_vault_dir() -> PathBuf {
     let _ = std::fs::write(
         dir.join("mercado/lista.md"),
         "# Lista de compras\n\nCafé e açúcar.\n",
+    );
+    dir
+}
+
+/// Vault sintético grande para o grafo (`--graph-large`, fatia 11):
+/// 640 notas encadeadas em 6 pastas, com tags por grupo. Passa do
+/// `GRAPH_LIMIT` (500) de propósito — a captura e o bench de prepaint
+/// exercitam o `truncated=true` do snapshot (§3.2) e o relax limitado.
+/// Reescrito a cada abertura, como o vault dos painéis.
+pub fn graph_large_vault_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join("nexus-gpui-graph-large");
+    let _ = std::fs::create_dir_all(&dir);
+    for folder in 0..6 {
+        let _ = std::fs::create_dir_all(dir.join(format!("pasta{folder}")));
+    }
+    for i in 0..640 {
+        let folder = i % 6;
+        let next = (i + 6) % 640;
+        let _ = std::fs::write(
+            dir.join(format!("pasta{folder}/nota{i:03}.md")),
+            format!(
+                "# Nota {i:03}\n\nLiga para [[nota{next:03}]] e [[comeco]].\n\n#grupo{} #rede\n",
+                i % 5
+            ),
+        );
+    }
+    let _ = std::fs::write(
+        dir.join("comeco.md"),
+        "# Começo\n\nHub inicial do grafo grande.\n\n#grupo0\n",
     );
     dir
 }
@@ -382,9 +420,13 @@ pub fn make_workspace_for_path(
     // Vault de demonstração (temporário) não toca recentes nem restaura
     // workspace — mesma regra do `demo_vault` do egui.
     let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
-    let demo_vault = [demo_vault_dir(), panels_demo_vault_dir()]
-        .iter()
-        .any(|dir| dir.canonicalize().map(|c| c == canonical).unwrap_or(false));
+    let demo_vault = [
+        demo_vault_dir(),
+        panels_demo_vault_dir(),
+        graph_large_vault_dir(),
+    ]
+    .iter()
+    .any(|dir| dir.canonicalize().map(|c| c == canonical).unwrap_or(false));
     let vault = Vault::open(root)?;
     Ok((
         WorkspaceView::from_vault(vault, theme, metrics_enabled, demo_vault),
@@ -440,7 +482,7 @@ pub fn history_key_bindings() -> Vec<gpui::KeyBinding> {
 
 gpui::actions!(
     nexus_shell_palette,
-    [OpenPalette, GoHomeAction, OpenSettings]
+    [OpenPalette, GoHomeAction, OpenSettings, ToggleGraphAction]
 );
 
 /// Contexto da casca (§2.8): fica acima do contexto do editor na pilha de
@@ -457,6 +499,8 @@ pub fn palette_key_bindings() -> Vec<gpui::KeyBinding> {
         gpui::KeyBinding::new("ctrl-k", OpenPalette, Some(PALETTE_SHELL_CONTEXT)),
         // Ctrl+comma abre/fecha as Settings (§2.10), mesmo contexto de casca.
         gpui::KeyBinding::new("ctrl-,", OpenSettings, Some(PALETTE_SHELL_CONTEXT)),
+        // Ctrl+G alterna o grafo (§2.7), mesmo contexto de casca.
+        gpui::KeyBinding::new("ctrl-g", ToggleGraphAction, Some(PALETTE_SHELL_CONTEXT)),
     ]
 }
 
@@ -668,6 +712,34 @@ pub struct WorkspaceView {
     settings_focus: Option<FocusHandle>,
     settings_focus_pending: bool,
     settings_return_focus: Option<FocusHandle>,
+    // Grafo (§2.7, fatia 11): modelo puro em `graph_layout.rs` (câmera,
+    // filtros e cache por assinatura em `Rc<RefCell>` para o elemento do
+    // canvas poder aplicar o fit no prepaint, como o layout do editor);
+    // aqui moram a pintura, o snapshot do serviço e os gestos de mouse.
+    // `graph_open` troca o editor pela tela do grafo sem tocar nas abas.
+    graph_open: bool,
+    graph: Rc<RefCell<GraphUiState>>,
+    graph_cache: GraphCache,
+    graph_revision: Option<u64>,
+    /// Bounds (x, y, w, h) em coordenadas da janela do último prepaint
+    /// do canvas — os gestos de mouse convertem posição de janela para
+    /// ponto relativo ao centro por aqui.
+    graph_bounds: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    /// Rótulos dos nós já moldados: (texto, tinta, escuro, escala×10).
+    graph_labels: Rc<RefCell<HashMap<(String, u8, bool, i32), Arc<WrappedLine>>>>,
+    graph_focus: Option<FocusHandle>,
+    graph_focus_pending: bool,
+    graph_drag: Option<GraphDrag>,
+    graph_scroll: ScrollHandle,
+}
+
+/// Arraste de pan do canvas do grafo: começo e último ponto em
+/// coordenadas da janela; `moved` separa pan de clique (abrir a nota).
+#[derive(Clone, Copy)]
+struct GraphDrag {
+    start: (f32, f32),
+    last: (f32, f32),
+    moved: bool,
 }
 
 /// Favoritos de exemplo do painel dev (título, rel).
@@ -881,6 +953,8 @@ enum PaletteOutcome {
     GoHome,
     /// Abrir a tela de Settings (§2.10, fatia 10) — precisa de janela/foco.
     OpenSettings,
+    /// Alternar o grafo (§2.7, fatia 11) — a palette alterna como o Ctrl+G.
+    ToggleGraph,
     /// Resolvido por inteiro no núcleo (reindexar, pendente honesto, sem aba).
     Handled,
 }
@@ -992,6 +1066,16 @@ impl WorkspaceView {
             settings_focus: None,
             settings_focus_pending: false,
             settings_return_focus: None,
+            graph_open: false,
+            graph: Rc::new(RefCell::new(GraphUiState::default())),
+            graph_cache: GraphCache::default(),
+            graph_revision: None,
+            graph_bounds: Rc::new(Cell::new(None)),
+            graph_labels: Rc::new(RefCell::new(HashMap::new())),
+            graph_focus: None,
+            graph_focus_pending: false,
+            graph_drag: None,
+            graph_scroll: ScrollHandle::default(),
         }
     }
 
@@ -2091,6 +2175,7 @@ impl WorkspaceView {
                 }
                 PaletteEffect::GoHome => PaletteOutcome::GoHome,
                 PaletteEffect::OpenSettings => PaletteOutcome::OpenSettings,
+                PaletteEffect::ToggleGraph => PaletteOutcome::ToggleGraph,
                 PaletteEffect::Pending => {
                     let label = COMMANDS
                         .iter()
@@ -2155,6 +2240,266 @@ impl WorkspaceView {
             .with_font_size(settings.font_size)
     }
 
+    // ------------------------------------------------------------ grafo (§2.7)
+
+    /// Consome o `graph_snapshot(GRAPH_LIMIT)` (§3.2) com cache pela
+    /// assinatura: a revisão do índice é a barreira barata (snapshot só
+    /// roda quando ela anda ou na primeira abertura), e assinatura igual
+    /// não relayouta (ver `GraphCache::update`). Índice em construção
+    /// mantém o layout anterior — a tela mostra o estado vazio honesto.
+    fn refresh_graph_cache(&mut self) -> bool {
+        let revision = self.service.borrow().index_state().revision;
+        if self.graph_revision == Some(revision) && self.graph_cache.signature.is_some() {
+            return false;
+        }
+        let snapshot = self.service.borrow().graph_snapshot(GRAPH_LIMIT);
+        match snapshot {
+            Ok(snap) => {
+                let inputs: Vec<GNodeInput> = snap
+                    .nodes
+                    .iter()
+                    .map(|n| GNodeInput {
+                        rel: n.rel.clone(),
+                        title: n.title.clone(),
+                        tags: n.tags.clone(),
+                        orphan: n.orphan,
+                    })
+                    .collect();
+                let rebuilt =
+                    self.graph_cache
+                        .update(snap.signature, snap.truncated, &inputs, &snap.edges);
+                self.graph_revision = Some(revision);
+                if rebuilt {
+                    self.graph.borrow_mut().fit_requested = true;
+                }
+                rebuilt
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Núcleo do alternar (sem janela, testável): abre consumindo o
+    /// snapshot do serviço, ou fecha sem tocar em abas/texto/seleção —
+    /// voltar ao editor é só não renderizar o grafo no lugar dele.
+    fn toggle_graph_core(&mut self) -> bool {
+        self.graph_open = !self.graph_open;
+        if self.graph_open {
+            self.refresh_graph_cache();
+        }
+        self.graph_open
+    }
+
+    fn toggle_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.toggle_graph_core();
+        if open {
+            self.graph_focus_pending = true;
+        } else {
+            self.graph_drag = None;
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_toggle_graph_action(
+        &mut self,
+        _: &ToggleGraphAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_graph(window, cx);
+    }
+
+    /// Dev para captura (`--graph[|-large|-orphans]`, fatia 11): grafo
+    /// aberto (com o filtro de órfãs se pedido) sobre o vault demo.
+    pub fn set_initial_graph(&mut self, orphans_only: bool) {
+        if !self.graph_open {
+            self.toggle_graph_core();
+        }
+        if orphans_only {
+            self.graph.borrow_mut().filters.orphans_only = true;
+        }
+        self.graph.borrow_mut().fit_requested = true;
+        self.graph_focus_pending = true;
+    }
+
+    fn close_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.graph_open = false;
+        self.graph_drag = None;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// (visíveis, posições de exibição) agora, para pintura e hit-test.
+    fn graph_visible_positions(&self) -> (Vec<usize>, Vec<Pos>) {
+        let gs = self.graph.borrow();
+        let visible = gs.visible_nodes(&self.graph_cache.layout);
+        let positions = gs.display_positions(&self.graph_cache.layout, &visible);
+        (visible, positions)
+    }
+
+    /// Posição da janela → ponto relativo ao centro do canvas (último
+    /// prepaint guardado). Sem bounds pintados ainda, `None`.
+    fn graph_rel_center(&self, x: f32, y: f32) -> Option<Pos> {
+        let (bx, by, w, h) = self.graph_bounds.get()?;
+        Some(Pos::new(x - (bx + w / 2.0), y - (by + h / 2.0)))
+    }
+
+    /// Nó sob o ponto relativo ao centro, ou `None` (fundo do canvas).
+    fn graph_hit_at(&self, point_rel_center: Pos) -> Option<String> {
+        let (visible, positions) = self.graph_visible_positions();
+        let gs = self.graph.borrow();
+        node_at(
+            &self.graph_cache.layout,
+            &positions,
+            &visible,
+            point_rel_center,
+            gs.camera,
+            gs.zoom,
+        )
+    }
+
+    fn on_graph_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = &self.graph_focus {
+            let handle = handle.clone();
+            window.focus(&handle, cx);
+        }
+        let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
+        self.graph_drag = Some(GraphDrag {
+            start: pos,
+            last: pos,
+            moved: false,
+        });
+        cx.notify();
+    }
+
+    fn on_graph_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
+        if let Some(drag) = &mut self.graph_drag {
+            let delta = Pos::new(pos.0 - drag.last.0, pos.1 - drag.last.1);
+            let from_start = Pos::new(pos.0 - drag.start.0, pos.1 - drag.start.1);
+            if from_start.x * from_start.x + from_start.y * from_start.y > 16.0 {
+                drag.moved = true;
+            }
+            drag.last = pos;
+            if drag.moved {
+                self.graph.borrow_mut().pan_by(delta);
+            }
+            cx.notify();
+            return;
+        }
+        // Hover: destaca o nó sob o cursor (e vizinhos via foco local).
+        if let Some(point) = self.graph_rel_center(pos.0, pos.1) {
+            let hit = self.graph_hit_at(point);
+            let mut gs = self.graph.borrow_mut();
+            if gs.hovered != hit {
+                gs.hovered = hit;
+                drop(gs);
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_graph_mouse_up(
+        &mut self,
+        ev: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.graph_drag.take() else {
+            return;
+        };
+        if drag.moved {
+            cx.notify();
+            return;
+        }
+        // Clique sem arraste: no nó abre a nota e volta ao editor (como
+        // o `open` do canvas do egui); no fundo, limpa a seleção.
+        let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
+        let hit = self
+            .graph_rel_center(pos.0, pos.1)
+            .and_then(|point| self.graph_hit_at(point));
+        match hit {
+            Some(rel) => {
+                self.graph.borrow_mut().selected = Some(rel.clone());
+                self.graph_open = false;
+                self.open_rel(&rel, window, cx);
+            }
+            None => {
+                let mut gs = self.graph.borrow_mut();
+                gs.selected = None;
+                gs.hovered = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_graph_mouse_up_out(
+        &mut self,
+        _ev: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.graph_drag = None;
+        cx.notify();
+    }
+
+    fn on_graph_scroll(&mut self, ev: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let dy = match ev.delta {
+            ScrollDelta::Pixels(p) => f32::from(p.y),
+            ScrollDelta::Lines(p) => p.y,
+        };
+        if dy == 0.0 {
+            return;
+        }
+        let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
+        let Some(point) = self.graph_rel_center(pos.0, pos.1) else {
+            return;
+        };
+        // GPUI: roda para cima vem com delta negativo (o editor nega o
+        // sinal pelo mesmo motivo) — para cima amplia no ponto.
+        let factor = if dy < 0.0 { ZOOM_STEP } else { 1.0 / ZOOM_STEP };
+        self.graph.borrow_mut().zoom_at(point, factor);
+        cx.notify();
+    }
+
+    /// Teclas do canvas focado: `f` enquadra, `+`/`-` zoom no centro,
+    /// Esc volta ao editor sem tocar na aba. (Ctrl+G é a ação da raiz.)
+    fn on_graph_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.graph_open {
+            return;
+        }
+        let ks = &ev.keystroke;
+        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+            return;
+        }
+        match ks.key.as_str() {
+            "escape" => self.close_graph(window, cx),
+            "f" => {
+                self.graph.borrow_mut().fit_requested = true;
+                cx.notify();
+            }
+            "+" | "=" => {
+                self.graph.borrow_mut().zoom_at(Pos::ZERO, ZOOM_STEP);
+                cx.notify();
+            }
+            "-" | "_" => {
+                self.graph.borrow_mut().zoom_at(Pos::ZERO, 1.0 / ZOOM_STEP);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
     /// Parte com janela do despacho: abre nota/diálogo, salva pelo editor
     /// (mesmo caminho do Ctrl+S), foca painel, propaga o tema às abas e
     /// pede a volta à tela inicial (quem troca a tela é o `RootView`).
@@ -2215,6 +2560,7 @@ impl WorkspaceView {
                 cx.notify();
             }
             PaletteOutcome::OpenSettings => self.open_settings(window, cx),
+            PaletteOutcome::ToggleGraph => self.toggle_graph(window, cx),
             PaletteOutcome::Handled => cx.notify(),
         }
     }
@@ -5602,6 +5948,1046 @@ impl WorkspaceView {
     }
 }
 
+// ------------------------------------------------------------ tela do grafo
+
+/// Chip alternável da tela do grafo (toolbar/inspector): ativo ganha o
+/// fundo suave do acento, como os `ghost_button` ativos dos painéis.
+fn graph_chip(theme: &Theme, active: bool, label: String, id: ElementId) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .rounded(px(13.0))
+        .border_1()
+        .border_color(if active {
+            theme.accent
+        } else {
+            theme.border_soft
+        })
+        .bg(if active {
+            theme.accent_soft
+        } else {
+            theme.panel
+        })
+        .text_size(tsz(theme, 12.0))
+        .text_color(if active {
+            theme.accent_text
+        } else {
+            theme.muted
+        })
+        .cursor(CursorStyle::PointingHand)
+        .hover(|this| this.bg(theme.hover))
+        .child(label)
+}
+
+fn graph_pill_button(
+    theme: &Theme,
+    id: &'static str,
+    label: String,
+    width: f32,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(width))
+        .h(px(28.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(7.0))
+        .text_size(tsz(theme, 12.0))
+        .text_color(theme.text)
+        .cursor(CursorStyle::PointingHand)
+        .hover(|this| this.bg(theme.hover))
+        .child(label)
+}
+
+impl WorkspaceView {
+    /// Tela do grafo (§2.7) no lugar do editor: toolbar (escopo
+    /// Global/Local sincronizado com o foco local, contagens, selo de
+    /// truncado, voltar), canvas com zoom pill flutuante como o egui e
+    /// inspector lateral compacto (stats, filtros, sugestões, legenda)
+    /// espelhando as seções do `show_inspector` de lá.
+    fn graph_view(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_graph_cache();
+        let theme = self.theme.clone();
+        let layout_nodes = self.graph_cache.layout.nodes.len();
+        let truncated = self.graph_cache.truncated;
+        let (visible, positions_all) = self.graph_visible_positions();
+        let visible_edges = {
+            let gs = self.graph.borrow();
+            gs.visible_edges(&self.graph_cache.layout, &visible)
+        };
+        let edges_count = visible_edges.len();
+        let orphans_visible = visible
+            .iter()
+            .filter(|i| self.graph_cache.layout.nodes[**i].orphan)
+            .count();
+        let tags = tag_counts(&self.graph_cache.layout.nodes);
+        let folders = folder_list(&self.graph_cache.layout.nodes);
+        let sugg = graph_suggestions(
+            &self.graph_cache.layout.nodes,
+            &self.graph_cache.layout.edges,
+        );
+        let (zoom, selected_rel, hovered_rel, filters) = {
+            let gs = self.graph.borrow();
+            (
+                gs.zoom,
+                gs.selected.clone(),
+                gs.hovered.clone(),
+                gs.filters.clone(),
+            )
+        };
+        let focus_rel = selected_rel.clone().or_else(|| hovered_rel.clone());
+        let focus_node = focus_rel.as_ref().and_then(|rel| {
+            self.graph_cache
+                .layout
+                .by_rel
+                .get(rel)
+                .map(|i| self.graph_cache.layout.nodes[*i].clone())
+        });
+
+        // --- toolbar -------------------------------------------------
+        let seg = |id: &'static str, label: &'static str, active: bool, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .h(px(26.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .rounded(px(6.0))
+                .bg(if active { theme.card } else { theme.panel })
+                .border_1()
+                .border_color(if active { theme.border } else { theme.panel })
+                .text_size(tsz(&theme, 12.0))
+                .text_color(if active {
+                    theme.accent_text
+                } else {
+                    theme.muted
+                })
+                .cursor(CursorStyle::PointingHand)
+                .child(label)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _window, cx| {
+                        let mut gs = this.graph.borrow_mut();
+                        if label == "Global" {
+                            gs.filters.global_scope = true;
+                            gs.filters.local_focus = false;
+                        } else {
+                            gs.filters.global_scope = false;
+                            if gs.selected.is_some() {
+                                gs.filters.local_focus = true;
+                            }
+                        }
+                        drop(gs);
+                        if label != "Global" && this.graph.borrow().selected.is_none() {
+                            this.push_toast(
+                                ToastKind::Info,
+                                "Foco local",
+                                Some("Escolha uma sugestão para ativar o foco local".to_string()),
+                            );
+                        }
+                        cx.notify();
+                    }),
+                )
+        };
+        let mut toolbar = div()
+            .h(px(40.0))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .bg(theme.panel)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(seg(
+                "graph-scope-global",
+                "Global",
+                filters.global_scope,
+                cx,
+            ))
+            .child(seg("graph-scope-local", "Local", !filters.global_scope, cx))
+            .child(
+                div()
+                    .text_size(tsz(&theme, 12.0))
+                    .text_color(theme.muted)
+                    .child(format!(
+                        "{} de {} notas · {} conexões visíveis",
+                        visible.len(),
+                        layout_nodes,
+                        edges_count
+                    )),
+            );
+        if truncated {
+            toolbar = toolbar.child(
+                div()
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(11.0))
+                    .border_1()
+                    .border_color(theme.warning)
+                    .text_size(tsz(&theme, 11.0))
+                    .text_color(theme.warning)
+                    .child(format!("Truncado: limite de {GRAPH_LIMIT} notas")),
+            );
+        }
+        toolbar = toolbar.child(div().flex_1()).child(widgets::ghost_button(
+            "graph-back",
+            "Voltar ao editor",
+            &theme,
+            false,
+            cx.listener(|this, _ev, window, cx| this.close_graph(window, cx)),
+        ));
+
+        // --- canvas --------------------------------------------------
+        let mut canvas = div()
+            .id("graph-canvas")
+            .relative()
+            .flex_1()
+            .h_full()
+            .bg(theme.bg)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_graph_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_graph_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_graph_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_graph_mouse_up_out))
+            .on_scroll(cx.listener(Self::on_graph_scroll))
+            .on_key_down(cx.listener(Self::on_graph_key))
+            .child(GraphCanvasElement { view: cx.entity() });
+        if let Some(handle) = &self.graph_focus {
+            canvas = canvas.track_focus(handle);
+        }
+        // Zoom pill flutuante (o `zoom_overlay` do egui): −, %, +, Ajustar.
+        // Cada botão para a propagação — clique na pill não pan nem abre nó.
+        let pill = div()
+            .absolute()
+            .left(px(12.0))
+            .bottom(px(12.0))
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(4.0))
+            .rounded(px(10.0))
+            .bg(theme.card)
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                graph_pill_button(&theme, "graph-zoom-out", "-".to_string(), 32.0).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        cx.stop_propagation();
+                        this.graph.borrow_mut().zoom_at(Pos::ZERO, 1.0 / ZOOM_STEP);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                div()
+                    .w(px(46.0))
+                    .text_center()
+                    .text_size(tsz(&theme, 12.0))
+                    .text_color(theme.muted)
+                    .child(format!("{:.0}%", zoom * 100.0)),
+            )
+            .child(
+                graph_pill_button(&theme, "graph-zoom-in", "+".to_string(), 32.0).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        cx.stop_propagation();
+                        this.graph.borrow_mut().zoom_at(Pos::ZERO, ZOOM_STEP);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                graph_pill_button(&theme, "graph-fit", "Ajustar".to_string(), 58.0).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        cx.stop_propagation();
+                        this.graph.borrow_mut().fit_requested = true;
+                        cx.notify();
+                    }),
+                ),
+            );
+        canvas = canvas.child(pill);
+        if layout_nodes == 0 {
+            let msg = if self.panels.is_building() {
+                "Construindo o índice…"
+            } else {
+                "Nenhuma nota no vault para mostrar no grafo."
+            };
+            canvas = canvas.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(tsz(&theme, 13.0))
+                    .text_color(theme.muted)
+                    .child(msg),
+            );
+        } else if visible.is_empty() {
+            canvas = canvas.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(theme.card)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_size(tsz(&theme, 12.0))
+                            .text_color(theme.muted)
+                            .child("Nenhum nó passa nos filtros — Limpar no inspector"),
+                    ),
+            );
+        }
+
+        // --- inspector lateral (espelho compacto do egui) ----------
+        let stat = |value: String, label: &'static str| {
+            div()
+                .flex_1()
+                .h(px(46.0))
+                .px(px(8.0))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .rounded(px(8.0))
+                .bg(theme.hover)
+                .child(
+                    div()
+                        .text_size(tsz(&theme, 15.0))
+                        .text_color(theme.strong)
+                        .child(value),
+                )
+                .child(
+                    div()
+                        .text_size(tsz(&theme, 11.0))
+                        .text_color(theme.muted)
+                        .child(label),
+                )
+        };
+        let density = if !visible.is_empty() {
+            edges_count as f32 * 2.0 / visible.len() as f32
+        } else {
+            0.0
+        };
+        let mut inspector = div()
+            .id("graph-inspector")
+            .w(px(232.0))
+            .flex_shrink(0.0)
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.graph_scroll)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(12.0))
+            .bg(theme.panel)
+            .border_l_1()
+            .border_color(theme.border);
+        inspector = inspector
+            .child(
+                div()
+                    .text_size(tsz(&theme, 16.0))
+                    .text_color(theme.strong)
+                    .child("Grafo"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(stat(visible.len().to_string(), "Notas"))
+                    .child(stat(edges_count.to_string(), "Conexões"))
+                    .child(stat(orphans_visible.to_string(), "Órfãs")),
+            )
+            .child(
+                div()
+                    .text_size(tsz(&theme, 11.0))
+                    .text_color(theme.muted)
+                    .child(format!("Densidade: {density:.2} links / nota")),
+            )
+            .child(
+                div()
+                    .text_size(tsz(&theme, 11.0))
+                    .text_color(theme.faint)
+                    .child("Clique num nó para abrir · arraste para mover · roda para ampliar · F enquadra"),
+            );
+
+        // Nó em foco (selecionado pela sugestão ou sob o cursor).
+        if let Some(node) = &focus_node {
+            let mut info = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .bg(theme.card)
+                .border_1()
+                .border_color(theme.border_soft)
+                .child(
+                    div()
+                        .text_size(tsz(&theme, 13.0))
+                        .text_color(theme.strong)
+                        .child(short_title(&node.title, 26)),
+                )
+                .child(
+                    div()
+                        .text_size(tsz(&theme, 11.0))
+                        .text_color(theme.muted)
+                        .child(format!("{} conexões", node.degree)),
+                );
+            if filters.show_tags && !node.tags.is_empty() {
+                let tags_line: Vec<String> = node.tags.iter().map(|t| format!("#{t}")).collect();
+                info = info.child(
+                    div()
+                        .text_size(tsz(&theme, 11.0))
+                        .text_color(theme.accent_text)
+                        .child(tags_line.join(" · ")),
+                );
+            }
+            inspector = inspector.child(info);
+        }
+        if selected_rel.is_some() {
+            inspector = inspector.child(
+                graph_chip(
+                    &theme,
+                    filters.local_focus,
+                    if filters.local_focus {
+                        "Sair do foco local".to_string()
+                    } else {
+                        "Foco local".to_string()
+                    },
+                    ElementId::Name("graph-local-focus".into()),
+                )
+                .w_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        let mut gs = this.graph.borrow_mut();
+                        gs.filters.local_focus = !gs.filters.local_focus;
+                        gs.filters.global_scope = !gs.filters.local_focus;
+                        cx.notify();
+                    }),
+                ),
+            );
+        } else {
+            inspector = inspector.child(
+                div()
+                    .text_size(tsz(&theme, 11.0))
+                    .text_color(theme.faint)
+                    .child("Escolha uma sugestão para ativar o foco local."),
+            );
+        }
+
+        inspector = inspector.child(widgets::section_label("Filtros", &theme));
+        let toggle = |id: &'static str,
+                      label: &'static str,
+                      active: bool,
+                      group: bool,
+                      cx: &mut Context<Self>| {
+            graph_chip(
+                &theme,
+                active,
+                label.to_string(),
+                ElementId::Name(id.into()),
+            )
+            .w_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _window, cx| {
+                    let mut gs = this.graph.borrow_mut();
+                    match label {
+                        "Mostrar tags" => gs.filters.show_tags = !gs.filters.show_tags,
+                        "Só órfãs" => gs.filters.orphans_only = !gs.filters.orphans_only,
+                        _ => {
+                            gs.filters.group_by_folder = !gs.filters.group_by_folder;
+                            gs.fit_requested = true;
+                        }
+                    }
+                    let _ = group;
+                    cx.notify();
+                }),
+            )
+        };
+        inspector = inspector
+            .child(toggle(
+                "graph-show-tags",
+                "Mostrar tags",
+                filters.show_tags,
+                false,
+                cx,
+            ))
+            .child(toggle(
+                "graph-orphans-only",
+                "Só órfãs",
+                filters.orphans_only,
+                false,
+                cx,
+            ))
+            .child(toggle(
+                "graph-group-folder",
+                "Agrupar por pasta",
+                filters.group_by_folder,
+                true,
+                cx,
+            ));
+
+        // Pasta: botão que cicla Todas → cada pasta de topo.
+        let folder_label = if filters.filter_folder.is_empty() {
+            "Todas as pastas".to_string()
+        } else {
+            filters.filter_folder.clone()
+        };
+        let folders_for_click = folders.clone();
+        inspector = inspector.child(
+            graph_chip(
+                &theme,
+                !filters.filter_folder.is_empty(),
+                format!("Pasta: {folder_label}"),
+                ElementId::Name("graph-folder-cycle".into()),
+            )
+            .w_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _window, cx| {
+                    let mut gs = this.graph.borrow_mut();
+                    let cur = folders_for_click
+                        .iter()
+                        .position(|f| *f == gs.filters.filter_folder)
+                        .unwrap_or(0);
+                    gs.filters.filter_folder =
+                        folders_for_click[(cur + 1) % folders_for_click.len()].clone();
+                    gs.fit_requested = true;
+                    cx.notify();
+                }),
+            ),
+        );
+
+        // Tags: chips das 16 mais contadas (como o take(16) do egui).
+        if tags.is_empty() {
+            inspector = inspector.child(
+                div()
+                    .text_size(tsz(&theme, 11.0))
+                    .text_color(theme.faint)
+                    .child("Sem tags no vault"),
+            );
+        } else {
+            let mut chips = div().flex().flex_wrap().gap(px(6.0));
+            for (tag, _count) in tags.iter().take(16) {
+                let active = filters.filter_tags.contains(tag);
+                let tag_click = tag.clone();
+                chips = chips.child(
+                    div()
+                        .id(ElementId::Name(format!("graph-tag-{tag}").into()))
+                        .h(px(24.0))
+                        .px(px(9.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(12.0))
+                        .border_1()
+                        .border_color(theme.border_soft)
+                        .bg(if active {
+                            theme.accent
+                        } else {
+                            theme.accent_soft
+                        })
+                        .text_size(tsz(&theme, 11.0))
+                        .text_color(if active {
+                            theme.on_accent
+                        } else {
+                            theme.accent_text
+                        })
+                        .cursor(CursorStyle::PointingHand)
+                        .child(format!("#{tag}"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                let mut gs = this.graph.borrow_mut();
+                                if gs.filters.filter_tags.contains(&tag_click) {
+                                    gs.filters.filter_tags.remove(&tag_click);
+                                } else {
+                                    gs.filters.filter_tags.insert(tag_click.clone());
+                                }
+                                gs.fit_requested = true;
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+            inspector = inspector.child(chips);
+        }
+        inspector = inspector.child(
+            div()
+                .flex()
+                .gap(px(6.0))
+                .child(widgets::ghost_button(
+                    "graph-inspector-fit",
+                    "Enquadrar",
+                    &theme,
+                    false,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.graph.borrow_mut().fit_requested = true;
+                        cx.notify();
+                    }),
+                ))
+                .child(widgets::ghost_button(
+                    "graph-inspector-clear",
+                    "Limpar",
+                    &theme,
+                    false,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.graph.borrow_mut().filters.clear();
+                        this.graph.borrow_mut().fit_requested = true;
+                        cx.notify();
+                    }),
+                )),
+        );
+
+        // Sugestões por tags em comum (cap 250 no modelo puro).
+        inspector = inspector.child(widgets::section_label("Sugestões", &theme));
+        if sugg.is_empty() {
+            inspector = inspector.child(
+                div()
+                    .text_size(tsz(&theme, 11.0))
+                    .text_color(theme.faint)
+                    .child("Nenhuma conexão sugerida"),
+            );
+        }
+        for (a, b, shared) in sugg.iter().take(5) {
+            let title_of = |rel: &str| {
+                self.graph_cache
+                    .layout
+                    .by_rel
+                    .get(rel)
+                    .map(|i| self.graph_cache.layout.nodes[*i].title.clone())
+                    .unwrap_or_else(|| rel.to_string())
+            };
+            let label = format!("{} ↔ {} · {shared} tag(s)", title_of(a), title_of(b));
+            let a_click = a.clone();
+            let a_pos = self
+                .graph_cache
+                .layout
+                .by_rel
+                .get(a)
+                .map(|i| positions_all[*i])
+                .unwrap_or_default();
+            inspector = inspector.child(
+                graph_chip(
+                    &theme,
+                    false,
+                    label,
+                    ElementId::Name(format!("graph-sugg-{a}-{b}").into()),
+                )
+                .w_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _window, cx| {
+                        let mut gs = this.graph.borrow_mut();
+                        gs.selected = Some(a_click.clone());
+                        gs.center_on(a_pos);
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        // Legenda.
+        inspector = inspector.child(widgets::section_label("Legenda", &theme));
+        let legend_row = |color: Hsla, label: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().w(px(10.0)).h(px(10.0)).rounded_full().bg(color))
+                .child(
+                    div()
+                        .text_size(tsz(&theme, 11.0))
+                        .text_color(theme.muted)
+                        .child(label),
+                )
+        };
+        inspector = inspector
+            .child(legend_row(theme.card, "Nota"))
+            .child(legend_row(theme.warning, "Órfã"))
+            .child(legend_row(theme.accent, "Ativa / selecionada"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().w(px(18.0)).h(px(2.0)).bg(theme.border))
+                    .child(
+                        div()
+                            .text_size(tsz(&theme, 11.0))
+                            .text_color(theme.muted)
+                            .child("Ligação"),
+                    ),
+            );
+
+        let row = div()
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_row()
+            .child(canvas)
+            .child(inspector);
+        div()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(row)
+    }
+}
+
+// ---------------------------------------------------------- canvas do grafo
+
+/// Elemento de pintura do grafo (§2.7): espelho do `EditorElement` — lê a
+/// vista no prepaint (bounds guardados para os gestos, fit aplicado na
+/// primeira pintura conhecida) e pinta fundo, arestas (paths agrupados
+/// por tinta), círculos dos nós e rótulos moldados com cache. Os gestos
+/// de mouse moram no div pai, no `WorkspaceView`.
+struct GraphCanvasElement {
+    view: Entity<WorkspaceView>,
+}
+
+struct GraphCanvasPrepaint {
+    quads: Vec<PaintQuad>,
+    paths: Vec<(GpuiPath, Hsla)>,
+    labels: Vec<(Point<Pixels>, Arc<WrappedLine>, f32)>,
+}
+
+fn graph_alpha(color: Hsla, alpha: f32) -> Hsla {
+    let mut c = color;
+    c.a *= alpha;
+    c
+}
+
+/// Rótulo moldado com cache por (texto, tinta, modo, escala): o shaping é
+/// o custo que a nota grande ensinou a não repetir por frame (fatia 8).
+fn graph_shape_label(
+    cache: &Rc<RefCell<HashMap<(String, u8, bool, i32), Arc<WrappedLine>>>>,
+    text: &str,
+    kind: u8,
+    theme: &Theme,
+    window: &mut Window,
+) -> Option<Arc<WrappedLine>> {
+    let key = (
+        text.to_string(),
+        kind,
+        theme.dark,
+        (theme.font_scale * 10.0).round() as i32,
+    );
+    if let Some(cached) = cache.borrow().get(&key) {
+        return Some(cached.clone());
+    }
+    let (color, size) = match kind {
+        1 => (theme.accent_text, tsz(theme, 12.0)),
+        2 => (theme.faint, tsz(theme, 12.0)),
+        3 => (theme.faint, tsz(theme, 11.0)),
+        _ => (theme.text, tsz(theme, 12.0)),
+    };
+    let run = TextRun {
+        len: text.len(),
+        font: gpui::font(FONT_SANS),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .clone()
+        .shape_text(
+            gpui::SharedString::from(text.to_string()),
+            size,
+            &[run],
+            None,
+            None,
+        )
+        .ok()
+        .and_then(|mut lines| lines.drain(..).next())
+        .map(Arc::new);
+    if let Some(shaped) = &shaped {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 4096 {
+            cache.clear();
+        }
+        cache.insert(key, shaped.clone());
+    }
+    shaped
+}
+
+impl Element for GraphCanvasElement {
+    type RequestLayoutState = ();
+    type PrepaintState = GraphCanvasPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = gpui::relative(1.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let t0 = Instant::now();
+        let view = self.view.read(cx);
+        let theme = view.theme.clone();
+        let metrics_enabled = view.metrics_enabled;
+        view.graph_bounds.set(Some((
+            f32::from(bounds.left()),
+            f32::from(bounds.top()),
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        )));
+        let active_rel = view
+            .active
+            .and_then(|i| view.tabs.get(i))
+            .map(|t| t.rel.clone());
+        let labels_cache = view.graph_labels.clone();
+        let mut gs = view.graph.borrow_mut();
+        let layout = &view.graph_cache.layout;
+        let visible = gs.visible_nodes(layout);
+        let positions_all = gs.display_positions(layout, &visible);
+        if gs.fit_requested && f32::from(bounds.size.width) > 0.0 {
+            let vpos: Vec<Pos> = visible.iter().map(|i| positions_all[*i]).collect();
+            gs.apply_fit(
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+                &vpos,
+            );
+            gs.fit_requested = false;
+        }
+        let camera = gs.camera;
+        let zoom = gs.zoom;
+        let selected = gs.selected.clone();
+        let hovered = gs.hovered.clone();
+        let show_tags = gs.filters.show_tags;
+        let local_focus = gs.filters.local_focus;
+        let neighbors = selected
+            .as_ref()
+            .map(|sel| neighbors_of(layout, sel))
+            .unwrap_or_default();
+        let center_x = bounds.left() + bounds.size.width / 2.0;
+        let center_y = bounds.top() + bounds.size.height / 2.0;
+        let to_window = |world: Pos| -> Point<Pixels> {
+            let rel = to_screen_rel(world, camera, zoom);
+            point(center_x + px(rel.x), center_y + px(rel.y))
+        };
+
+        // Arestas em três paths por tinta (normal/focada/esmaecida), como
+        // as cores do canvas do egui; invisível não entra.
+        let width = px((1.2 * zoom).clamp(1.0, 2.5));
+        let mut normal = PathBuilder::stroke(width);
+        let mut focused_path = PathBuilder::stroke(width);
+        let mut dim_path = PathBuilder::stroke(width);
+        let (mut has_normal, mut has_focused, mut has_dim) = (false, false, false);
+        for edge in gs.visible_edges(layout, &visible) {
+            let a = &layout.nodes[edge.a];
+            let b = &layout.nodes[edge.b];
+            let is_focused = selected.as_deref().is_some_and(|sel| {
+                a.rel == sel
+                    || b.rel == sel
+                    || (neighbors.contains(&a.rel) && neighbors.contains(&b.rel))
+            });
+            let (builder, has) = if local_focus && !is_focused {
+                (&mut dim_path, &mut has_dim)
+            } else if is_focused {
+                (&mut focused_path, &mut has_focused)
+            } else {
+                (&mut normal, &mut has_normal)
+            };
+            builder.move_to(to_window(positions_all[edge.a]));
+            builder.line_to(to_window(positions_all[edge.b]));
+            *has = true;
+        }
+        let mut paths: Vec<(GpuiPath, Hsla)> = Vec::new();
+        if has_normal {
+            if let Ok(p) = normal.build() {
+                paths.push((p, theme.border));
+            }
+        }
+        if has_focused {
+            if let Ok(p) = focused_path.build() {
+                paths.push((p, theme.accent));
+            }
+        }
+        if has_dim {
+            if let Ok(p) = dim_path.build() {
+                paths.push((p, graph_alpha(theme.border_soft, 0.6)));
+            }
+        }
+
+        // Fundo + nós (círculos) e rótulos ao lado.
+        let mut quads: Vec<PaintQuad> = vec![fill(bounds, theme.bg)];
+        let mut labels: Vec<(Point<Pixels>, Arc<WrappedLine>, f32)> = Vec::new();
+        let radius = node_radius_screen(zoom);
+        let right_limit = bounds.left() + bounds.size.width + px(radius + 170.0);
+        let left_limit = bounds.left() - px(radius + 10.0);
+        let top_limit = bounds.top() - px(radius + 10.0);
+        let bottom_limit = bounds.top() + bounds.size.height + px(radius + 30.0);
+        let visible_edges_len = paths.len();
+        for idx in &visible {
+            let node = &layout.nodes[*idx];
+            let center = to_window(positions_all[*idx]);
+            if center.x < left_limit
+                || center.x > right_limit
+                || center.y < top_limit
+                || center.y > bottom_limit
+            {
+                continue;
+            }
+            let is_active = active_rel.as_deref() == Some(node.rel.as_str());
+            let is_selected = selected.as_deref() == Some(node.rel.as_str());
+            let highlighted = is_active || is_selected;
+            let is_hovered = hovered.as_deref() == Some(node.rel.as_str());
+            let dimmed = is_dimmed(&gs.filters, selected.as_deref(), &neighbors, &node.rel);
+            let alpha = if dimmed { 0.35 } else { 1.0 };
+            let fill_color = if highlighted {
+                theme.accent
+            } else if node.orphan {
+                graph_alpha(theme.warning, if theme.dark { 0.16 } else { 0.10 })
+            } else {
+                theme.card
+            };
+            let border_color = if highlighted {
+                theme.accent
+            } else if is_hovered {
+                theme.accent_text
+            } else if node.orphan {
+                theme.warning
+            } else {
+                theme.border
+            };
+            let border_w = if highlighted || is_hovered {
+                px(2.0)
+            } else {
+                px(1.0)
+            };
+            let node_bounds = Bounds::new(
+                point(center.x - px(radius), center.y - px(radius)),
+                gpui::size(px(radius * 2.0), px(radius * 2.0)),
+            );
+            quads.push(
+                fill(node_bounds, graph_alpha(fill_color, alpha))
+                    .corner_radii(px(radius))
+                    .border_widths(border_w)
+                    .border_color(graph_alpha(border_color, alpha)),
+            );
+
+            if zoom < 0.35 {
+                continue;
+            }
+            let (title, tag_line) = label_lines(node, show_tags, zoom);
+            let display = if is_hovered || is_selected {
+                format!("{title} · {}", node.degree)
+            } else {
+                title
+            };
+            let kind: u8 = if dimmed {
+                2
+            } else if highlighted || is_hovered {
+                1
+            } else {
+                0
+            };
+            let label_x = center.x + px(radius + 6.0);
+            if label_x > bounds.left() + bounds.size.width - px(12.0) {
+                continue;
+            }
+            let title_h = 15.0 * theme.font_scale;
+            let label_y = center.y
+                - px(title_h / 2.0)
+                - if tag_line.is_some() {
+                    px(title_h / 2.0)
+                } else {
+                    px(0.0)
+                };
+            if let Some(shaped) = graph_shape_label(&labels_cache, &display, kind, &theme, window) {
+                labels.push((point(label_x, label_y), shaped, title_h));
+            }
+            if let (Some(tag), false) = (&tag_line, dimmed) {
+                if let Some(shaped) = graph_shape_label(&labels_cache, tag, 3, &theme, window) {
+                    labels.push((point(label_x, label_y + px(title_h)), shaped, title_h));
+                }
+            }
+        }
+        let visible_count = visible.len();
+        drop(gs);
+        if metrics_enabled {
+            eprintln!(
+                "NEXUS_GPUI_METRICS graph_prepaint_us={} nodes_visible={} edge_paths={} zoom={zoom:.2}",
+                t0.elapsed().as_micros(),
+                visible_count,
+                visible_edges_len
+            );
+        }
+        GraphCanvasPrepaint {
+            quads,
+            paths,
+            labels,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for quad in prepaint.quads.drain(..) {
+            window.paint_quad(quad);
+        }
+        for (path, color) in prepaint.paths.drain(..) {
+            window.paint_path(path, color);
+        }
+        for (origin, line, line_h) in prepaint.labels.drain(..) {
+            let _ = line.paint(origin, px(line_h), TextAlign::Left, None, window, cx);
+        }
+    }
+}
+
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Foco da palette recém-aberta (mesmo padrão do diálogo): o handle
@@ -5637,6 +7023,19 @@ impl Render for WorkspaceView {
             }
             if self.settings_open {
                 if let Some(handle) = self.settings_focus.clone() {
+                    window.focus(&handle, cx);
+                }
+            }
+        }
+        // Foco do canvas do grafo recém-aberto (mesmo padrão): o handle
+        // nasce aqui, quando o canvas já está rastreado.
+        if self.graph_focus_pending {
+            self.graph_focus_pending = false;
+            if self.graph_open && self.graph_focus.is_none() {
+                self.graph_focus = Some(cx.focus_handle());
+            }
+            if self.graph_open {
+                if let Some(handle) = self.graph_focus.clone() {
                     window.focus(&handle, cx);
                 }
             }
@@ -6415,7 +7814,11 @@ impl Render for WorkspaceView {
             .child(topbar)
             .child(tabbar)
             .child(breadcrumb);
-        if let Some(tab) = self.active_tab() {
+        if self.graph_open {
+            // O grafo abre no lugar do editor (§2.7): as abas ficam como
+            // estão (não renderizam, não fecham) e voltam intactas.
+            main_col = main_col.child(self.graph_view(window, cx));
+        } else if let Some(tab) = self.active_tab() {
             let view = tab.view.clone();
             main_col = main_col.child(div().flex_1().w_full().relative().child(view));
         } else {
@@ -6500,6 +7903,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_history_back))
             .on_action(cx.listener(Self::on_history_forward))
             .on_action(cx.listener(Self::on_open_palette))
+            .on_action(cx.listener(Self::on_toggle_graph_action))
             .on_action(cx.listener(Self::on_open_settings));
         if self.left_open {
             root = root.child(sidebar);
@@ -7801,20 +9205,66 @@ mod tests {
     }
 
     #[test]
-    fn palette_pending_commands_toast_honestly_instead_of_faking_success() {
-        let (mut ws, _dir) = seeded_ws("pal-pending");
-        // Configurações ganhou tela na fatia 10: só o grafo segue pendente.
-        let (command, label) = (PaletteCommand::ToggleGraph, "Abrir grafo");
-        let outcome = ws.palette_dispatch_core(PaletteAction::Command(command));
-        assert!(matches!(outcome, PaletteOutcome::Handled), "{label}");
-        let toast = ws.toasts.last().expect("pendente vira toast visível");
-        assert_eq!(toast.kind, ToastKind::Info);
-        assert_eq!(toast.text, format!("{label} — em breve"));
+    fn palette_graph_command_toggles_the_real_graph() {
+        let (mut ws, _dir) = seeded_ws("pal-graph");
+        // Fatia 11: o grafo ganhou tela (§2.7) — o comando alterna de
+        // verdade, sem toast de pendente e sem fingir nada.
+        let outcome = ws.palette_dispatch_core(PaletteAction::Command(PaletteCommand::ToggleGraph));
+        assert!(matches!(outcome, PaletteOutcome::ToggleGraph));
+        assert!(ws.toasts.is_empty(), "comando ligado não vira toast");
+        assert!(ws.toggle_graph_core(), "Ctrl+G/palette abre o grafo");
+        assert!(ws.graph_open);
+        assert_eq!(ws.graph_cache.layout.nodes.len(), 3);
+        assert!(ws.graph_cache.signature.is_some());
+        assert!(!ws.toggle_graph_core(), "alternar de novo fecha");
+        assert!(!ws.graph_open);
+    }
+
+    #[test]
+    fn graph_toggle_loads_snapshot_once_and_cache_skips_relayout() {
+        let (mut ws, _dir) = seeded_ws("graph-cache");
+        assert!(ws.toggle_graph_core());
+        let layout = &ws.graph_cache.layout;
+        assert_eq!(layout.nodes.len(), 3);
+        assert!(!ws.graph_cache.truncated);
+        assert!(ws.graph.borrow().fit_requested, "abertura pede o fit");
+        let positions: Vec<Pos> = layout.nodes.iter().map(|n| n.pos).collect();
+        // Mesma revisão do índice: refresh não busca snapshot nem mexe
+        // no layout (cache pela assinatura, §3.2).
+        assert!(!ws.refresh_graph_cache());
         assert_eq!(
-            toast.detail.as_deref(),
-            Some("Esta tela ainda não chegou ao editor GPUI")
+            ws.graph_cache
+                .layout
+                .nodes
+                .iter()
+                .map(|n| n.pos)
+                .collect::<Vec<_>>(),
+            positions
         );
-        assert!(ws.dialog.is_none(), "pendente não abre tela nenhuma");
+    }
+
+    #[test]
+    fn graph_hit_at_finds_node_at_its_fitted_screen_center() {
+        let (mut ws, _dir) = seeded_ws("graph-hit");
+        ws.toggle_graph_core();
+        ws.graph_bounds.set(Some((0.0, 0.0, 800.0, 600.0)));
+        let (visible, positions) = ws.graph_visible_positions();
+        assert_eq!(visible.len(), 3);
+        let vpos: Vec<Pos> = visible.iter().map(|i| positions[*i]).collect();
+        ws.graph.borrow_mut().apply_fit(800.0, 600.0, &vpos);
+        let target = ws.graph_cache.layout.nodes[visible[0]].rel.clone();
+        let (camera, zoom) = {
+            let gs = ws.graph.borrow();
+            (gs.camera, gs.zoom)
+        };
+        let point = to_screen_rel(positions[visible[0]], camera, zoom);
+        assert_eq!(ws.graph_hit_at(point).as_deref(), Some(target.as_str()));
+        assert_eq!(ws.graph_hit_at(Pos::new(390.0, 290.0)), None);
+        // Filtro de pasta sobre o layout real: só a nota da pasta fica.
+        ws.graph.borrow_mut().filters.filter_folder = "pasta".to_string();
+        let (visible, _positions) = ws.graph_visible_positions();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(ws.graph_cache.layout.nodes[visible[0]].rel, "pasta/nota.md");
     }
 
     #[test]
@@ -7948,7 +9398,7 @@ mod tests {
     // manual da QA, como nas fatias anteriores.
 
     #[test]
-    fn settings_palette_command_opens_screen_and_only_graph_stays_pending() {
+    fn settings_palette_command_opens_screen_and_graph_is_wired() {
         let (mut ws, _dir) = seeded_ws("set-pal");
         let outcome = ws.palette_dispatch_core(PaletteAction::Command(PaletteCommand::Settings));
         assert!(matches!(outcome, PaletteOutcome::OpenSettings));
@@ -7956,10 +9406,10 @@ mod tests {
         assert!(ws.settings_open);
         // Settings aberta bloqueia a palette (modal dono do teclado).
         assert!(!ws.try_open_palette(None));
-        // O grafo segue pendente honesto (toast, nunca finge sucesso).
+        // O grafo ganhou tela na fatia 11: comando ligado, sem pendente.
         let outcome = ws.palette_dispatch_core(PaletteAction::Command(PaletteCommand::ToggleGraph));
-        assert!(matches!(outcome, PaletteOutcome::Handled));
-        assert_eq!(ws.toasts.last().unwrap().text, "Abrir grafo — em breve");
+        assert!(matches!(outcome, PaletteOutcome::ToggleGraph));
+        assert!(ws.toasts.is_empty(), "nenhum comando pendente mais");
         let _returned = ws.settings_close_state();
         assert!(!ws.settings_open);
     }

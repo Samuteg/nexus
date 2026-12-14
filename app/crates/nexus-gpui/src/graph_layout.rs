@@ -352,8 +352,7 @@ impl GraphUiState {
                 {
                     return false;
                 }
-                f.filter_tags.is_empty()
-                    || node.tags.iter().any(|tag| f.filter_tags.contains(tag))
+                f.filter_tags.is_empty() || node.tags.iter().any(|tag| f.filter_tags.contains(tag))
             })
             .map(|(i, _)| i)
             .collect()
@@ -400,8 +399,7 @@ impl GraphUiState {
             .map(|node| {
                 let folder = folder_of(&node.rel);
                 let angle = folder_angles.get(&folder).copied().unwrap_or_default();
-                Pos::new(angle.cos() * radius, angle.sin() * radius)
-                    .add(node.pos.scale(0.2))
+                Pos::new(angle.cos() * radius, angle.sin() * radius).add(node.pos.scale(0.2))
             })
             .collect()
     }
@@ -509,9 +507,13 @@ pub fn neighbors_of(layout: &GraphLayout, rel: &str) -> HashSet<String> {
 
 /// Foco local esmaeando: com foco ativo e seleção, tudo que não é a
 /// selecionada nem vizinha dela esmaece (o `dim`/`fade` do canvas).
-pub fn is_dimmed(filters: &GraphFilters, selected: Option<&str>, neighbors: &HashSet<String>, rel: &str) -> bool {
-    filters.local_focus
-        && selected.is_some_and(|sel| rel != sel && !neighbors.contains(rel))
+pub fn is_dimmed(
+    filters: &GraphFilters,
+    selected: Option<&str>,
+    neighbors: &HashSet<String>,
+    rel: &str,
+) -> bool {
+    filters.local_focus && selected.is_some_and(|sel| rel != sel && !neighbors.contains(rel))
 }
 
 /// Pasta pai de um rel (`""` na raiz), como no `display_positions`.
@@ -546,8 +548,10 @@ pub fn tag_counts(nodes: &[GNode]) -> Vec<(String, usize)> {
             *counts.entry(tag.as_str()).or_default() += 1;
         }
     }
-    let mut out: Vec<(String, usize)> =
-        counts.into_iter().map(|(t, c)| (t.to_string(), c)).collect();
+    let mut out: Vec<(String, usize)> = counts
+        .into_iter()
+        .map(|(t, c)| (t.to_string(), c))
+        .collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     out
 }
@@ -674,8 +678,17 @@ mod tests {
         let layout = build_layout(&inputs, &edges, &HashMap::new());
         assert_eq!(layout.nodes.len(), 300);
         for node in &layout.nodes {
-            assert!(node.pos.x.is_finite() && node.pos.y.is_finite(), "{}", node.rel);
-            assert!(node.pos.len() < 2000.0, "{} escapou: {:?}", node.rel, node.pos);
+            assert!(
+                node.pos.x.is_finite() && node.pos.y.is_finite(),
+                "{}",
+                node.rel
+            );
+            assert!(
+                node.pos.len() < 2000.0,
+                "{} escapou: {:?}",
+                node.rel,
+                node.pos
+            );
         }
         assert_eq!(layout.nodes[0].degree, 1);
         assert_eq!(layout.nodes[150].degree, 2);
@@ -824,7 +837,10 @@ mod tests {
         // pasta), longe do centro da pasta2.
         let d_same = grouped[0].sub(grouped[1]).len();
         let d_other = grouped[0].sub(grouped[2]).len();
-        assert!(d_same < d_other, "mesma pasta mais perto: {d_same} < {d_other}");
+        assert!(
+            d_same < d_other,
+            "mesma pasta mais perto: {d_same} < {d_other}"
+        );
         // Pasta única visível: agrupar não muda nada (regra do egui).
         let only_one = state.display_positions(&layout, &[0, 1]);
         assert_eq!(only_one[0], Pos::new(10.0, 0.0));
@@ -844,23 +860,35 @@ mod tests {
         ];
         let layout = build_layout(&inputs, &edges, &HashMap::new());
         let neighbors = neighbors_of(&layout, "b.md");
-        assert_eq!(neighbors, HashSet::from(["a.md".to_string(), "c.md".to_string()]));
+        assert_eq!(
+            neighbors,
+            HashSet::from(["a.md".to_string(), "c.md".to_string()])
+        );
 
         let mut filters = GraphFilters::default();
-        assert!(!is_dimmed(&filters, Some("b.md"), &neighbors, "d.md"), "sem foco, nada esmaece");
+        assert!(
+            !is_dimmed(&filters, Some("b.md"), &neighbors, "d.md"),
+            "sem foco, nada esmaece"
+        );
         filters.local_focus = true;
         assert!(!is_dimmed(&filters, Some("b.md"), &neighbors, "b.md"));
         assert!(!is_dimmed(&filters, Some("b.md"), &neighbors, "a.md"));
         assert!(!is_dimmed(&filters, Some("b.md"), &neighbors, "c.md"));
         assert!(is_dimmed(&filters, Some("b.md"), &neighbors, "d.md"));
-        assert!(!is_dimmed(&filters, None, &neighbors, "d.md"), "sem seleção, nada esmaece");
+        assert!(
+            !is_dimmed(&filters, None, &neighbors, "d.md"),
+            "sem seleção, nada esmaece"
+        );
     }
 
     #[test]
     fn cache_skips_relayout_on_same_signature_and_rebuilds_on_change() {
         let inputs = vec![input("a.md", &[], false), input("b.md", &[], false)];
         let mut cache = GraphCache::default();
-        assert!(cache.update(7, false, &inputs, &[]), "primeira montagem relayouta");
+        assert!(
+            cache.update(7, false, &inputs, &[]),
+            "primeira montagem relayouta"
+        );
         let laid_out = cache.layout.nodes.iter().map(|n| n.pos).collect::<Vec<_>>();
         // Mesma assinatura: não relayouta nem com entradas diferentes.
         let other = vec![input("x.md", &[], false)];
@@ -912,23 +940,59 @@ mod tests {
         // Sobrepostos de propósito: mesmo centro no mundo.
         let positions = vec![Pos::new(0.0, 0.0), Pos::new(3.0, 0.0)];
         let visible = vec![0, 1];
-        let hit = node_at(&layout, &positions, &visible, Pos::new(1.0, 0.0), Pos::ZERO, 1.0);
+        let hit = node_at(
+            &layout,
+            &positions,
+            &visible,
+            Pos::new(1.0, 0.0),
+            Pos::ZERO,
+            1.0,
+        );
         assert_eq!(hit.as_deref(), Some("b.md"), "último desenhado vence");
         // Ordem invertida de desenho inverte o vencedor.
-        let hit = node_at(&layout, &positions, &[1, 0], Pos::new(1.0, 0.0), Pos::ZERO, 1.0);
+        let hit = node_at(
+            &layout,
+            &positions,
+            &[1, 0],
+            Pos::new(1.0, 0.0),
+            Pos::ZERO,
+            1.0,
+        );
         assert_eq!(hit.as_deref(), Some("a.md"));
         // Longe de tudo: None. Dentro do raio+4: acerta.
         assert_eq!(
-            node_at(&layout, &positions, &visible, Pos::new(200.0, 0.0), Pos::ZERO, 1.0),
+            node_at(
+                &layout,
+                &positions,
+                &visible,
+                Pos::new(200.0, 0.0),
+                Pos::ZERO,
+                1.0
+            ),
             None
         );
         let r = node_radius_screen(1.0);
         assert_eq!(
-            node_at(&layout, &positions, &[0], Pos::new(r + 3.0, 0.0), Pos::ZERO, 1.0).as_deref(),
+            node_at(
+                &layout,
+                &positions,
+                &[0],
+                Pos::new(r + 3.0, 0.0),
+                Pos::ZERO,
+                1.0
+            )
+            .as_deref(),
             Some("a.md")
         );
         assert_eq!(
-            node_at(&layout, &positions, &[0], Pos::new(r + 6.0, 0.0), Pos::ZERO, 1.0),
+            node_at(
+                &layout,
+                &positions,
+                &[0],
+                Pos::new(r + 6.0, 0.0),
+                Pos::ZERO,
+                1.0
+            ),
             None
         );
     }
@@ -957,7 +1021,9 @@ mod tests {
         );
         let _ = b;
         // Cap do egui: mais de 250 notas, nenhuma sugestão.
-        let many: Vec<GNode> = (0..251).map(|i| node(&format!("n{i}.md"), &["x"], false)).collect();
+        let many: Vec<GNode> = (0..251)
+            .map(|i| node(&format!("n{i}.md"), &["x"], false))
+            .collect();
         assert!(suggestions(&many, &[]).is_empty());
     }
 
@@ -972,10 +1038,16 @@ mod tests {
             tag_counts(&nodes),
             vec![("2026".to_string(), 2), ("plano".to_string(), 2)]
         );
-        assert_eq!(folder_list(&nodes), vec![String::new(), "Projetos".to_string()]);
+        assert_eq!(
+            folder_list(&nodes),
+            vec![String::new(), "Projetos".to_string()]
+        );
         assert_eq!(folder_of("Projetos/A.md"), "Projetos");
         assert_eq!(folder_of("raiz.md"), "");
-        assert_eq!(short_title("um título bem comprido mesmo", 10), "um título…");
+        assert_eq!(
+            short_title("um título bem comprido mesmo", 10),
+            "um título…"
+        );
         assert_eq!(short_title("curto", 10), "curto");
         // Linha de tag: com zoom e switch; sem zoom, some.
         let (title, tag_line) = label_lines(&nodes[0], true, 1.0);

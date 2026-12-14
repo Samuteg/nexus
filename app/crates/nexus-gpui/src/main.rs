@@ -3,7 +3,7 @@
 //! F2: spike do editor. F3: casca P0 mínima (Welcome + workspace com
 //! sidebar/abas/estado, modo leitura).
 //!
-//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=search|tags|outline|connections|favorites|today|tasks] [--search=<query>] [--tasks-done] [--tasks-project=<nome>] [--tasks-priority=<all|high|medium|low|none>] [--palette=<notes|actions|links>] [--palette-query=<texto>] [--settings=<appearance|editor|general>] [--settings-accent=<0-3>]`
+//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=search|tags|outline|connections|favorites|today|tasks] [--search=<query>] [--tasks-done] [--tasks-project=<nome>] [--tasks-priority=<all|high|medium|low|none>] [--palette=<notes|actions|links>] [--palette-query=<texto>] [--settings=<appearance|editor|general>] [--settings-accent=<0-3>] [--graph] [--graph-large] [--graph-orphans]`
 //! - Sem caminho, abre o Welcome (ou a demo, com `--bench`).
 //! - Caminho para pasta abre o vault; para arquivo `.md`, o vault da pasta
 //!   pai com a nota aberta em aba (igual ao `nexus <vault>` do egui).
@@ -90,6 +90,9 @@ struct Cli {
     palette_query: Option<String>,
     settings_tab: Option<settings::SettingsTab>,
     settings_accent: Option<usize>,
+    graph_demo: bool,
+    graph_large: bool,
+    graph_orphans: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -117,6 +120,9 @@ fn parse_cli() -> Cli {
     let mut palette_query: Option<String> = None;
     let mut settings_tab: Option<settings::SettingsTab> = None;
     let mut settings_accent: Option<usize> = None;
+    let mut graph_demo = false;
+    let mut graph_large = false;
+    let mut graph_orphans = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -163,6 +169,19 @@ fn parse_cli() -> Cli {
         } else if let Some(v) = arg.strip_prefix("--settings=") {
             // Dev/smoke (fatia 10): tela de Settings aberta na aba pedida.
             settings_tab = settings::SettingsTab::from_name(v);
+        } else if arg == "--graph" {
+            // Dev/smoke (fatia 11): grafo aberto sobre o vault dos painéis.
+            graph_demo = true;
+        } else if arg == "--graph-large" {
+            // Dev/smoke (fatia 11): grafo sobre o vault sintético grande
+            // (640 notas; bench de prepaint com NEXUS_GPUI_METRICS=1).
+            graph_large = true;
+            graph_demo = true;
+        } else if arg == "--graph-orphans" {
+            // Dev/smoke (fatia 11): captura do grafo com o filtro Só
+            // órfãs já aplicado.
+            graph_orphans = true;
+            graph_demo = true;
         } else if let Some(v) = arg.strip_prefix("--settings-accent=") {
             // Dev/smoke (fatia 10): acento inicial da captura, sem persistir.
             settings_accent = v.parse().ok();
@@ -213,6 +232,9 @@ fn parse_cli() -> Cli {
         palette_query,
         settings_tab,
         settings_accent,
+        graph_demo,
+        graph_large,
+        graph_orphans,
     }
 }
 
@@ -261,12 +283,16 @@ fn main() {
             || args.panels
             || args.find_demo
             || args.palette_tab.is_some()
-            || args.settings_tab.is_some() =>
+            || args.settings_tab.is_some()
+            || args.graph_demo =>
         {
-            let file = if (args.panels
+            let file = if args.graph_large {
+                shell::graph_large_vault_dir().join("comeco.md")
+            } else if (args.panels
                 || args.find_demo
                 || args.palette_tab.is_some()
-                || args.settings_tab.is_some())
+                || args.settings_tab.is_some()
+                || args.graph_demo)
                 && !args.bench
                 && !args.demo_widgets
             {
@@ -351,6 +377,9 @@ fn main() {
             }
             if let Some(tab) = args.settings_tab {
                 ws_view.set_initial_settings(tab);
+            }
+            if args.graph_demo {
+                ws_view.set_initial_graph(args.graph_orphans);
             }
             let title = ws_view.vault_name().to_string();
             (Some(ws_view), pending, title)
