@@ -724,14 +724,20 @@ pub struct WorkspaceView {
     /// Bounds (x, y, w, h) em coordenadas da janela do último prepaint
     /// do canvas — os gestos de mouse convertem posição de janela para
     /// ponto relativo ao centro por aqui.
-    graph_bounds: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    graph_bounds: GraphBounds,
     /// Rótulos dos nós já moldados: (texto, tinta, escuro, escala×10).
-    graph_labels: Rc<RefCell<HashMap<(String, u8, bool, i32), Arc<WrappedLine>>>>,
+    graph_labels: GraphLabelCache,
     graph_focus: Option<FocusHandle>,
     graph_focus_pending: bool,
     graph_drag: Option<GraphDrag>,
     graph_scroll: ScrollHandle,
 }
+
+/// Bounds (x, y, w, h) do canvas na janela, guardados no prepaint.
+type GraphBounds = Rc<Cell<Option<(f32, f32, f32, f32)>>>;
+
+/// Cache de rótulos moldados do grafo: (texto, tinta, escuro, escala×10).
+type GraphLabelCache = Rc<RefCell<HashMap<(String, u8, bool, i32), Arc<WrappedLine>>>>;
 
 /// Arraste de pan do canvas do grafo: começo e último ponto em
 /// coordenadas da janela; `moved` separa pan de clique (abrir a nota).
@@ -6670,7 +6676,7 @@ fn graph_alpha(color: Hsla, alpha: f32) -> Hsla {
 /// Rótulo moldado com cache por (texto, tinta, modo, escala): o shaping é
 /// o custo que a nota grande ensinou a não repetir por frame (fatia 8).
 fn graph_shape_label(
-    cache: &Rc<RefCell<HashMap<(String, u8, bool, i32), Arc<WrappedLine>>>>,
+    cache: &GraphLabelCache,
     text: &str,
     kind: u8,
     theme: &Theme,

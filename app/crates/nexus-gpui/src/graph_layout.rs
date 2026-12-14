@@ -999,11 +999,10 @@ mod tests {
 
     #[test]
     fn suggestions_use_shared_tags_skip_connected_and_cap_at_250() {
-        let mut a = node("a.md", &["x", "y"], false);
-        let mut b = node("b.md", &["x"], false);
-        let mut c = node("c.md", &["x", "y", "z"], false);
+        let a = node("a.md", &["x", "y"], false);
+        let b = node("b.md", &["x"], false);
+        let c = node("c.md", &["x", "y", "z"], false);
         let d = node("d.md", &["w"], true);
-        a.degree = 0;
         let nodes = vec![a, b, c, d];
         let layout = GraphLayout {
             nodes: nodes.clone(),
@@ -1019,7 +1018,6 @@ mod tests {
                 ("b.md".to_string(), "c.md".to_string(), 1),
             ]
         );
-        let _ = b;
         // Cap do egui: mais de 250 notas, nenhuma sugestão.
         let many: Vec<GNode> = (0..251)
             .map(|i| node(&format!("n{i}.md"), &["x"], false))
