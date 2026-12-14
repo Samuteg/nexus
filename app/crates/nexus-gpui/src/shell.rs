@@ -12,7 +12,7 @@ use crate::list_nav::{
 };
 use crate::palette::{
     build_rows, count_label, effect_for, empty_message, rows_for_tab, LinkData, NoteRowData,
-    PaletteAction, PaletteCommand, PaletteEffect, PaletteState, PaletteTab, COMMANDS,
+    PaletteAction, PaletteEffect, PaletteState, PaletteTab, COMMANDS,
 };
 use crate::panels::{
     one_line_truncate, tag_count_label, task_is_overdue, task_secondary, truncate_heading,
@@ -6223,6 +6223,7 @@ impl Render for RootView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::palette::PaletteCommand;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     fn temp_parent(tag: &str) -> PathBuf {
