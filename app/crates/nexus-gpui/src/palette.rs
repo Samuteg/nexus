@@ -166,6 +166,8 @@ pub const COMMANDS: &[CommandSpec] = &[
 /// finge sucesso. O conjunto é explícito e testado pelo nome. Buscar e
 /// painel direito NÃO estão aqui: têm superfície real na casca (painel
 /// Search do §2.4 e `panels.open`), então foram ligados de verdade.
+/// Consumido pelo teste do conjunto pendente; o despacho usa o efeito.
+#[allow(dead_code)]
 pub const PENDING_COMMANDS: &[PaletteCommand] =
     &[PaletteCommand::ToggleGraph, PaletteCommand::Settings];
 
@@ -213,6 +215,7 @@ pub fn effect_for(command: PaletteCommand) -> PaletteEffect {
     }
 }
 
+#[allow(dead_code)] // consumido pelo teste do conjunto pendente
 pub fn is_pending(command: PaletteCommand) -> bool {
     PENDING_COMMANDS.contains(&command)
 }

@@ -10,6 +10,10 @@ use crate::list_nav::{
     ListActivate, ListDismiss, ListDown, ListEnd, ListHome, ListNav, ListNavKey, ListUp,
     LIST_KEY_CONTEXT,
 };
+use crate::palette::{
+    build_rows, count_label, effect_for, empty_message, rows_for_tab, LinkData, NoteRowData,
+    PaletteAction, PaletteCommand, PaletteEffect, PaletteState, PaletteTab, COMMANDS,
+};
 use crate::panels::{
     one_line_truncate, tag_count_label, task_is_overdue, task_secondary, truncate_heading,
     PanelKind, PanelStatus, PanelsState, TASKS_EMPTY_ALL, TASKS_EMPTY_FILTER,
@@ -30,7 +34,7 @@ use nexus_service::events::ServiceEvent;
 use nexus_service::index_service::{TaskDueFilter, TaskPriorityFilter};
 use nexus_service::service::{EditorService, ServiceError};
 use nexus_service::workspace_service::load_settings;
-use nexus_storage::settings::WorkspaceState;
+use nexus_storage::settings::{ThemeMode, WorkspaceState};
 use nexus_storage::vault::{TreeNode, Vault};
 use std::any::Any;
 use std::cell::RefCell;
@@ -433,6 +437,23 @@ pub fn history_key_bindings() -> Vec<gpui::KeyBinding> {
     ]
 }
 
+gpui::actions!(nexus_shell_palette, [OpenPalette, GoHomeAction]);
+
+/// Contexto da casca (§2.8): fica acima do contexto do editor na pilha de
+/// foco da raiz do workspace, então o `ctrl-k` do editor (contexto mais
+/// fundo) vence quando o editor está focado — formatação de link, como no
+/// egui (`app.rs::handle_shortcuts`: Ctrl+K de link É do editor focado;
+/// sem foco, abre a palette). Ctrl+P não tem binding no editor, então abre
+/// sempre que nenhum modal bloquear (ver `palette_blocked`).
+pub const PALETTE_SHELL_CONTEXT: &str = "NexusGpuiShell";
+
+pub fn palette_key_bindings() -> Vec<gpui::KeyBinding> {
+    vec![
+        gpui::KeyBinding::new("ctrl-p", OpenPalette, Some(PALETTE_SHELL_CONTEXT)),
+        gpui::KeyBinding::new("ctrl-k", OpenPalette, Some(PALETTE_SHELL_CONTEXT)),
+    ]
+}
+
 /// Histórico voltar/avançar entre abas — espelho de
 /// `app.rs::{push_history,go_back,go_forward}` do egui: registra a abertura
 /// de nota (não o clique direto na aba), pula repetição seguida, trunca o
@@ -599,6 +620,12 @@ pub struct WorkspaceView {
     find_demo: Option<(String, String)>,
     /// Histórico voltar/avançar entre abas (§2.5, espelho do egui).
     history: TabHistory,
+    // Palette de comandos (§2.8, fatia 9): modelo puro em `palette.rs`; aqui
+    // moram a pintura (overlay) e o despacho. O estado vive sempre (a aba
+    // sobrevive entre aberturas, como no egui); `palette_open` é a tela.
+    palette: PaletteState,
+    palette_open: bool,
+    palette_focus_pending: bool,
 }
 
 /// Favoritos de exemplo do painel dev (título, rel).
@@ -792,6 +819,28 @@ impl CtxMenuState {
     }
 }
 
+/// Resultado do despacho núcleo (sem janela) de uma ação da palette: o
+/// wrapper com janela executa só a parte que precisa de `Window`/Context
+/// ou de outra view (foco, abrir nota/diálogo, propagar tema).
+enum PaletteOutcome {
+    OpenRel(String),
+    OpenDialog(DialogState),
+    OpenDaily,
+    OpenSearchPanel,
+    SaveActive,
+    ToggleMode,
+    CloseActiveTab,
+    ActivateTab(usize),
+    /// O núcleo já alternou sidebar ou painel direito; falta persistir.
+    PersistOnly,
+    /// O núcleo já alternou o tema da casca; falta propagar às abas.
+    ApplyThemeToTabs,
+    ToggleOutline,
+    GoHome,
+    /// Resolvido por inteiro no núcleo (reindexar, pendente honesto, sem aba).
+    Handled,
+}
+
 impl WorkspaceView {
     fn from_vault(vault: Vault, theme: Theme, metrics_enabled: bool, demo_vault: bool) -> Self {
         let service = EditorService::new(vault);
@@ -886,6 +935,9 @@ impl WorkspaceView {
             ctx_focus_pending: false,
             find_demo: None,
             history: TabHistory::default(),
+            palette: PaletteState::new(),
+            palette_open: false,
+            palette_focus_pending: false,
         }
     }
 
@@ -1710,6 +1762,769 @@ impl WorkspaceView {
             dialog.error = None;
         }
         cx.notify();
+    }
+
+    // ---------- palette de comandos (§2.8, fatia 9)
+    //
+    // Modelo puro em `palette.rs`; aqui moram pintura (overlay) e despacho.
+    // Abertura: Ctrl+P sempre, Ctrl+K só sem foco no editor (binding do
+    // editor vence pela profundidade do contexto — ver PALETTE_SHELL_CONTEXT).
+    // Com a palette aberta, ela tem o foco e os atalhos globais não disparam
+    // (o caminho de foco não passa pelo editor nem pela raiz do workspace);
+    // o teclado dela é o `on_palette_key` abaixo. Diálogo/palette/menu
+    // abertos bloqueiam a abertura, como o `shortcuts_blocked` do egui.
+
+    /// Algum modal já dono do teclado? (o `shortcuts_blocked` do egui,
+    /// sem browser/settings, que o GPUI ainda não tem).
+    fn palette_blocked(&self) -> bool {
+        self.dialog.is_some() || self.palette_open || self.ctx_menu.is_some()
+    }
+
+    fn on_open_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
+        // Quem tinha o foco volta a tê-lo no fechamento (editor com a
+        // seleção intacta, painel, sidebar) — capturado antes de trocar.
+        let return_focus = window.focused(cx);
+        if self.try_open_palette(return_focus) {
+            cx.notify();
+        }
+    }
+
+    /// Núcleo da abertura (sem janela, testável): zera query/seleção
+    /// guardando quem volta a receber o foco; a aba atual sobrevive.
+    fn try_open_palette(&mut self, return_focus: Option<FocusHandle>) -> bool {
+        if self.palette_blocked() {
+            return false;
+        }
+        self.palette.reset_for_open(return_focus);
+        self.palette_open = true;
+        self.palette_focus_pending = true;
+        self.refresh_palette_caches();
+        true
+    }
+
+    /// Dev para captura (`--palette=<aba>`, fatia 9): palette aberta já
+    /// na aba/query pedidas, sobre o vault de demonstração dos painéis.
+    pub fn set_initial_palette(&mut self, tab: PaletteTab, query: &str) {
+        self.palette.tab = tab;
+        self.palette.query = query.to_string();
+        self.palette.cursor = self.palette.query.len();
+        self.palette.nav.reset();
+        self.palette_open = true;
+        self.palette_focus_pending = true;
+        self.refresh_palette_caches();
+    }
+
+    /// Fechamento sem janela (testável): fecha, limpa query/seleção e
+    /// devolve quem tinha o foco ao abrir.
+    fn palette_close_state(&mut self) -> Option<FocusHandle> {
+        self.palette_open = false;
+        self.palette.take_return_focus()
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.palette_close_state() {
+            Some(handle) => window.focus(&handle, cx),
+            None => self.focus_active(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Caches por revisão do índice: notas (título do índice via
+    /// `note_meta`, rel como fallback) e links da nota ativa via
+    /// `connections()` do serviço — nenhuma leitura de arquivo por fora.
+    /// Índice em construção mantém o snapshot do vault (título pelo rel)
+    /// e reconstrói sozinho quando a revisão andar.
+    fn refresh_palette_caches(&mut self) {
+        let active_rel = self.active_tab().map(|tab| tab.rel.clone());
+        self.refresh_palette_caches_for(active_rel.as_deref());
+    }
+
+    fn refresh_palette_caches_for(&mut self, active_rel: Option<&str>) {
+        let revision = self.service.borrow().index_state().revision;
+        if self.palette.notes_revision != Some(revision) {
+            let rels: Vec<String> = self
+                .service
+                .borrow()
+                .vault()
+                .notes
+                .keys()
+                .cloned()
+                .collect();
+            let mut notes = Vec::with_capacity(rels.len());
+            for rel in &rels {
+                let title = self
+                    .service
+                    .borrow()
+                    .note_meta(rel)
+                    .map(|meta| meta.title)
+                    .unwrap_or_else(|| widgets::note_title(rel));
+                notes.push(NoteRowData::new(rel, &title));
+            }
+            self.palette.notes = notes;
+            self.palette.notes_revision = Some(revision);
+        }
+        match active_rel {
+            Some(rel) => {
+                let stale = !matches!(&self.palette.links, Some((r, rev, _)) if r == rel && *rev == revision);
+                if stale {
+                    let data = match self.service.borrow().connections(rel) {
+                        Ok(conn) => LinkData {
+                            outgoing_resolved: conn
+                                .outgoing
+                                .iter()
+                                .filter_map(|(_, resolved)| resolved.clone())
+                                .collect(),
+                            backlinks: conn
+                                .backlinks
+                                .iter()
+                                .map(|b| (b.rel.clone(), b.title.clone()))
+                                .collect(),
+                        },
+                        Err(_) => LinkData::default(),
+                    };
+                    self.palette.links = Some((rel.to_string(), revision, data));
+                }
+            }
+            None => self.palette.links = None,
+        }
+    }
+
+    /// Linhas das três abas agora (como o `build_rows` do egui passava
+    /// pelo cache): comando/nota/link conforme a query vigente.
+    fn palette_rows(&mut self) -> Vec<crate::palette::PaletteRow> {
+        self.refresh_palette_caches();
+        let query = self.palette.query.clone();
+        let recents = self.service.borrow().recent_notes();
+        build_rows(
+            &query,
+            &self.palette.notes,
+            &recents,
+            self.palette.links.as_ref().map(|(_, _, data)| data),
+        )
+    }
+
+    /// Enter na palette: a linha visível selecionada (presa ao tamanho),
+    /// já com a palette fechada no estado. Lista vazia não fecha (nada
+    /// a executar), como no egui.
+    fn pick_palette_action(&mut self) -> Option<(PaletteAction, Option<FocusHandle>)> {
+        if !self.palette_open {
+            return None;
+        }
+        let rows = self.palette_rows();
+        let visible = rows_for_tab(&rows, self.palette.tab);
+        if visible.is_empty() {
+            return None;
+        }
+        self.palette.nav.clamp(visible.len());
+        let action = rows[visible[self.palette.nav.selected()]].action.clone();
+        let return_focus = self.palette_close_state();
+        Some((action, return_focus))
+    }
+
+    /// Clique numa linha: o mesmo caminho do Enter com aquela ação.
+    fn activate_palette_row_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = self.palette_close_state() {
+            window.focus(&handle, cx);
+        }
+        self.apply_palette_action(action, window, cx);
+    }
+
+    fn apply_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = self.palette_dispatch_core(action);
+        self.apply_palette_outcome(outcome, window, cx);
+    }
+
+    /// Núcleo do despacho (sem janela, testável): comandos com superfície
+    /// viram o desfecho que a casca executa; sem superfície, o toast
+    /// honesto "em breve" (ruling do CTO — nunca fingir sucesso, nunca
+    /// no-op silencioso). Alternar tema persiste no Settings já aqui;
+    /// reindexar chama o serviço e o "Índice pronto" vem do polling.
+    fn palette_dispatch_core(&mut self, action: PaletteAction) -> PaletteOutcome {
+        match action {
+            PaletteAction::Open(rel) => PaletteOutcome::OpenRel(rel),
+            PaletteAction::Command(command) => match effect_for(command) {
+                PaletteEffect::OpenNewNote => {
+                    let parent = self.new_item_parent();
+                    let templates = self.service.borrow().templates();
+                    PaletteOutcome::OpenDialog(DialogState::new_note(&parent, templates))
+                }
+                PaletteEffect::OpenNewFolder => {
+                    let parent = self.new_item_parent();
+                    PaletteOutcome::OpenDialog(DialogState::new_folder(&parent))
+                }
+                PaletteEffect::OpenDaily => PaletteOutcome::OpenDaily,
+                PaletteEffect::OpenSearchPanel => PaletteOutcome::OpenSearchPanel,
+                PaletteEffect::SaveActive => {
+                    if self.active.is_some() {
+                        PaletteOutcome::SaveActive
+                    } else {
+                        self.push_toast(
+                            ToastKind::Info,
+                            "Nada para salvar",
+                            Some("Abra uma nota primeiro".to_string()),
+                        );
+                        PaletteOutcome::Handled
+                    }
+                }
+                PaletteEffect::ToggleMode => {
+                    if self.active.is_some() {
+                        PaletteOutcome::ToggleMode
+                    } else {
+                        self.push_toast(
+                            ToastKind::Info,
+                            "Alternar leitura/edição",
+                            Some("Abra uma nota primeiro".to_string()),
+                        );
+                        PaletteOutcome::Handled
+                    }
+                }
+                PaletteEffect::CloseTab => {
+                    if self.active.is_some() {
+                        PaletteOutcome::CloseActiveTab
+                    } else {
+                        self.push_toast(
+                            ToastKind::Info,
+                            "Nenhuma aba aberta",
+                            Some("Nada para fechar".to_string()),
+                        );
+                        PaletteOutcome::Handled
+                    }
+                }
+                PaletteEffect::NextTab => self.palette_tab_outcome(true),
+                PaletteEffect::PrevTab => self.palette_tab_outcome(false),
+                PaletteEffect::ToggleSidebar => {
+                    self.left_open = !self.left_open;
+                    PaletteOutcome::PersistOnly
+                }
+                PaletteEffect::ToggleRightPanel => {
+                    self.panels.open = !self.panels.open;
+                    PaletteOutcome::PersistOnly
+                }
+                PaletteEffect::ToggleOutline => {
+                    if self.panels.open && self.panels.active == PanelKind::Outline {
+                        self.panels.open = false;
+                    } else {
+                        self.panels.active = PanelKind::Outline;
+                        self.panels.open = true;
+                    }
+                    PaletteOutcome::ToggleOutline
+                }
+                PaletteEffect::ToggleTheme => {
+                    self.palette_toggle_theme_core();
+                    PaletteOutcome::ApplyThemeToTabs
+                }
+                PaletteEffect::Reindex => {
+                    self.service.borrow_mut().rebuild_index();
+                    self.push_toast(
+                        ToastKind::Info,
+                        "Reindexando o vault",
+                        Some("O índice está sendo reconstruído".to_string()),
+                    );
+                    PaletteOutcome::Handled
+                }
+                PaletteEffect::GoHome => PaletteOutcome::GoHome,
+                PaletteEffect::Pending => {
+                    let label = COMMANDS
+                        .iter()
+                        .find(|spec| spec.command == command)
+                        .map(|spec| spec.label)
+                        .unwrap_or("Comando");
+                    self.push_toast(
+                        ToastKind::Info,
+                        format!("{label} — em breve"),
+                        Some("Esta tela ainda não chegou ao editor GPUI".to_string()),
+                    );
+                    PaletteOutcome::Handled
+                }
+            },
+        }
+    }
+
+    /// Próxima/anterior aba com volta nas pontas (como o egui); sem aba,
+    /// toast honesto em vez de silêncio.
+    fn palette_tab_outcome(&mut self, next: bool) -> PaletteOutcome {
+        if self.tabs.is_empty() {
+            self.push_toast(
+                ToastKind::Info,
+                "Nenhuma aba aberta",
+                Some("Abra uma nota primeiro".to_string()),
+            );
+            PaletteOutcome::Handled
+        } else {
+            let i = self.active.unwrap_or(0);
+            let n = self.tabs.len();
+            let index = if next { (i + 1) % n } else { (i + n - 1) % n };
+            PaletteOutcome::ActivateTab(index)
+        }
+    }
+
+    /// Alternar tema claro/escuro: inverte os tokens da casca e persiste
+    /// em `Settings.theme` pelo serviço (o toggle em runtime que faltava;
+    /// o tema de abertura continua o da flag/env até a fatia de Settings).
+    fn palette_toggle_theme_core(&mut self) {
+        self.theme = if self.theme.dark {
+            Theme::light()
+        } else {
+            Theme::dark()
+        };
+        if self.demo_vault {
+            return;
+        }
+        let mut service = self.service.borrow_mut();
+        let mut settings = service.settings().clone();
+        settings.theme = if self.theme.dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        if let Err(err) = service.save_settings(&settings) {
+            eprintln!("nexus-gpui: falha ao salvar o tema: {err:?}");
+        }
+    }
+
+    /// Parte com janela do despacho: abre nota/diálogo, salva pelo editor
+    /// (mesmo caminho do Ctrl+S), foca painel, propaga o tema às abas e
+    /// pede a volta à tela inicial (quem troca a tela é o `RootView`).
+    fn apply_palette_outcome(
+        &mut self,
+        outcome: PaletteOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            PaletteOutcome::OpenRel(rel) => self.open_rel(&rel, window, cx),
+            PaletteOutcome::OpenDialog(dialog) => self.open_dialog(dialog, cx),
+            PaletteOutcome::OpenDaily => self.open_daily_note(window, cx),
+            PaletteOutcome::OpenSearchPanel => self.show_panel_kind(PanelKind::Search, window, cx),
+            PaletteOutcome::SaveActive => {
+                // O erro (conflito/IO) fica no estado do editor e vira
+                // toast na drenagem do SaveFinished — sem toast duplicado.
+                if let Some(view) = self.active_tab().map(|tab| tab.view.clone()) {
+                    view.update(cx, |view, cx| {
+                        let _ = view.save_now();
+                        cx.notify();
+                    });
+                }
+                cx.notify();
+            }
+            PaletteOutcome::ToggleMode => {
+                let read = self.active_is_read(cx);
+                self.set_active_read(!read, cx);
+            }
+            PaletteOutcome::CloseActiveTab => {
+                if let Some(i) = self.active {
+                    self.close_tab(i, window, cx);
+                }
+            }
+            PaletteOutcome::ActivateTab(i) => self.activate_tab(i, window, cx),
+            PaletteOutcome::PersistOnly => {
+                self.persist_workspace(cx);
+                cx.notify();
+            }
+            PaletteOutcome::ApplyThemeToTabs => {
+                let theme = self.theme.clone();
+                for tab in &self.tabs {
+                    let view = tab.view.clone();
+                    view.update(cx, |view, cx| view.set_theme(theme.clone(), cx));
+                }
+                cx.notify();
+            }
+            PaletteOutcome::ToggleOutline => {
+                self.persist_workspace(cx);
+                if self.panels.open && self.panels.active == PanelKind::Outline {
+                    self.focus_panel(window, cx);
+                }
+                cx.notify();
+            }
+            PaletteOutcome::GoHome => {
+                self.persist_workspace(cx);
+                window.dispatch_action(Box::new(GoHomeAction), cx);
+                cx.notify();
+            }
+            PaletteOutcome::Handled => cx.notify(),
+        }
+    }
+
+    /// Teclado da palette (foco dela): ↑↓/Home/End pelo ListNav, Enter
+    /// executa, Esc fecha devolvendo o foco, Tab/Shift+Tab cicla a aba e
+    /// o resto digita na query — com qualquer Ctrl/Alt/Plataforma, nada
+    /// vaza: os atalhos globais ficam bloqueados enquanto ela está aberta
+    /// (o `shortcuts_blocked` do egui, via caminho de foco).
+    fn on_palette_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.palette_open {
+            return;
+        }
+        let ks = &ev.keystroke;
+        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+            return;
+        }
+        match ks.key.as_str() {
+            "escape" => self.close_palette(window, cx),
+            "tab" => {
+                self.palette.cycle_tab(!ks.modifiers.shift);
+                cx.notify();
+            }
+            "up" | "down" | "home" | "end" => {
+                let len = {
+                    let rows = self.palette_rows();
+                    rows_for_tab(&rows, self.palette.tab).len()
+                };
+                let nav_key = match ks.key.as_str() {
+                    "up" => ListNavKey::Up,
+                    "down" => ListNavKey::Down,
+                    "home" => ListNavKey::Home,
+                    _ => ListNavKey::End,
+                };
+                self.palette.nav.handle_key(len, nav_key, true);
+                cx.notify();
+            }
+            "enter" => {
+                if let Some((action, return_focus)) = self.pick_palette_action() {
+                    if let Some(handle) = return_focus {
+                        window.focus(&handle, cx);
+                    }
+                    self.apply_palette_action(action, window, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            _ => {
+                apply_text_key(&mut self.palette.query, &mut self.palette.cursor, ev);
+                self.palette.nav.reset();
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_palette_tab_click(
+        &mut self,
+        tab: PaletteTab,
+        _ev: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette.set_tab(tab);
+        cx.notify();
+    }
+
+    fn on_palette_row_hover(
+        &mut self,
+        index: usize,
+        _ev: &gpui::MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.palette.nav.selected() != index {
+            self.palette.nav.select(index);
+            cx.notify();
+        }
+    }
+
+    fn on_palette_backdrop_click(
+        &mut self,
+        _ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_palette(window, cx);
+    }
+
+    /// Overlay modal da palette (§2.8): backdrop que fecha ao clicar fora,
+    /// cartão de 680px no topo (como o egui), query com foco próprio,
+    /// três abas e lista pelo ListNav. Cliques no cartão não propagam
+    /// para o backdrop.
+    fn palette_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if !self.palette_open {
+            return None;
+        }
+        let theme = self.theme.clone();
+        let backdrop_color = {
+            let mut color = theme.bg;
+            color.a = 0.55;
+            color
+        };
+        let rows = self.palette_rows();
+        let visible = rows_for_tab(&rows, self.palette.tab);
+        self.palette.nav.clamp(visible.len());
+        let selected = self.palette.nav.selected();
+        let tab = self.palette.tab;
+        let width = (window.viewport_size().width - px(48.0)).min(px(680.0));
+
+        // Campo de busca: placeholder sem query, texto com cursor ▍ depois.
+        let cursor = self.palette.cursor.min(self.palette.query.len());
+        let field = if self.palette.query.is_empty() {
+            div()
+                .text_size(px(15.0))
+                .text_color(theme.faint)
+                .child("Buscar notas, comandos e links…")
+        } else {
+            div().text_size(px(15.0)).child(format!(
+                "{}▍{}",
+                &self.palette.query[..cursor],
+                &self.palette.query[cursor..]
+            ))
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(Icon::Search.element(14.0, theme.muted))
+            .child(div().flex_1().child(field))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.muted)
+                    .child(count_label(visible.len())),
+            )
+            .child(widgets::kbd("ESC", &theme));
+
+        let mut tabs_row = div().flex().items_center().gap(px(8.0));
+        for (tab_kind, icon) in [
+            (PaletteTab::Notes, Icon::File),
+            (PaletteTab::Commands, Icon::Command),
+            (PaletteTab::Links, Icon::Link),
+        ] {
+            let active = tab == tab_kind;
+            tabs_row = tabs_row.child(
+                div()
+                    .id(ElementId::Name(format!("palette-tab-{tab_kind:?}").into()))
+                    .h(px(32.0))
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(if active { theme.border } else { theme.panel })
+                    .bg(if active {
+                        theme.accent_soft
+                    } else {
+                        theme.panel
+                    })
+                    .hover(|this| this.bg(theme.hover))
+                    .cursor(CursorStyle::PointingHand)
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if active { theme.strong } else { theme.muted })
+                    .child(icon.element(
+                        13.0,
+                        if active {
+                            theme.accent_text
+                        } else {
+                            theme.muted
+                        },
+                    ))
+                    .child(tab_kind.label())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev, window, cx| {
+                            this.on_palette_tab_click(tab_kind, ev, window, cx)
+                        }),
+                    ),
+            );
+        }
+
+        let mut list_area = div().flex().flex_col().gap(px(6.0));
+        if self.panels.is_building() {
+            list_area = list_area.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.muted)
+                    .child("Indexando o vault…"),
+            );
+        }
+        list_area = list_area.child(widgets::section_label(tab.section(), &theme));
+        if visible.is_empty() {
+            list_area = list_area.child(
+                div()
+                    .py(px(10.0))
+                    .text_size(px(13.0))
+                    .text_color(theme.muted)
+                    .child(empty_message(tab, self.palette.query.trim().is_empty())),
+            );
+        } else {
+            let mut list = div()
+                .id("nexus-gpui-palette-list")
+                .max_h(px(360.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.palette.scroll)
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            for (vi, &row_idx) in visible.iter().enumerate() {
+                let row = &rows[row_idx];
+                let is_selected = vi == selected;
+                let icon = match row.kind {
+                    crate::palette::RowKind::Note => Icon::File,
+                    crate::palette::RowKind::Command => Icon::Command,
+                    crate::palette::RowKind::Link => Icon::Link,
+                };
+                let action = row.action.clone();
+                list = list.child(
+                    div()
+                        .id(ElementId::Name(format!("palette-row-{vi}").into()))
+                        .h(px(40.0))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(if is_selected {
+                            theme.accent_soft
+                        } else {
+                            theme.card
+                        })
+                        .hover(|this| this.bg(theme.hover))
+                        .cursor(CursorStyle::PointingHand)
+                        .child(
+                            div()
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .flex_shrink(0.0)
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(if is_selected {
+                                    theme.accent
+                                } else {
+                                    theme.hover
+                                })
+                                .child(icon.element(
+                                    13.0,
+                                    if is_selected {
+                                        theme.on_accent
+                                    } else {
+                                        theme.muted
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if is_selected {
+                                            theme.accent_text
+                                        } else {
+                                            theme.text
+                                        })
+                                        .child(row.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.muted)
+                                        .child(row.hint.clone()),
+                                ),
+                        )
+                        .child(if is_selected {
+                            div().text_size(px(13.0)).text_color(theme.muted).child("↩")
+                        } else {
+                            div()
+                        })
+                        .on_mouse_move(cx.listener(move |this, ev, window, cx| {
+                            this.on_palette_row_hover(vi, ev, window, cx)
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, window, cx| {
+                                this.activate_palette_row_action(action.clone(), window, cx)
+                            }),
+                        ),
+                );
+            }
+            list_area = list_area.child(list);
+        }
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(widgets::kbd("↑↓", &theme))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.muted)
+                    .child("navegar"),
+            )
+            .child(widgets::kbd("Tab", &theme))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.muted)
+                    .child("próximo grupo"),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.faint)
+                    .child("Abrir: Enter · Fechar: Esc"),
+            );
+
+        let mut card = div()
+            .id("nexus-gpui-palette")
+            .w(width)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(theme.card)
+            .border_1()
+            .border_color(theme.border)
+            .on_key_down(cx.listener(Self::on_palette_key))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(header)
+            .child(widgets::divider(&theme))
+            .child(tabs_row)
+            .child(list_area)
+            .child(widgets::divider(&theme))
+            .child(footer);
+        if let Some(handle) = &self.palette.focus {
+            let handle = handle.clone();
+            card = card.track_focus(&handle);
+        }
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(backdrop_color)
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(64.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(Self::on_palette_backdrop_click),
+                )
+                .child(card),
+        )
     }
 
     // ---------- menu de contexto da árvore (§2.3)
@@ -3893,6 +4708,19 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Foco da palette recém-aberta (mesmo padrão do diálogo): o handle
+        // nasce aqui, quando o cartão já está rastreado no próximo frame.
+        if self.palette_focus_pending {
+            self.palette_focus_pending = false;
+            if self.palette_open && self.palette.focus.is_none() {
+                self.palette.focus = Some(cx.focus_handle());
+            }
+            if self.palette_open {
+                if let Some(handle) = self.palette.focus.clone() {
+                    window.focus(&handle, cx);
+                }
+            }
+        }
         // Foco do diálogo recém-aberto: entregue agora que o cartão existe
         // no próximo frame (track_focus), como o foco inicial do Welcome.
         if self.dialog_focus_pending {
@@ -4755,8 +5583,10 @@ impl Render for WorkspaceView {
             .bg(theme.bg)
             .text_color(theme.text)
             .font_family(FONT_SANS)
+            .key_context(PALETTE_SHELL_CONTEXT)
             .on_action(cx.listener(Self::on_history_back))
-            .on_action(cx.listener(Self::on_history_forward));
+            .on_action(cx.listener(Self::on_history_forward))
+            .on_action(cx.listener(Self::on_open_palette));
         if self.left_open {
             root = root.child(sidebar);
         }
@@ -4830,6 +5660,9 @@ impl Render for WorkspaceView {
             }
             if let Some(menu_overlay) = self.ctx_menu_overlay(window, cx) {
                 wrapper = wrapper.child(menu_overlay);
+            }
+            if let Some(palette) = self.palette_overlay(window, cx) {
+                wrapper = wrapper.child(palette);
             }
             wrapper
         }
@@ -4998,6 +5831,21 @@ impl RootView {
         }
     }
 
+    /// Comando "Voltar à tela inicial" da palette (§2.8): quem troca a
+    /// tela é o RootView (o workspace só pede, via ação que borbulha
+    /// da palette até aqui). O tema corrente acompanha (Alternar tema
+    /// da palette pode tê-lo trocado) e os recentes recarregam.
+    fn on_go_home_action(&mut self, _: &GoHomeAction, window: &mut Window, cx: &mut Context<Self>) {
+        if let ScreenKind::Workspace(workspace) = &self.screen {
+            self.theme = workspace.read(cx).theme.clone();
+        }
+        self.screen = ScreenKind::Welcome;
+        self.recents = load_settings().recent_vaults;
+        let welcome_focus = self.welcome_focus.clone();
+        window.focus(&welcome_focus, cx);
+        cx.notify();
+    }
+
     pub fn bench_first_tab(&mut self, _window: &mut Window, cx: &mut Context<Self>, n: usize) {
         if let ScreenKind::Workspace(ws) = &self.screen {
             let ws = ws.clone();
@@ -5121,7 +5969,10 @@ impl Render for RootView {
         match &self.screen {
             ScreenKind::Workspace(ws) => {
                 let ws = ws.clone();
-                div().size_full().child(div().size_full().child(ws))
+                div()
+                    .size_full()
+                    .on_action(cx.listener(Self::on_go_home_action))
+                    .child(div().size_full().child(ws))
             }
             ScreenKind::Welcome => {
                 let theme = self.theme.clone();
@@ -5955,5 +6806,221 @@ mod tests {
         assert!(!menu.is_dir);
         assert_eq!(menu.items(false).len(), 5);
         assert!(ws.ctx_focus_pending);
+    }
+
+    // ---------- palette de comandos (§2.8, fatia 9) ----------
+    //
+    // Núcleo sem janela sobre vault real: abertura bloqueada por modal,
+    // filtro pelas três abas, escolha e despacho com efeito real
+    // (diálogo de nova nota confirmado cria o arquivo; tema/reindexar
+    // pelo serviço). O gesto físico (Ctrl+P, digitação, clique) é da
+    // sessão manual da QA, como nas fatias anteriores.
+
+    #[test]
+    fn palette_open_filters_and_new_note_dialog_creates_file() {
+        let (mut ws, dir) = seeded_ws("pal-open");
+        assert!(ws.try_open_palette(None));
+        // Palette aberta bloqueia a reabertura (shortcuts_blocked do egui).
+        assert!(!ws.try_open_palette(None));
+        assert!(ws.palette_open);
+
+        // Aba Notas com query: título/rel em lowercase pelo índice.
+        ws.palette.query = "rece".to_string();
+        ws.palette.cursor = 4;
+        let rows = ws.palette_rows();
+        let visible = rows_for_tab(&rows, PaletteTab::Notes);
+        assert_eq!(visible.len(), 1);
+        // O título do índice é o stem do rel (title_from_rel no serviço).
+        assert_eq!(rows[visible[0]].label, "receitas");
+        assert_eq!(
+            rows[visible[0]].action,
+            PaletteAction::Open("receitas.md".to_string())
+        );
+
+        // Aba Ações filtrada: Enter escolhe "Nova nota" e fecha.
+        ws.palette.set_tab(PaletteTab::Commands);
+        ws.palette.query = "nova".to_string();
+        ws.palette.nav.reset();
+        let (action, _) = ws.pick_palette_action().expect("há comando para nova");
+        assert_eq!(action, PaletteAction::Command(PaletteCommand::NewNote));
+        assert!(!ws.palette_open, "escolher fecha a palette");
+        assert!(ws.palette.query.is_empty(), "fechar limpa a query");
+
+        // O despacho abre o diálogo da fatia 6 — e confirmar cria no disco.
+        let outcome = ws.palette_dispatch_core(action);
+        let PaletteOutcome::OpenDialog(dialog) = outcome else {
+            panic!("Nova nota deve abrir diálogo");
+        };
+        assert!(matches!(
+            dialog.kind,
+            crate::dialog::DialogKind::NewNote { .. }
+        ));
+        let mut dialog = dialog;
+        dialog.value = "via palette".to_string();
+        dialog.cursor = dialog.value.len();
+        ws.dialog = Some(dialog);
+        let created = ws.confirm_dialog().unwrap();
+        assert_eq!(created.as_deref(), Some("via palette.md"));
+        assert!(dir.join("via palette.md").is_file());
+    }
+
+    #[test]
+    fn palette_blocked_by_dialog_and_close_clears_state() {
+        let (mut ws, _dir) = seeded_ws("pal-block");
+        ws.dialog = Some(DialogState::new_folder(""));
+        assert!(!ws.try_open_palette(None), "diálogo aberto bloqueia");
+        assert!(!ws.palette_open);
+        ws.dialog = None;
+
+        assert!(ws.try_open_palette(None));
+        ws.palette.query = "bolo".to_string();
+        ws.palette.nav.select(2);
+        let returned = ws.palette_close_state();
+        assert_eq!(returned, None, "sem foco anterior registrado");
+        assert!(!ws.palette_open);
+        assert!(ws.palette.query.is_empty());
+        assert_eq!(ws.palette.nav.selected(), 0);
+    }
+
+    #[test]
+    fn palette_pending_commands_toast_honestly_instead_of_faking_success() {
+        let (mut ws, _dir) = seeded_ws("pal-pending");
+        for (command, label) in [
+            (PaletteCommand::Settings, "Configurações"),
+            (PaletteCommand::ToggleGraph, "Abrir grafo"),
+        ] {
+            let outcome = ws.palette_dispatch_core(PaletteAction::Command(command));
+            assert!(matches!(outcome, PaletteOutcome::Handled), "{label}");
+            let toast = ws.toasts.last().expect("pendente vira toast visível");
+            assert_eq!(toast.kind, ToastKind::Info);
+            assert_eq!(toast.text, format!("{label} — em breve"));
+            assert_eq!(
+                toast.detail.as_deref(),
+                Some("Esta tela ainda não chegou ao editor GPUI")
+            );
+            assert!(ws.dialog.is_none(), "pendente não abre tela nenhuma");
+        }
+    }
+
+    #[test]
+    fn palette_wired_toggles_flip_real_shell_state() {
+        let (mut ws, _dir) = seeded_ws("pal-toggles");
+        // Sem aba aberta, comandos de aba/nota são honestos (toast), não no-op.
+        for command in [
+            PaletteCommand::Save,
+            PaletteCommand::ToggleMode,
+            PaletteCommand::CloseTab,
+            PaletteCommand::NextTab,
+        ] {
+            let outcome = ws.palette_dispatch_core(PaletteAction::Command(command));
+            assert!(matches!(outcome, PaletteOutcome::Handled), "{command:?}");
+            assert_eq!(ws.toasts.last().unwrap().kind, ToastKind::Info);
+        }
+
+        // Sidebar e painel direito alternam o estado real da casca.
+        let left_before = ws.left_open;
+        let outcome =
+            ws.palette_dispatch_core(PaletteAction::Command(PaletteCommand::ToggleSidebar));
+        assert!(matches!(outcome, PaletteOutcome::PersistOnly));
+        assert_eq!(ws.left_open, !left_before);
+        let right_before = ws.panels.open;
+        let outcome = ws.palette_dispatch_core(PaletteAction::Command(PaletteCommand::ToggleRight));
+        assert!(matches!(outcome, PaletteOutcome::PersistOnly));
+        assert_eq!(ws.panels.open, !right_before);
+
+        // Estrutura da nota: abre o Outline; repetir fecha o painel.
+        let outcome =
+            ws.palette_dispatch_core(PaletteAction::Command(PaletteCommand::ToggleOutline));
+        assert!(matches!(outcome, PaletteOutcome::ToggleOutline));
+        assert_eq!(ws.panels.active, PanelKind::Outline);
+        assert!(ws.panels.open);
+        ws.palette_dispatch_core(PaletteAction::Command(PaletteCommand::ToggleOutline));
+        assert!(!ws.panels.open);
+
+        // Tema: inverte os tokens da casca e persiste no Settings.
+        assert!(ws.theme.dark, "semeado em dark");
+        let outcome = ws.palette_dispatch_core(PaletteAction::Command(PaletteCommand::ToggleTheme));
+        assert!(matches!(outcome, PaletteOutcome::ApplyThemeToTabs));
+        assert!(!ws.theme.dark);
+        assert_eq!(
+            ws.service.borrow().settings().theme,
+            ThemeMode::Light,
+            "tema persistido pelo serviço"
+        );
+        ws.palette_dispatch_core(PaletteAction::Command(PaletteCommand::ToggleTheme));
+        assert!(ws.theme.dark);
+        assert_eq!(ws.service.borrow().settings().theme, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn palette_links_come_from_service_connections_without_duplicates() {
+        // Vault próprio com links nos dois sentidos (sem aba: o cache é
+        // montado para o rel explícito, como a casca faz com a nota ativa).
+        let dir = temp_parent("pal-links");
+        std::fs::write(
+            dir.join("receitas.md"),
+            "# Receitas\n\nVeja [[viagem]] e [[fantasma]].\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("viagem.md"), "# Viagem\n\nVolta [[receitas]].\n").unwrap();
+        let settings_path = dir.with_extension("settings-test.json");
+        let service =
+            EditorService::new_with_settings_path(Vault::open(dir.clone()).unwrap(), settings_path);
+        let mut ws = WorkspaceView::from_vault_service(service, Theme::dark(), false, false);
+
+        ws.refresh_palette_caches_for(Some("receitas.md"));
+        let links = ws
+            .palette
+            .links
+            .as_ref()
+            .map(|(_, _, data)| data.clone())
+            .expect("links da nota ativa no cache");
+        assert_eq!(links.outgoing_resolved, vec!["viagem.md".to_string()]);
+        assert_eq!(links.backlinks.len(), 1);
+        assert_eq!(links.backlinks[0].0, "viagem.md");
+
+        // Linhas: saída resolvida entra uma vez; o backlink da mesma nota
+        // não duplica; o link quebrado [[fantasma]] fica fora (como no egui).
+        let rows = build_rows(
+            "",
+            &ws.palette.notes,
+            &[],
+            ws.palette.links.as_ref().map(|(_, _, d)| d),
+        );
+        let visible = rows_for_tab(&rows, PaletteTab::Links);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(rows[visible[0]].label, "viagem");
+        assert_eq!(
+            rows[visible[0]].action,
+            PaletteAction::Open("viagem.md".to_string())
+        );
+        assert!(rows[visible[0]].hint.contains("Link de saída"));
+    }
+
+    #[test]
+    fn palette_reindex_dispatch_rebuilds_the_index() {
+        let (mut ws, _dir) = seeded_ws("pal-reindex");
+        let before = ws.service.borrow().index_state().revision;
+        let outcome = ws.palette_dispatch_core(PaletteAction::Command(PaletteCommand::Reindex));
+        assert!(matches!(outcome, PaletteOutcome::Handled));
+        assert_eq!(ws.toasts.last().unwrap().text, "Reindexando o vault");
+        let state = ws.service.borrow_mut().wait_index();
+        assert!(state.is_ready());
+        assert!(
+            state.revision > before,
+            "reconstruir bumpa a revisão ({} -> {})",
+            before,
+            state.revision
+        );
+    }
+
+    #[test]
+    fn palette_initial_dev_open_keeps_tab_and_query() {
+        let (mut ws, _dir) = seeded_ws("pal-initial");
+        ws.set_initial_palette(PaletteTab::Links, "via");
+        assert!(ws.palette_open);
+        assert_eq!(ws.palette.tab, PaletteTab::Links);
+        assert_eq!(ws.palette.query, "via");
+        assert!(ws.palette_focus_pending);
     }
 }

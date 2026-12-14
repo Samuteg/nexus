@@ -3,7 +3,7 @@
 //! F2: spike do editor. F3: casca P0 mínima (Welcome + workspace com
 //! sidebar/abas/estado, modo leitura).
 //!
-//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=search|tags|outline|connections|favorites|today|tasks] [--search=<query>] [--tasks-done] [--tasks-project=<nome>] [--tasks-priority=<all|high|medium|low|none>]`
+//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=search|tags|outline|connections|favorites|today|tasks] [--search=<query>] [--tasks-done] [--tasks-project=<nome>] [--tasks-priority=<all|high|medium|low|none>] [--palette=<notes|actions|links>] [--palette-query=<texto>]`
 //! - Sem caminho, abre o Welcome (ou a demo, com `--bench`).
 //! - Caminho para pasta abre o vault; para arquivo `.md`, o vault da pasta
 //!   pai com a nota aberta em aba (igual ao `nexus <vault>` do egui).
@@ -83,6 +83,8 @@ struct Cli {
     tasks_priority_seed: Option<String>,
     drag_demo: bool,
     find_demo: bool,
+    palette_tab: Option<palette::PaletteTab>,
+    palette_query: Option<String>,
 }
 
 fn parse_cli() -> Cli {
@@ -103,6 +105,8 @@ fn parse_cli() -> Cli {
     let mut tasks_priority_seed: Option<String> = None;
     let mut drag_demo = false;
     let mut find_demo = false;
+    let mut palette_tab: Option<palette::PaletteTab> = None;
+    let mut palette_query: Option<String> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -141,6 +145,11 @@ fn parse_cli() -> Cli {
             // Dev/smoke (fatia 8): barra de find aberta sobre a nota demo
             // dos painéis para a captura --shot (query "Bolo" → "Torta").
             find_demo = true;
+        } else if let Some(v) = arg.strip_prefix("--palette=") {
+            // Dev/smoke (fatia 9): palette aberta na aba pedida para --shot.
+            palette_tab = palette::PaletteTab::from_name(v);
+        } else if let Some(v) = arg.strip_prefix("--palette-query=") {
+            palette_query = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--dialog=") {
             // Dev/smoke (F4 fatia 6): abre um diálogo sobre o vault demo
             // para captura --shot (new-note|new-folder|rename|trash|move).
@@ -184,6 +193,8 @@ fn parse_cli() -> Cli {
         tasks_priority_seed,
         drag_demo,
         find_demo,
+        palette_tab,
+        palette_query,
     }
 }
 
@@ -214,8 +225,16 @@ fn main() {
                 None
             }
         },
-        None if args.bench || args.demo_widgets || args.panels || args.find_demo => {
-            let file = if (args.panels || args.find_demo) && !args.bench && !args.demo_widgets {
+        None if args.bench
+            || args.demo_widgets
+            || args.panels
+            || args.find_demo
+            || args.palette_tab.is_some() =>
+        {
+            let file = if (args.panels || args.find_demo || args.palette_tab.is_some())
+                && !args.bench
+                && !args.demo_widgets
+            {
                 shell::panels_demo_vault_dir().join("receitas.md")
             } else {
                 shell::demo_vault_dir().join("demonstracao.md")
@@ -238,7 +257,7 @@ fn main() {
             if args.demo_widgets {
                 ws_view.set_demo_widgets(true);
             }
-            if args.panels || args.find_demo {
+            if args.panels || args.find_demo || args.palette_tab.is_some() {
                 ws_view.set_panels_enabled(true);
                 ws_view.set_panel_shot_focus(true);
                 // Semente dev das capturas (favorito/recentes locais).
@@ -288,6 +307,9 @@ fn main() {
             if args.find_demo {
                 ws_view.set_initial_find("Bolo", "Torta");
             }
+            if let Some(tab) = args.palette_tab {
+                ws_view.set_initial_palette(tab, args.palette_query.as_deref().unwrap_or(""));
+            }
             let title = ws_view.vault_name().to_string();
             (Some(ws_view), pending, title)
         }
@@ -306,6 +328,7 @@ fn main() {
         let mut bindings: Vec<KeyBinding> = editor::key_bindings();
         bindings.extend(list_nav::key_bindings());
         bindings.extend(shell::history_key_bindings());
+        bindings.extend(shell::palette_key_bindings());
         bindings.push(KeyBinding::new("ctrl-q", QuitBinding, None));
         cx.bind_keys(bindings);
         cx.on_action(|_: &QuitBinding, cx: &mut App| cx.quit());
