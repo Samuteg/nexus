@@ -361,6 +361,14 @@ impl EditorView {
         self.text.split_whitespace().count()
     }
 
+    /// Troca os tokens visuais (comando "Alternar tema" da palette, fatia 9):
+    /// as cores são relidas a cada prepaint de `self.theme`, então basta
+    /// guardar e redesenhar — layout/buffers não dependem da paleta.
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
+
     pub fn set_read_mode(&mut self, read: bool, cx: &mut Context<Self>) {
         self.read_mode = read;
         if read {
@@ -1295,7 +1303,7 @@ impl EditorView {
     /// base salva; conflito/IO viram `SaveState::Error` e a mensagem volta
     /// para quem chamou (painel de Tarefas mostra na tela). Devolve a
     /// mensagem honesta em caso de falha.
-    fn save_now(&mut self) -> Result<(), String> {
+    pub(crate) fn save_now(&mut self) -> Result<(), String> {
         self.save_state = SaveState::Saving;
         let result = self
             .service
