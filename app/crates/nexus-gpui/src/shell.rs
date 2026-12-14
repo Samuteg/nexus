@@ -4962,7 +4962,7 @@ impl WorkspaceView {
     ) -> gpui::Div {
         let mut col = col.child(widgets::section_label("Tags", theme)).child(
             div()
-                .text_size(tsz(&theme, 14.0))
+                .text_size(tsz(theme, 14.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.strong)
                 .child("Tags do vault"),
@@ -5009,7 +5009,7 @@ impl WorkspaceView {
     ) -> gpui::Div {
         let mut col = col.child(widgets::section_label("Estrutura", theme)).child(
             div()
-                .text_size(tsz(&theme, 14.0))
+                .text_size(tsz(theme, 14.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.strong)
                 .child("Títulos da nota"),
@@ -5063,7 +5063,7 @@ impl WorkspaceView {
     ) -> gpui::Div {
         let mut col = col.child(widgets::section_label("Conexões", theme)).child(
             div()
-                .text_size(tsz(&theme, 14.0))
+                .text_size(tsz(theme, 14.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.strong)
                 .child("Conexões da nota"),
@@ -5136,7 +5136,7 @@ impl WorkspaceView {
     ) -> gpui::Div {
         let mut col = col.child(widgets::section_label("Favoritos", theme)).child(
             div()
-                .text_size(tsz(&theme, 14.0))
+                .text_size(tsz(theme, 14.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.strong)
                 .child("Notas favoritas"),
@@ -5188,7 +5188,7 @@ impl WorkspaceView {
     ) -> gpui::Div {
         let mut col = col.child(widgets::section_label("Hoje", theme)).child(
             div()
-                .text_size(tsz(&theme, 14.0))
+                .text_size(tsz(theme, 14.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.strong)
                 .child(self.panels.today_key.clone()),
@@ -5206,7 +5206,7 @@ impl WorkspaceView {
         if self.panels.recents.is_empty() {
             col = col.child(
                 div()
-                    .text_size(tsz(&theme, 12.0))
+                    .text_size(tsz(theme, 12.0))
                     .text_color(theme.muted)
                     .child("As notas abertas aparecem aqui."),
             );
@@ -5235,7 +5235,7 @@ impl WorkspaceView {
         if self.panels.today_tasks.is_empty() {
             col = col.child(
                 div()
-                    .text_size(tsz(&theme, 12.0))
+                    .text_size(tsz(theme, 12.0))
                     .text_color(theme.muted)
                     .child("Nenhuma tarefa aberta com prazo para hoje."),
             );
@@ -5272,7 +5272,7 @@ impl WorkspaceView {
     fn task_filter_controls(&mut self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let mini_label = |text: &str| {
             div()
-                .text_size(tsz(&theme, 11.0))
+                .text_size(tsz(theme, 11.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.muted)
                 .child(text.to_string())
@@ -5413,7 +5413,7 @@ impl WorkspaceView {
         col = col.child(self.task_filter_controls(theme, cx));
         col = col.child(
             div()
-                .text_size(tsz(&theme, 11.0))
+                .text_size(tsz(theme, 11.0))
                 .text_color(theme.faint)
                 .child(format!(
                     "{} de {} concluídas",
@@ -5427,7 +5427,7 @@ impl WorkspaceView {
                 .unwrap_or(TASKS_EMPTY_FILTER);
             return col.child(
                 div()
-                    .text_size(tsz(&theme, 12.0))
+                    .text_size(tsz(theme, 12.0))
                     .text_color(theme.muted)
                     .child(message),
             );
