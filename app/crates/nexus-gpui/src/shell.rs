@@ -3,7 +3,7 @@
 //! filha por aba; o serviço é compartilhado (`Rc<RefCell<EditorService>>`)
 //! entre as abas — um dono só do vault.
 
-use crate::dialog::{DialogState, DialogSubmit};
+use crate::dialog::{parent_dir, DialogState, DialogSubmit};
 use crate::editor::EditorView;
 use crate::graph_layout::{
     folder_list, is_dimmed, label_lines, neighbors_of, node_at, node_radius_screen, short_title,
@@ -21,8 +21,9 @@ use crate::palette::{
 };
 use crate::panels::{
     one_line_truncate, tag_count_label, task_is_overdue, task_secondary, truncate_heading,
-    PanelKind, PanelStatus, PanelsState, TASKS_EMPTY_ALL, TASKS_EMPTY_FILTER,
+    ConnAction, PanelKind, PanelStatus, PanelsState, TASKS_EMPTY_ALL, TASKS_EMPTY_FILTER,
 };
+use crate::properties::PropField;
 use crate::settings::{FolderField, SettingsTab, SettingsUiState};
 use crate::theme::{tsz, Theme, ACCENTS, FONT_SANS};
 use crate::tree_drag::{
@@ -90,9 +91,11 @@ pub fn panels_demo_vault_dir() -> PathBuf {
     // Fatia 7: as notas demo ganham tarefas com prioridade/prazo/projeto e
     // concluídas para as capturas do painel de Tarefas terem dado real.
     let today = nexus_storage::vault::today_key();
+    // Fatia 12: frontmatter editável + link quebrado para as capturas do
+    // painel de Conexões completo e do diálogo Link.
     let _ = std::fs::write(
         dir.join("receitas.md"),
-        "# Receitas\n\nBolo de cenoura com cobertura.\n\n#cozinha #doce\n\n## Ingredientes\n\n- [ ] comprar cenoura !p2 #projeto/Casa\n- [ ] pagar boleto vencido !p1 @2020-01-01 #projeto/Casa\n- [x] pré-aquecer o forno\n\nVeja [[viagem]].\n",
+        "---\nstatus: ativa\nprojeto: Casa\n---\n# Receitas\n\nBolo de cenoura com cobertura.\n\n#cozinha #doce\n\n## Ingredientes\n\n- [ ] comprar cenoura !p2 #projeto/Casa\n- [ ] pagar boleto vencido !p1 @2020-01-01 #projeto/Casa\n- [x] pré-aquecer o forno\n\nVeja [[viagem]] e [[rascunho]].\n",
     );
     let _ = std::fs::write(
         dir.join("viagem.md"),
@@ -1733,6 +1736,8 @@ impl WorkspaceView {
             "rename" => DialogState::rename("receitas.md", false),
             "trash" => DialogState::trash("receitas.md", false),
             "move" => DialogState::move_("receitas.md", false, dirs),
+            // Fatia 12: diálogo Link sobre link quebrado real da demo.
+            "link" => DialogState::link("rascunho", "receitas.md"),
             _ => return,
         };
         self.dialog = Some(dialog);
@@ -1748,6 +1753,16 @@ impl WorkspaceView {
         self.service
             .borrow_mut()
             .create_note(parent, name, template)
+            .map_err(|err| service_error_message(&err))
+    }
+
+    /// Cria a nota de um link quebrado pelo serviço (§3.3
+    /// `create_link_note`): a nota nasce ao lado da origem e a colisão de
+    /// nome é do serviço. Erro tipado vira a mensagem honesta da tela.
+    pub fn service_create_link_note(&mut self, target: &str, from: &str) -> Result<String, String> {
+        self.service
+            .borrow_mut()
+            .create_link_note(target, from)
             .map_err(|err| service_error_message(&err))
     }
 
@@ -1807,6 +1822,21 @@ impl WorkspaceView {
                 self.refresh_tree();
                 self.push_toast(ToastKind::Success, "Item movido", Some(new_rel));
                 Ok(None)
+            }
+            // Link quebrado (fatia 12): cria ao lado da origem pelo serviço
+            // e devolve o rel — o `submit_dialog` abre a nota criada, como
+            // na criação comum. Conexões/grafo se atualizam pelos eventos
+            // do serviço (`VaultChanged` + revisão do índice).
+            DialogSubmit::CreateLink { target, from } => {
+                let rel = self.service_create_link_note(target, from)?;
+                let parent = parent_dir(from);
+                if !parent.is_empty() {
+                    self.collapsed.remove(&parent);
+                }
+                self.refresh_tree();
+                self.panels.invalidate();
+                self.push_toast(ToastKind::Success, "Nota criada", Some(rel.clone()));
+                Ok(Some(rel))
             }
         }
     }
@@ -4492,6 +4522,146 @@ impl WorkspaceView {
         self.panels.is_favorite(rel)
     }
 
+    // ---------- Propriedades + Criar link (fatia 12, §2.9/§3.4)
+    //
+    // A edição é do frontend sobre o texto vivo da aba: o plano puro
+    // (`properties.rs`, helpers do core) vira UMA edição do funil do editor
+    // (`apply_property_text`: um undo por gesto + `save_now`). Nada de
+    // escrita direta em arquivo nem de `edit_property` no serviço.
+
+    /// Texto vivo da aba ativa, para a seção Propriedades reler o
+    /// frontmatter do estado atual (inclusive edições não salvas).
+    fn active_tab_text(&self, cx: &mut Context<Self>) -> Option<String> {
+        let tab = self.tabs.get(self.active?)?;
+        Some(tab.view.read(cx).working_text().to_string())
+    }
+
+    /// Aplica o texto planejado na aba ativa pelo funil do editor.
+    /// `false` quando a aba sumiu ou o save do editor falhou (a
+    /// mensagem honesta fica no painel + toast, como nas tarefas).
+    fn apply_property_text(&mut self, new_text: &str, cx: &mut Context<Self>) -> bool {
+        let Some(i) = self.active else { return false };
+        let Some(tab) = self.tabs.get(i) else {
+            return false;
+        };
+        let view = tab.view.clone();
+        match view.update(cx, |view, cx| view.apply_property_text(new_text, cx)) {
+            Ok(()) => {
+                self.panels.props.error = None;
+                self.panels.message.clear();
+                self.panels.invalidate();
+                true
+            }
+            Err(message) => {
+                self.panels.message = message.clone();
+                self.push_toast(
+                    ToastKind::Error,
+                    "Não consegui salvar a propriedade",
+                    Some(message),
+                );
+                false
+            }
+        }
+    }
+
+    /// Confirmar a edição da propriedade em curso (Enter/check do painel):
+    /// plano válido aplica e encerra; inválido fica em aberto com o erro
+    /// no campo e NENHUMA edição — a regra do egui.
+    fn commit_prop_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.panels.props.editing_key.clone() else {
+            return;
+        };
+        let draft = self.panels.props.draft.clone();
+        let Some(text) = self.active_tab_text(cx) else {
+            return;
+        };
+        match crate::properties::plan_edit_property(&text, &key, &draft) {
+            Ok(new_text) => {
+                if self.apply_property_text(&new_text, cx) {
+                    self.panels.props.finish_edit();
+                }
+            }
+            Err(err) => {
+                self.panels.props.error = Some(err.message().to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Adicionar a propriedade dos campos novos (botão +/Enter do egui):
+    /// chave inválida, valor multilinha ou duplicata = erro no campo,
+    /// campos preservados e nenhuma edição aplicada.
+    fn add_prop(&mut self, cx: &mut Context<Self>) {
+        let key = self.panels.props.new_key.clone();
+        let value = self.panels.props.new_value.clone();
+        let Some(text) = self.active_tab_text(cx) else {
+            return;
+        };
+        match crate::properties::plan_add_property(&text, &key, &value) {
+            Ok(new_text) => {
+                if self.apply_property_text(&new_text, cx) {
+                    self.panels.props.finish_add();
+                }
+            }
+            Err(err) => {
+                self.panels.props.error = Some(err.message().to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Remover uma propriedade (lixeira da linha): um gesto do funil.
+    fn remove_prop(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(text) = self.active_tab_text(cx) else {
+            return;
+        };
+        let new_text = crate::properties::plan_remove_property(&text, key);
+        if self.apply_property_text(&new_text, cx)
+            && self.panels.props.editing_key.as_deref() == Some(key)
+        {
+            self.panels.props.finish_edit();
+        }
+        cx.notify();
+    }
+
+    /// Backlink clicado: abre a nota de origem e salta para a linha do
+    /// `[[link]]` que aponta para a aba ativa (localizado no texto já
+    /// aberto — o contrato §3.2 traz o contexto, não a linha). Sem link
+    /// localizável, abre no topo, sem fingir salto.
+    fn open_backlink_at(
+        &mut self,
+        rel: &str,
+        target_rel: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_rel(rel, window, cx);
+        let line = self
+            .active_tab_text(cx)
+            .and_then(|text| crate::properties::find_link_line(&text, target_rel));
+        if let Some(line) = line {
+            self.jump_to_line(line, window, cx);
+        }
+    }
+
+    /// "Abrir no Graph →" do painel: abre o grafo já em foco local na nota
+    /// ativa (seleção + `local_focus` do estado do grafo, fatia 11); se já
+    /// estiver aberto, só recentra o foco, sem alternar fechando.
+    fn open_graph_at(&mut self, rel: &str, window: &mut Window, cx: &mut Context<Self>) {
+        {
+            let mut graph = self.graph.borrow_mut();
+            graph.selected = Some(rel.to_string());
+            graph.filters.local_focus = true;
+        }
+        if self.graph_open {
+            self.refresh_graph_cache();
+            self.graph_focus_pending = true;
+            cx.notify();
+        } else {
+            self.toggle_graph(window, cx);
+        }
+    }
+
     /// Garante o favorito (semente dev das capturas `--panels`, sem
     /// duplicar se já estiver favoritado).
     pub fn ensure_favorite(&mut self, rel: &str) {
@@ -4608,13 +4778,20 @@ impl WorkspaceView {
             }
             PanelKind::Connections => {
                 if let Some(row) = self.panels.selected_conn_row().cloned() {
-                    match row.open_rel {
-                        Some(rel) => self.open_rel(&rel, window, cx),
+                    match row.action {
+                        Some(ConnAction::Open(rel)) => self.open_rel(&rel, window, cx),
+                        Some(ConnAction::OpenBacklink { rel, target }) => {
+                            self.open_backlink_at(&rel, &target, window, cx);
+                        }
+                        // Enter no quebrado abre o diálogo Link (campo com
+                        // o alvo sugerido) — nada é criado sem confirmar.
+                        Some(ConnAction::CreateLink { target, from }) => {
+                            self.open_dialog(DialogState::link(&target, &from), cx);
+                        }
                         None => {
-                            self.panels.message = format!(
-                                "\"{}\" é um link quebrado — criar a nota chega com os diálogos (§2.11).",
-                                row.label
-                            );
+                            if let Some(rel) = row.open_rel {
+                                self.open_rel(&rel, window, cx);
+                            }
                         }
                     }
                 }
@@ -4652,6 +4829,49 @@ impl WorkspaceView {
     /// Na busca, o campo divide o teclado (setas navegam, o resto digita).
     fn on_panel_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        // Fatia 12: com um campo de Propriedades ativo, o teclado digita
+        // nele (Enter confirma, Tab comita/avança, Esc cancela a edição —
+        // o painel continua aberto; um segundo Esc o fecha pelo caminho
+        // normal abaixo).
+        if self.panels.active == PanelKind::Connections {
+            if let Some(field) = self.panels.props.active_field {
+                match ks.key.as_str() {
+                    "escape" => {
+                        if self.panels.props.editing_key.is_some() {
+                            self.panels.props.cancel_edit();
+                        } else {
+                            self.panels.props.active_field = None;
+                            self.panels.props.error = None;
+                        }
+                    }
+                    "enter" => match field {
+                        PropField::EditValue => self.commit_prop_edit(cx),
+                        PropField::NewKey => self.panels.props.focus_field(PropField::NewValue),
+                        PropField::NewValue => self.add_prop(cx),
+                    },
+                    "tab" => match field {
+                        // Perder o foco comita a edição, como no egui; com
+                        // erro, a edição continua aberta no mesmo campo.
+                        PropField::EditValue => self.commit_prop_edit(cx),
+                        PropField::NewKey if !ks.modifiers.shift => {
+                            self.panels.props.focus_field(PropField::NewValue)
+                        }
+                        PropField::NewValue if ks.modifiers.shift => {
+                            self.panels.props.focus_field(PropField::NewKey)
+                        }
+                        PropField::NewValue => self.panels.props.focus_field(PropField::NewKey),
+                        PropField::NewKey => self.panels.props.focus_field(PropField::NewValue),
+                    },
+                    _ => {
+                        let (text, cursor) = self.panels.props.field_mut(field);
+                        apply_text_key(text, cursor, ev);
+                        self.panels.props.error = None;
+                    }
+                }
+                cx.notify();
+                return;
+            }
+        }
         match ks.key.as_ref() {
             "up" => {
                 self.panels.handle_nav_key(ListNavKey::Up);
@@ -5416,13 +5636,28 @@ impl WorkspaceView {
         active_rel: &Option<String>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = col.child(widgets::section_label("Conexões", theme)).child(
+        let mut col = col.child(widgets::section_label("Conexões", theme));
+        let mut title_row = div().flex().items_center().gap(px(8.0)).child(
             div()
                 .text_size(tsz(theme, 14.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.strong)
                 .child("Conexões da nota"),
         );
+        if self.panels.conn_badge > 0 {
+            title_row = title_row.child(
+                div()
+                    .rounded(px(8.0))
+                    .bg(theme.accent_soft)
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .text_size(tsz(theme, 11.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.accent_text)
+                    .child(self.panels.conn_badge.to_string()),
+            );
+        }
+        col = col.child(title_row);
         if !self.panels.has_active() {
             return col.child(widgets::empty_state(
                 Icon::Network,
@@ -5431,53 +5666,406 @@ impl WorkspaceView {
                 theme,
             ));
         }
-        if self.panels.connections_status() == PanelStatus::Empty {
-            return col.child(widgets::empty_state(
+
+        // ------------------------------------------------ Propriedades
+        // Frontmatter editável do texto vivo da aba (fatia 12, §2.9/§3.4).
+        col = self.properties_section(col, theme, cx);
+
+        // ------------------------------------- Tags/contagens do índice
+        if let Some(meta) = self.panels.active_meta.clone() {
+            if !meta.tags.is_empty() {
+                let mut chips = div().flex().flex_wrap().gap(px(6.0));
+                for tag in &meta.tags {
+                    chips = chips.child(div().flex_shrink_0().child(widgets::tag_chip(tag, theme)));
+                }
+                col = col
+                    .child(widgets::section_label("Tags", theme))
+                    .child(chips);
+            }
+            if meta.words > 0 {
+                col = col.child(
+                    div()
+                        .text_size(tsz(theme, 11.0))
+                        .text_color(theme.faint)
+                        .child(format!(
+                            "{} palavras · {} caracteres",
+                            meta.words, meta.chars
+                        )),
+                );
+            }
+        }
+        col = col.child(widgets::divider(theme));
+
+        // --------------------------------------------------- Conexões
+        let rows = self.panels.conn_rows.clone();
+        if rows.is_empty() {
+            col = col.child(widgets::empty_state(
                 Icon::Network,
-                "Sem conexões",
-                "Links de entrada e saída aparecem aqui.",
+                "Sem conexões encontradas",
+                "Use [[links]] entre notas para construir o grafo aqui.",
                 theme,
             ));
-        }
-        let rows = self.panels.conn_rows.clone();
-        let selected = self.panels.conn_nav.selected();
-        let mut prev_section: Option<&'static str> = None;
-        for (i, row) in rows.iter().enumerate() {
-            if prev_section != Some(row.section) {
-                col = col.child(widgets::section_label(row.section, theme));
-                prev_section = Some(row.section);
-            }
-            let open_rel = row.open_rel.clone();
-            let label = row.label.clone();
-            col = col.child(widgets::list_row_dyn(
-                ElementId::Name(format!("panel-conn-{i}").into()),
-                &row.label,
-                row.subtitle.as_deref(),
-                row.open_rel.is_some()
+        } else {
+            let selected = self.panels.conn_nav.selected();
+            let mut prev_section: Option<&'static str> = None;
+            for (i, row) in rows.iter().enumerate() {
+                if prev_section != Some(row.section) {
+                    col = col.child(widgets::section_label(row.section, theme));
+                    prev_section = Some(row.section);
+                }
+                let focused = panel_focused && i == selected;
+                let is_active_row = row.open_rel.is_some()
                     && active_rel
                         .as_deref()
-                        .is_some_and(|active| row.open_rel.as_deref() == Some(active)),
-                panel_focused && i == selected,
-                0.0,
-                theme,
-                cx.listener(move |this, _ev, window, cx| {
-                    this.panels.conn_nav.select(i);
-                    match &open_rel {
-                        Some(rel) => {
-                            let rel = rel.clone();
-                            this.open_rel(&rel, window, cx);
-                        }
-                        None => {
-                            this.panels.message = format!(
-                                "\"{label}\" é um link quebrado — criar a nota chega com os diálogos (§2.11)."
-                            );
-                            cx.notify();
-                        }
+                        .is_some_and(|active| row.open_rel.as_deref() == Some(active));
+                match &row.action {
+                    // Link quebrado: a linha e o + abrem o diálogo Link
+                    // (campo com o alvo sugerido) — nada é criado sem
+                    // confirmar; o erro do serviço fica no diálogo.
+                    Some(ConnAction::CreateLink { target, from }) => {
+                        let target_open = target.clone();
+                        let from_open = from.clone();
+                        let target_plus = target.clone();
+                        let from_plus = from.clone();
+                        col = col.child(widgets::list_row_trailing_dyn(
+                            ElementId::Name(format!("panel-conn-{i}").into()),
+                            &row.label,
+                            row.subtitle.as_deref(),
+                            false,
+                            focused,
+                            Icon::Plus,
+                            theme.accent,
+                            theme,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                this.panels.conn_nav.select(i);
+                                this.open_dialog(DialogState::link(&target_open, &from_open), cx);
+                            }),
+                            cx.listener(move |this, _ev, _window, cx| {
+                                this.panels.conn_nav.select(i);
+                                this.open_dialog(DialogState::link(&target_plus, &from_plus), cx);
+                            }),
+                        ));
                     }
-                }),
-            ));
+                    action => {
+                        let action = action.clone();
+                        col = col.child(widgets::list_row_dyn(
+                            ElementId::Name(format!("panel-conn-{i}").into()),
+                            &row.label,
+                            row.subtitle.as_deref(),
+                            is_active_row,
+                            focused,
+                            0.0,
+                            theme,
+                            cx.listener(move |this, _ev, window, cx| {
+                                this.panels.conn_nav.select(i);
+                                match &action {
+                                    Some(ConnAction::OpenBacklink { rel, target }) => {
+                                        let rel = rel.clone();
+                                        let target = target.clone();
+                                        this.open_backlink_at(&rel, &target, window, cx);
+                                    }
+                                    Some(ConnAction::Open(rel)) => {
+                                        let rel = rel.clone();
+                                        this.open_rel(&rel, window, cx);
+                                    }
+                                    _ => {}
+                                }
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------ Abrir no Graph →
+        if let Some(active_rel) = active_rel.clone() {
+            col = col.child(
+                div()
+                    .w_full()
+                    .rounded(px(10.0))
+                    .bg(theme.accent_soft)
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(tsz(theme, 13.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.strong)
+                            .child("Explore as conexões"),
+                    )
+                    .child(
+                        div()
+                            .text_size(tsz(theme, 12.0))
+                            .text_color(theme.muted)
+                            .child("Veja como esta nota se liga ao resto do Vault no Grafo."),
+                    )
+                    .child(
+                        div()
+                            .id("panel-open-graph")
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(tsz(theme, 12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.accent_text)
+                            .child("Abrir no Graph →")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    this.open_graph_at(&active_rel, window, cx);
+                                }),
+                            ),
+                    ),
+            );
         }
         col
+    }
+
+    /// Seção Propriedades (fatia 12): chave/valor do frontmatter lidos do
+    /// texto vivo a cada render; editar/adicionar/remover são gestos do
+    /// funil único (um undo por gesto). Validação inválida = erro no
+    /// campo, draft preservado e nenhuma edição aplicada.
+    fn properties_section(
+        &mut self,
+        mut col: gpui::Div,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        col = col.child(widgets::section_label("Propriedades", theme));
+        let text = self.active_tab_text(cx).unwrap_or_default();
+        let props = crate::properties::properties_of(&text);
+        let editing_key = self.panels.props.editing_key.clone();
+        if props.is_empty() && editing_key.is_none() {
+            col = col.child(
+                div()
+                    .text_size(tsz(theme, 12.0))
+                    .text_color(theme.faint)
+                    .child("Nenhuma propriedade ainda"),
+            );
+        }
+        for (key, value) in &props {
+            if editing_key.as_deref() == Some(key.as_str()) {
+                let active = self.panels.props.active_field == Some(PropField::EditValue);
+                let draft = self.panels.props.draft.clone();
+                let cursor = self.panels.props.draft_cursor;
+                let row = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(Self::prop_field(
+                        ElementId::Name(format!("prop-edit-{key}").into()),
+                        &draft,
+                        cursor,
+                        "valor",
+                        active,
+                        None,
+                        theme,
+                        cx.listener(|this, _ev, window, cx| {
+                            this.panels.props.focus_field(PropField::EditValue);
+                            this.focus_panel(window, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(Self::prop_icon_button(
+                        ElementId::Name(format!("prop-check-{key}").into()),
+                        Icon::Check,
+                        theme.accent,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.commit_prop_edit(cx);
+                        }),
+                    ))
+                    .child(Self::prop_icon_button(
+                        ElementId::Name(format!("prop-cancel-{key}").into()),
+                        Icon::Close,
+                        theme.muted,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.panels.props.cancel_edit();
+                            cx.notify();
+                        }),
+                    ));
+                col = col.child(row);
+            } else {
+                let key_edit = key.clone();
+                let value_edit = value.clone();
+                let key_remove = key.clone();
+                let row = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(tsz(theme, 12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.strong)
+                            .child(key.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .text_size(tsz(theme, 12.0))
+                            .text_color(theme.muted)
+                            .child(value.clone()),
+                    )
+                    .child(Self::prop_icon_button(
+                        ElementId::Name(format!("prop-pencil-{key}").into()),
+                        Icon::Pencil,
+                        theme.muted,
+                        theme,
+                        cx.listener(move |this, _ev, window, cx| {
+                            this.panels.props.begin_edit(&key_edit, &value_edit);
+                            this.focus_panel(window, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(Self::prop_icon_button(
+                        ElementId::Name(format!("prop-remove-{key}").into()),
+                        Icon::Trash,
+                        theme.muted,
+                        theme,
+                        cx.listener(move |this, _ev, _window, cx| {
+                            this.remove_prop(&key_remove, cx);
+                        }),
+                    ));
+                col = col.child(row);
+            }
+        }
+
+        // Nova propriedade: chave + valor + botão de adição.
+        let key_active = self.panels.props.active_field == Some(PropField::NewKey);
+        let value_active = self.panels.props.active_field == Some(PropField::NewValue);
+        let new_key = self.panels.props.new_key.clone();
+        let new_key_cursor = self.panels.props.new_key_cursor;
+        let new_value = self.panels.props.new_value.clone();
+        let new_value_cursor = self.panels.props.new_value_cursor;
+        let new_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(Self::prop_field(
+                ElementId::Name("prop-new-key".into()),
+                &new_key,
+                new_key_cursor,
+                "nova chave",
+                key_active,
+                Some(84.0),
+                theme,
+                cx.listener(|this, _ev, window, cx| {
+                    this.panels.props.focus_field(PropField::NewKey);
+                    this.focus_panel(window, cx);
+                    cx.notify();
+                }),
+            ))
+            .child(Self::prop_field(
+                ElementId::Name("prop-new-value".into()),
+                &new_value,
+                new_value_cursor,
+                "valor",
+                value_active,
+                None,
+                theme,
+                cx.listener(|this, _ev, window, cx| {
+                    this.panels.props.focus_field(PropField::NewValue);
+                    this.focus_panel(window, cx);
+                    cx.notify();
+                }),
+            ))
+            .child(Self::prop_icon_button(
+                ElementId::Name("prop-add".into()),
+                Icon::Plus,
+                theme.accent,
+                theme,
+                cx.listener(|this, _ev, _window, cx| {
+                    this.add_prop(cx);
+                }),
+            ));
+        col = col.child(new_row);
+        if let Some(err) = self.panels.props.error.clone() {
+            col = col.child(
+                div()
+                    .text_size(tsz(theme, 11.0))
+                    .text_color(theme.danger)
+                    .child(err),
+            );
+        }
+        col
+    }
+
+    /// Campo de texto de uma linha da seção Propriedades (mesmo desenho
+    /// do campo de busca/settings: texto + cursor `▍` quando ativo).
+    #[allow(clippy::too_many_arguments)]
+    fn prop_field(
+        id: gpui::ElementId,
+        value: &str,
+        cursor: usize,
+        hint: &str,
+        active: bool,
+        width_px: Option<f32>,
+        theme: &Theme,
+        on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> impl gpui::IntoElement {
+        let mut cur = cursor.min(value.len());
+        while cur > 0 && !value.is_char_boundary(cur) {
+            cur -= 1;
+        }
+        let shown = if active {
+            format!("{}▍{}", &value[..cur], &value[cur..])
+        } else {
+            value.to_string()
+        };
+        let mut field = div()
+            .id(id)
+            .h(px(28.0))
+            .flex()
+            .items_center()
+            .px(px(8.0))
+            .rounded(px(8.0))
+            .bg(theme.bg)
+            .border_1()
+            .border_color(if active { theme.accent } else { theme.border })
+            .text_size(tsz(theme, 12.0))
+            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                on_click(ev, window, cx)
+            });
+        field = match width_px {
+            Some(w) => field.w(px(w)).flex_shrink_0(),
+            None => field.flex_1(),
+        };
+        field.child(if shown.is_empty() {
+            div().text_color(theme.faint).child(hint.to_string())
+        } else {
+            div().child(shown)
+        })
+    }
+
+    /// Botão só-ícone com id dinâmico (chaves de propriedade vêm do texto).
+    fn prop_icon_button(
+        id: gpui::ElementId,
+        icon: Icon,
+        color: Hsla,
+        theme: &Theme,
+        on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> impl gpui::IntoElement {
+        div()
+            .id(id)
+            .size(px(21.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|s| s.bg(theme.hover))
+            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                on_click(ev, window, cx)
+            })
+            .child(icon.element(11.0, color))
     }
 
     /// Favoritos (§2.4): lista persistida do workspace; estrela desfavorita.
@@ -8957,6 +9545,39 @@ mod tests {
             std::fs::read_dir(dir.join("pasta")).unwrap().count(),
             before
         );
+    }
+
+    #[test]
+    fn dialog_link_creates_beside_source_and_returns_rel_to_open() {
+        // Fatia 12: confirmar o diálogo Link cria a nota ao lado da fonte
+        // pelo serviço (§3.3) e devolve o rel — o submit abre nela.
+        let (mut ws, dir) = seeded_ws("dlg-link");
+        ws.dialog = Some(DialogState::link("destino", "pasta/nota.md"));
+        // Abrir não cria nada.
+        assert!(!dir.join("pasta/destino.md").exists());
+        let created = ws.confirm_dialog().unwrap();
+        assert_eq!(created.as_deref(), Some("pasta/destino.md"));
+        assert!(dir.join("pasta/destino.md").is_file());
+        assert!(ws.dialog.is_none());
+        assert!(ws_file_rels(&ws).iter().any(|r| r == "pasta/destino.md"));
+        // A nota nova é enxergada pelo índice logo ao criar (o serviço
+        // ressincroniza e emite VaultChanged) — conexões/grafo a veem.
+        assert!(ws.service.borrow().note_meta("pasta/destino.md").is_some());
+    }
+
+    #[test]
+    fn dialog_link_service_error_stays_open_without_side_effects() {
+        // Erro tipado do serviço (origem em pasta inexistente): o diálogo
+        // fica aberto com a mensagem honesta e nada é criado.
+        let (mut ws, dir) = seeded_ws("dlg-link-err");
+        ws.dialog = Some(DialogState::link("destino", "fantasma/nota.md"));
+        let err = ws.confirm_dialog().unwrap_err();
+        assert!(!err.is_empty(), "erro honesto do serviço na tela");
+        let dialog = ws.dialog.as_ref().expect("diálogo continua aberto");
+        assert_eq!(dialog.error.as_deref(), Some(err.as_str()));
+        assert!(!dir.join("destino.md").exists());
+        assert!(!dir.join("fantasma").exists());
+        assert!(!ws_file_rels(&ws).iter().any(|r| r.contains("destino")));
     }
 
     #[test]
