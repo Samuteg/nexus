@@ -23,6 +23,7 @@ mod editor;
 mod icons;
 #[allow(dead_code)]
 mod list_nav;
+mod palette;
 mod panels;
 mod shell;
 mod theme;
