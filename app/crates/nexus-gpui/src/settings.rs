@@ -447,10 +447,11 @@ mod tests {
     }
 
     fn settings_with_folders() -> Settings {
-        let mut s = Settings::default();
-        s.daily_folder = "Diário".to_string();
-        s.templates_folder = "Templates".to_string();
-        s
+        Settings {
+            daily_folder: "Diário".to_string(),
+            templates_folder: "Templates".to_string(),
+            ..Default::default()
+        }
     }
 
     #[test]

@@ -7804,18 +7804,17 @@ mod tests {
     fn palette_pending_commands_toast_honestly_instead_of_faking_success() {
         let (mut ws, _dir) = seeded_ws("pal-pending");
         // Configurações ganhou tela na fatia 10: só o grafo segue pendente.
-        for (command, label) in [(PaletteCommand::ToggleGraph, "Abrir grafo")] {
-            let outcome = ws.palette_dispatch_core(PaletteAction::Command(command));
-            assert!(matches!(outcome, PaletteOutcome::Handled), "{label}");
-            let toast = ws.toasts.last().expect("pendente vira toast visível");
-            assert_eq!(toast.kind, ToastKind::Info);
-            assert_eq!(toast.text, format!("{label} — em breve"));
-            assert_eq!(
-                toast.detail.as_deref(),
-                Some("Esta tela ainda não chegou ao editor GPUI")
-            );
-            assert!(ws.dialog.is_none(), "pendente não abre tela nenhuma");
-        }
+        let (command, label) = (PaletteCommand::ToggleGraph, "Abrir grafo");
+        let outcome = ws.palette_dispatch_core(PaletteAction::Command(command));
+        assert!(matches!(outcome, PaletteOutcome::Handled), "{label}");
+        let toast = ws.toasts.last().expect("pendente vira toast visível");
+        assert_eq!(toast.kind, ToastKind::Info);
+        assert_eq!(toast.text, format!("{label} — em breve"));
+        assert_eq!(
+            toast.detail.as_deref(),
+            Some("Esta tela ainda não chegou ao editor GPUI")
+        );
+        assert!(ws.dialog.is_none(), "pendente não abre tela nenhuma");
     }
 
     #[test]
