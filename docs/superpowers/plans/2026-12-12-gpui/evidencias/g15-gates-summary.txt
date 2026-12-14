@@ -1,0 +1,5 @@
+G15 gates @ 44c98e3 (worktree /home/void/qa-g15-graph)
+fmt: 0
+build: 0 (23m29s)
+test: 0 (508 passed / 1 ignored; nexus-gpui 196)
+clippy --workspace --all-targets -- -D warnings: 0 (6m28s)
