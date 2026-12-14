@@ -26,6 +26,7 @@ mod icons;
 mod list_nav;
 mod palette;
 mod panels;
+mod properties;
 mod settings;
 mod shell;
 mod theme;
@@ -188,6 +189,7 @@ fn parse_cli() -> Cli {
         } else if let Some(v) = arg.strip_prefix("--dialog=") {
             // Dev/smoke (F4 fatia 6): abre um diálogo sobre o vault demo
             // para captura --shot (new-note|new-folder|rename|trash|move).
+            // "link" (fatia 12): diálogo Link sobre [[rascunho]] quebrado.
             dialog_kind = Some(v.to_string());
         } else if arg == "--ctx-menu" {
             // Dev/smoke (F4 fatia 6): menu de contexto aberto para --shot.

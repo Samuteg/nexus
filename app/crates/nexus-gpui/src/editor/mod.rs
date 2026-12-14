@@ -1400,6 +1400,40 @@ impl EditorView {
         result
     }
 
+    /// Texto vivo da aba (painel de Propriedades, fatia 12): o frontmatter
+    /// é relido daqui a cada render, nunca de uma cópia do disco.
+    pub fn working_text(&self) -> &str {
+        &self.text
+    }
+
+    /// Aplica o texto novo de UM gesto de propriedade (decisão §3.4) pelo
+    /// funil único: documento inteiro trocado com UM `UndoRecord` — um
+    /// Ctrl+Z desfaz a operação inteira — e `save_now` em seguida, como o
+    /// salvamento imediato do egui ao editar o frontmatter. Texto igual ao
+    /// atual é no-op sem undo nem save. O cursor é preservado por byte,
+    /// aparado para uma fronteira de char do texto novo.
+    pub fn apply_property_text(
+        &mut self,
+        new_text: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if new_text == self.text.as_str() {
+            return Ok(());
+        }
+        let (full, record) = crate::properties::whole_document_edit(
+            &self.text,
+            new_text,
+            self.buffer.selection.clone(),
+            self.buffer.reversed,
+        );
+        let cursor = buffer::floor_boundary(&full, self.buffer.cursor().min(full.len()));
+        self.apply_replacement_inner(0..self.text.len(), &full, cursor, true, Some(record), None);
+        self.buffer.set_cursor(&self.text, cursor);
+        let result = self.save_now();
+        cx.notify();
+        result
+    }
+
     fn on_save(&mut self, _: &SaveAction, _window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.save_now();
         self.poll_service_events();
