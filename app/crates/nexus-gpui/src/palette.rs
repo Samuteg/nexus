@@ -166,10 +166,10 @@ pub const COMMANDS: &[CommandSpec] = &[
 /// finge sucesso. O conjunto é explícito e testado pelo nome. Buscar e
 /// painel direito NÃO estão aqui: têm superfície real na casca (painel
 /// Search do §2.4 e `panels.open`), então foram ligados de verdade.
+/// Configurações saiu na fatia 10 (§2.10): a tela existe e o comando abre.
 /// Consumido pelo teste do conjunto pendente; o despacho usa o efeito.
 #[allow(dead_code)]
-pub const PENDING_COMMANDS: &[PaletteCommand] =
-    &[PaletteCommand::ToggleGraph, PaletteCommand::Settings];
+pub const PENDING_COMMANDS: &[PaletteCommand] = &[PaletteCommand::ToggleGraph];
 
 /// O que executar um comando significa na casca GPUI (o despacho em si mora
 /// no `shell.rs`, que tem as superfícies). `Pending` = sem tela ainda.
@@ -190,6 +190,7 @@ pub enum PaletteEffect {
     ToggleRightPanel,
     ToggleOutline,
     GoHome,
+    OpenSettings,
     Pending,
 }
 
@@ -211,7 +212,8 @@ pub fn effect_for(command: PaletteCommand) -> PaletteEffect {
         C::ToggleRight => PaletteEffect::ToggleRightPanel,
         C::ToggleOutline => PaletteEffect::ToggleOutline,
         C::Home => PaletteEffect::GoHome,
-        C::ToggleGraph | C::Settings => PaletteEffect::Pending,
+        C::Settings => PaletteEffect::OpenSettings,
+        C::ToggleGraph => PaletteEffect::Pending,
     }
 }
 
@@ -602,15 +604,16 @@ mod tests {
 
     #[test]
     fn pending_set_is_explicit_by_name() {
-        // Ruling do CTO: estes 2 aparecem na lista, mas sem superfície ainda
-        // (grafo é §2.7/F4.8, configurações é §2.10/item 11). Buscar e painel
-        // direito têm superfície real (Search §2.4, `panels.open`) — ligados.
+        // Ruling do CTO: só o grafo aparece sem superfície ainda (§2.7/F4.8).
+        // Configurações ganhou tela na fatia 10 (§2.10) e saiu do conjunto.
+        // Buscar e painel direito têm superfície real (Search §2.4,
+        // `panels.open`) — ligados.
         let pending_labels: Vec<&str> = COMMANDS
             .iter()
             .filter(|s| is_pending(s.command))
             .map(|s| s.label)
             .collect();
-        assert_eq!(pending_labels, vec!["Abrir grafo", "Configurações"]);
+        assert_eq!(pending_labels, vec!["Abrir grafo"]);
         for spec in COMMANDS {
             if is_pending(spec.command) {
                 assert_eq!(
@@ -628,7 +631,11 @@ mod tests {
                 );
             }
         }
-        assert_eq!(PENDING_COMMANDS.len(), 2);
+        assert_eq!(PENDING_COMMANDS.len(), 1);
+        assert_eq!(
+            effect_for(PaletteCommand::Settings),
+            PaletteEffect::OpenSettings
+        );
         // Buscar/painel direito são reais: painel Search e `panels.open`.
         assert_eq!(
             effect_for(PaletteCommand::Search),

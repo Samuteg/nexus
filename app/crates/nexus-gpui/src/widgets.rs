@@ -14,7 +14,7 @@
 //! `ListNav` de foco compartilhado (ver `list_nav.rs`).
 
 use crate::icons::Icon;
-use crate::theme::Theme;
+use crate::theme::{tsz, Theme};
 use gpui::{
     div, px, App, CursorStyle, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, Styled, Window,
@@ -122,7 +122,7 @@ pub fn button(
         .border_1()
         .border_color(border)
         .bg(bg)
-        .text_size(px(13.0))
+        .text_size(tsz(&theme, 13.0))
         .font_weight(weight)
         .text_color(fg)
         .child(label.into());
@@ -195,7 +195,7 @@ pub fn icon_button(
 /// Rótulo de seção dos painéis (maiúsculas vêm do chamador, como no egui).
 pub fn section_label(text: impl Into<gpui::SharedString>, theme: &Theme) -> Div {
     div()
-        .text_size(px(11.0))
+        .text_size(tsz(&theme, 11.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.muted)
         .child(text.into())
@@ -214,7 +214,7 @@ pub fn kbd(label: impl Into<gpui::SharedString>, theme: &Theme) -> Div {
         .border_1()
         .border_color(theme.border_soft)
         .bg(theme.panel)
-        .text_size(px(11.0))
+        .text_size(tsz(&theme, 11.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.muted)
         .child(label.into())
@@ -227,7 +227,7 @@ pub fn tag_chip(tag: &str, theme: &Theme) -> Div {
         .py(px(2.0))
         .rounded(px(10.0))
         .bg(theme.accent_soft)
-        .text_size(px(12.0))
+        .text_size(tsz(&theme, 12.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.accent_text)
         .child(format!("#{}", tag.trim_start_matches('#')))
@@ -253,14 +253,14 @@ pub fn empty_state(
         .child(icon.element(28.0, theme.faint))
         .child(
             div()
-                .text_size(px(13.0))
+                .text_size(tsz(&theme, 13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.strong)
                 .child(title.into()),
         )
         .child(
             div()
-                .text_size(px(12.0))
+                .text_size(tsz(&theme, 12.0))
                 .text_color(theme.muted)
                 .child(body.into()),
         )
@@ -287,14 +287,14 @@ pub fn loading_state(
                 .flex_col()
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(tsz(&theme, 13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text)
                         .child(title.into()),
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(tsz(&theme, 12.0))
                         .text_color(theme.muted)
                         .child(body.into()),
                 ),
@@ -306,7 +306,7 @@ pub fn loading_state(
 fn row_texts(title: &str, subtitle: Option<&str>, active: bool, theme: &Theme) -> Div {
     let mut col = div().flex_1().flex().flex_col().justify_center().child(
         div()
-            .text_size(px(13.0))
+            .text_size(tsz(&theme, 13.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if active { theme.strong } else { theme.text })
             .child(title.to_string()),
@@ -314,7 +314,7 @@ fn row_texts(title: &str, subtitle: Option<&str>, active: bool, theme: &Theme) -
     if let Some(sub) = subtitle {
         col = col.child(
             div()
-                .text_size(px(11.0))
+                .text_size(tsz(&theme, 11.0))
                 .text_color(theme.faint)
                 .child(sub.to_string()),
         );
@@ -559,7 +559,7 @@ pub fn ghost_button_dyn(
         .border_1()
         .border_color(border)
         .bg(bg)
-        .text_size(px(13.0))
+        .text_size(tsz(&theme, 13.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .cursor(CursorStyle::PointingHand)
@@ -597,7 +597,7 @@ pub fn compact_ghost_button(
         .border_1()
         .border_color(border)
         .bg(bg)
-        .text_size(px(12.0))
+        .text_size(tsz(&theme, 12.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .cursor(CursorStyle::PointingHand)
@@ -653,7 +653,7 @@ pub fn task_row_dyn(
         .justify_center()
         .child(
             div()
-                .text_size(px(13.0))
+                .text_size(tsz(&theme, 13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(title_color)
                 .truncate()
@@ -661,7 +661,7 @@ pub fn task_row_dyn(
         )
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(tsz(&theme, 11.0))
                 .text_color(subtitle_color)
                 .truncate()
                 .child(subtitle.to_string()),

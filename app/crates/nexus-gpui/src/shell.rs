@@ -18,7 +18,8 @@ use crate::panels::{
     one_line_truncate, tag_count_label, task_is_overdue, task_secondary, truncate_heading,
     PanelKind, PanelStatus, PanelsState, TASKS_EMPTY_ALL, TASKS_EMPTY_FILTER,
 };
-use crate::theme::{Theme, FONT_SANS};
+use crate::settings::{FolderField, SettingsTab, SettingsUiState};
+use crate::theme::{tsz, Theme, ACCENTS, FONT_SANS};
 use crate::tree_drag::{
     drop_validity, DragPhase, DragTarget, DropDecision, DropValidity, TreeDragPayload,
     TreeDragState,
@@ -34,7 +35,7 @@ use nexus_service::events::ServiceEvent;
 use nexus_service::index_service::{TaskDueFilter, TaskPriorityFilter};
 use nexus_service::service::{EditorService, ServiceError};
 use nexus_service::workspace_service::load_settings;
-use nexus_storage::settings::{ThemeMode, WorkspaceState};
+use nexus_storage::settings::{Settings, ThemeMode, WorkspaceState};
 use nexus_storage::vault::{TreeNode, Vault};
 use std::any::Any;
 use std::cell::RefCell;
@@ -437,7 +438,10 @@ pub fn history_key_bindings() -> Vec<gpui::KeyBinding> {
     ]
 }
 
-gpui::actions!(nexus_shell_palette, [OpenPalette, GoHomeAction]);
+gpui::actions!(
+    nexus_shell_palette,
+    [OpenPalette, GoHomeAction, OpenSettings]
+);
 
 /// Contexto da casca (§2.8): fica acima do contexto do editor na pilha de
 /// foco da raiz do workspace, então o `ctrl-k` do editor (contexto mais
@@ -451,6 +455,8 @@ pub fn palette_key_bindings() -> Vec<gpui::KeyBinding> {
     vec![
         gpui::KeyBinding::new("ctrl-p", OpenPalette, Some(PALETTE_SHELL_CONTEXT)),
         gpui::KeyBinding::new("ctrl-k", OpenPalette, Some(PALETTE_SHELL_CONTEXT)),
+        // Ctrl+comma abre/fecha as Settings (§2.10), mesmo contexto de casca.
+        gpui::KeyBinding::new("ctrl-,", OpenSettings, Some(PALETTE_SHELL_CONTEXT)),
     ]
 }
 
@@ -626,6 +632,17 @@ pub struct WorkspaceView {
     palette: PaletteState,
     palette_open: bool,
     palette_focus_pending: bool,
+    // Settings (§2.10, fatia 10): modelo puro em `settings.rs`; aqui moram a
+    // pintura (overlay) e o despacho. `settings_working` é o espelho vivo
+    // aplicado pela tela (no vault demo ele anda sem gravar o perfil real,
+    // como o toggle de tema da palette); fora da tela, quem manda é a
+    // cópia do serviço, ressincronizada a cada abertura.
+    settings_ui: SettingsUiState,
+    settings_working: Settings,
+    settings_open: bool,
+    settings_focus: Option<FocusHandle>,
+    settings_focus_pending: bool,
+    settings_return_focus: Option<FocusHandle>,
 }
 
 /// Favoritos de exemplo do painel dev (título, rel).
@@ -734,7 +751,7 @@ impl Render for TreeDragGhost {
             .border_1()
             .border_color(self.theme.accent)
             .bg(self.theme.accent_soft)
-            .text_size(px(12.0))
+            .text_size(tsz(&self.theme, 12.0))
             .text_color(self.theme.strong)
             .child(icon.element(13.0, self.theme.accent_text))
             .child(self.label.clone())
@@ -837,6 +854,8 @@ enum PaletteOutcome {
     ApplyThemeToTabs,
     ToggleOutline,
     GoHome,
+    /// Abrir a tela de Settings (§2.10, fatia 10) — precisa de janela/foco.
+    OpenSettings,
     /// Resolvido por inteiro no núcleo (reindexar, pendente honesto, sem aba).
     Handled,
 }
@@ -889,6 +908,9 @@ impl WorkspaceView {
         let mut panels = PanelsState::default();
         panels.open = ws.right_open;
         panels.active = PanelKind::from_key(&ws.sidebar).unwrap_or(PanelKind::Search);
+        // Espelho das Settings para a tela (fatia 10), antes do `service`
+        // se mover para o Self.
+        let settings_snapshot = service.borrow().settings().clone();
 
         Self {
             service,
@@ -938,6 +960,12 @@ impl WorkspaceView {
             palette: PaletteState::new(),
             palette_open: false,
             palette_focus_pending: false,
+            settings_ui: SettingsUiState::new(&settings_snapshot),
+            settings_working: settings_snapshot,
+            settings_open: false,
+            settings_focus: None,
+            settings_focus_pending: false,
+            settings_return_focus: None,
         }
     }
 
@@ -1271,6 +1299,9 @@ impl WorkspaceView {
                 true,
             )
         });
+        // Fonte de leitura corrente (Settings, fatia 10) já na abertura.
+        let reading = self.settings_working.reading_size;
+        view.update(cx, |editor, cx| editor.set_reading_size(reading, cx));
         self.tabs.push(Tab {
             rel: rel.to_string(),
             title,
@@ -1777,7 +1808,7 @@ impl WorkspaceView {
     /// Algum modal já dono do teclado? (o `shortcuts_blocked` do egui,
     /// sem browser/settings, que o GPUI ainda não tem).
     fn palette_blocked(&self) -> bool {
-        self.dialog.is_some() || self.palette_open || self.ctx_menu.is_some()
+        self.dialog.is_some() || self.palette_open || self.ctx_menu.is_some() || self.settings_open
     }
 
     fn on_open_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
@@ -2033,6 +2064,7 @@ impl WorkspaceView {
                     PaletteOutcome::Handled
                 }
                 PaletteEffect::GoHome => PaletteOutcome::GoHome,
+                PaletteEffect::OpenSettings => PaletteOutcome::OpenSettings,
                 PaletteEffect::Pending => {
                     let label = COMMANDS
                         .iter()
@@ -2068,28 +2100,33 @@ impl WorkspaceView {
         }
     }
 
-    /// Alternar tema claro/escuro: inverte os tokens da casca e persiste
-    /// em `Settings.theme` pelo serviço (o toggle em runtime que faltava;
-    /// o tema de abertura continua o da flag/env até a fatia de Settings).
+    /// Alternar tema claro/escuro: inverte os tokens da casca PRESERVANDO
+    /// acento e escala de fonte (fatia 10: `Theme::new(modo, acento …)`) e
+    /// persiste em `Settings.theme` pelo serviço. O espelho da tela de
+    /// Settings acompanha, para abrir mostrando o tema corrente.
     fn palette_toggle_theme_core(&mut self) {
-        self.theme = if self.theme.dark {
-            Theme::light()
-        } else {
-            Theme::dark()
-        };
-        if self.demo_vault {
-            return;
-        }
         let mut service = self.service.borrow_mut();
         let mut settings = service.settings().clone();
         settings.theme = if self.theme.dark {
-            ThemeMode::Dark
-        } else {
             ThemeMode::Light
+        } else {
+            ThemeMode::Dark
         };
+        self.theme = self.theme_from_settings(&settings);
+        self.settings_working.theme = settings.theme;
+        if self.demo_vault {
+            return;
+        }
         if let Err(err) = service.save_settings(&settings) {
             eprintln!("nexus-gpui: falha ao salvar o tema: {err:?}");
         }
+    }
+
+    /// Tokens para (modo, acento, escala) de um `Settings` — fonte única
+    /// do tema aplicado (startup, palette e tela de Settings).
+    fn theme_from_settings(&self, settings: &Settings) -> Theme {
+        Theme::new(settings.theme == ThemeMode::Dark, settings.accent)
+            .with_font_size(settings.font_size)
     }
 
     /// Parte com janela do despacho: abre nota/diálogo, salva pelo editor
@@ -2151,6 +2188,7 @@ impl WorkspaceView {
                 window.dispatch_action(Box::new(GoHomeAction), cx);
                 cx.notify();
             }
+            PaletteOutcome::OpenSettings => self.open_settings(window, cx),
             PaletteOutcome::Handled => cx.notify(),
         }
     }
@@ -2268,11 +2306,11 @@ impl WorkspaceView {
         let cursor = self.palette.cursor.min(self.palette.query.len());
         let field = if self.palette.query.is_empty() {
             div()
-                .text_size(px(15.0))
+                .text_size(tsz(&theme, 15.0))
                 .text_color(theme.faint)
                 .child("Buscar notas, comandos e links…")
         } else {
-            div().text_size(px(15.0)).child(format!(
+            div().text_size(tsz(&theme, 15.0)).child(format!(
                 "{}▍{}",
                 &self.palette.query[..cursor],
                 &self.palette.query[cursor..]
@@ -2286,7 +2324,7 @@ impl WorkspaceView {
             .child(div().flex_1().child(field))
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(tsz(&theme, 11.0))
                     .text_color(theme.muted)
                     .child(count_label(visible.len())),
             )
@@ -2317,7 +2355,7 @@ impl WorkspaceView {
                     })
                     .hover(|this| this.bg(theme.hover))
                     .cursor(CursorStyle::PointingHand)
-                    .text_size(px(12.0))
+                    .text_size(tsz(&theme, 12.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(if active { theme.strong } else { theme.muted })
                     .child(icon.element(
@@ -2342,7 +2380,7 @@ impl WorkspaceView {
         if self.panels.is_building() {
             list_area = list_area.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(tsz(&theme, 11.0))
                     .text_color(theme.muted)
                     .child("Indexando o vault…"),
             );
@@ -2352,7 +2390,7 @@ impl WorkspaceView {
             list_area = list_area.child(
                 div()
                     .py(px(10.0))
-                    .text_size(px(13.0))
+                    .text_size(tsz(&theme, 13.0))
                     .text_color(theme.muted)
                     .child(empty_message(tab, self.palette.query.trim().is_empty())),
             );
@@ -2421,7 +2459,7 @@ impl WorkspaceView {
                                 .flex_col()
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .text_size(tsz(&theme, 13.0))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(if is_selected {
                                             theme.accent_text
@@ -2432,13 +2470,16 @@ impl WorkspaceView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(tsz(&theme, 11.0))
                                         .text_color(theme.muted)
                                         .child(row.hint.clone()),
                                 ),
                         )
                         .child(if is_selected {
-                            div().text_size(px(13.0)).text_color(theme.muted).child("↩")
+                            div()
+                                .text_size(tsz(&theme, 13.0))
+                                .text_color(theme.muted)
+                                .child("↩")
                         } else {
                             div()
                         })
@@ -2463,21 +2504,21 @@ impl WorkspaceView {
             .child(widgets::kbd("↑↓", &theme))
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(tsz(&theme, 11.0))
                     .text_color(theme.muted)
                     .child("navegar"),
             )
             .child(widgets::kbd("Tab", &theme))
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(tsz(&theme, 11.0))
                     .text_color(theme.muted)
                     .child("próximo grupo"),
             )
             .child(div().flex_1())
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(tsz(&theme, 11.0))
                     .text_color(theme.faint)
                     .child("Abrir: Enter · Fechar: Esc"),
             );
@@ -2522,6 +2563,833 @@ impl WorkspaceView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(Self::on_palette_backdrop_click),
+                )
+                .child(card),
+        )
+    }
+
+    // ---------- Settings (§2.10, fatia 10)
+
+    /// Algum modal dono do teclado além das próprias Settings?
+    fn settings_blocked(&self) -> bool {
+        self.dialog.is_some() || self.palette_open || self.ctx_menu.is_some()
+    }
+
+    /// Núcleo da abertura (sem janela, testável): ressincroniza o espelho e
+    /// os drafts do serviço (a palette pode ter trocado o tema entretanto).
+    fn try_open_settings(&mut self, return_focus: Option<FocusHandle>) -> bool {
+        if self.settings_blocked() || self.settings_open {
+            return false;
+        }
+        self.settings_working = self.service.borrow().settings().clone();
+        self.settings_ui.resync(&self.settings_working);
+        self.settings_return_focus = return_focus;
+        self.settings_open = true;
+        self.settings_focus_pending = true;
+        true
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let return_focus = window.focused(cx);
+        if self.try_open_settings(return_focus) {
+            cx.notify();
+        }
+    }
+
+    /// Ctrl+comma alterna (como o `show_settings` do egui).
+    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.close_settings(window, cx);
+        } else {
+            self.open_settings(window, cx);
+        }
+    }
+
+    /// Dev para captura (`--settings=<aba>`, fatia 10): tela aberta já na
+    /// aba pedida.
+    pub fn set_initial_settings(&mut self, tab: SettingsTab) {
+        self.settings_working = self.service.borrow().settings().clone();
+        self.settings_ui.tab = tab;
+        self.settings_ui.resync(&self.settings_working);
+        self.settings_open = true;
+        self.settings_focus_pending = true;
+    }
+
+    /// Fechamento sem janela (testável): fecha e devolve quem tinha o foco.
+    /// Drafts não confirmados se perdem (a reabertura ressincroniza).
+    fn settings_close_state(&mut self) -> Option<FocusHandle> {
+        self.settings_open = false;
+        self.settings_ui.active_field = None;
+        self.settings_return_focus.take()
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.settings_close_state() {
+            Some(handle) => window.focus(&handle, cx),
+            None => self.focus_active(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// A ÚNICA escrita de settings da tela: pelo serviço (§3.6). No vault
+    /// de demonstração o espelho anda em memória sem tocar o perfil real
+    /// (mesma regra do toggle de tema da palette).
+    fn persist_working_settings(&mut self) -> bool {
+        if self.demo_vault {
+            return true;
+        }
+        let working = self.settings_working.clone();
+        let result = self.service.borrow_mut().save_settings(&working);
+        match result {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("nexus-gpui: falha ao salvar as configurações: {err:?}");
+                self.push_toast(
+                    ToastKind::Error,
+                    "Não consegui salvar as configurações",
+                    Some(service_error_message(&err)),
+                );
+                false
+            }
+        }
+    }
+
+    /// Propaga os tokens correntes às abas abertas (tema/acento/escala).
+    fn propagate_theme_to_tabs(&mut self, cx: &mut Context<Self>) {
+        let theme = self.theme.clone();
+        for tab in &self.tabs {
+            let view = tab.view.clone();
+            view.update(cx, |view, cx| view.set_theme(theme.clone(), cx));
+        }
+        cx.notify();
+    }
+
+    // Núcleos das mudanças (sem janela, na forma do toggle de tema da
+    // palette): mutam o espelho, persistem pelo serviço na hora do gesto e
+    // reaplicam os tokens da casca. Os wrappers com `cx` propagam às abas.
+
+    fn settings_set_theme_dark_core(&mut self, dark: bool) {
+        if (self.settings_working.theme == ThemeMode::Dark) == dark {
+            return;
+        }
+        self.settings_working.theme = if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        self.theme = self.theme_from_settings(&self.settings_working);
+        self.persist_working_settings();
+    }
+
+    fn settings_set_theme_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
+        self.settings_set_theme_dark_core(dark);
+        self.propagate_theme_to_tabs(cx);
+    }
+
+    fn settings_set_accent_core(&mut self, idx: usize) {
+        if idx >= ACCENTS.len() || self.settings_working.accent == idx {
+            return;
+        }
+        self.settings_working.accent = idx;
+        self.theme = self.theme_from_settings(&self.settings_working);
+        self.persist_working_settings();
+    }
+
+    fn settings_set_accent(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.settings_set_accent_core(idx);
+        self.propagate_theme_to_tabs(cx);
+    }
+
+    fn settings_set_font_size_core(&mut self, value: f32) {
+        let value = crate::settings::clamp_font_size(value);
+        if (value - self.settings_working.font_size).abs() < f32::EPSILON {
+            return;
+        }
+        self.settings_working.font_size = value;
+        self.theme = self.theme_from_settings(&self.settings_working);
+        self.persist_working_settings();
+    }
+
+    fn settings_set_font_size(&mut self, value: f32, cx: &mut Context<Self>) {
+        self.settings_set_font_size_core(value);
+        self.propagate_theme_to_tabs(cx);
+    }
+
+    fn settings_set_reading_core(&mut self, value: f32) {
+        let value = crate::settings::clamp_reading_size(value);
+        if (value - self.settings_working.reading_size).abs() < f32::EPSILON {
+            return;
+        }
+        self.settings_working.reading_size = value;
+        self.persist_working_settings();
+    }
+
+    fn settings_set_reading(&mut self, value: f32, cx: &mut Context<Self>) {
+        self.settings_set_reading_core(value);
+        let reading = self.settings_working.reading_size;
+        for tab in &self.tabs {
+            let view = tab.view.clone();
+            view.update(cx, |editor, cx| editor.set_reading_size(reading, cx));
+        }
+        cx.notify();
+    }
+
+    /// Autosave: nesta fatia só persiste (o motor é da §2.12) — nunca finge
+    /// que autosalva (tabela `FIELD_STATUS` em `settings.rs`).
+    fn settings_set_autosave_core(&mut self, value: u64) {
+        let value = crate::settings::clamp_autosave_ms(value);
+        if value == self.settings_working.autosave_ms {
+            return;
+        }
+        self.settings_working.autosave_ms = value;
+        self.persist_working_settings();
+    }
+
+    /// Commit das pastas contra o espelho; persiste o que tiver válido
+    /// (campo inválido não escreve nada — regra no modelo puro).
+    fn settings_commit_folders_core(&mut self) -> Result<(), FolderField> {
+        let mut working = self.settings_working.clone();
+        let result = self.settings_ui.commit_all(&mut working);
+        self.settings_working = working;
+        self.persist_working_settings();
+        result
+    }
+
+    /// Commit com gesto: inválido vira erro visível no campo + toast (o
+    /// `show_toast` de erro do egui, com o mesmo texto).
+    fn settings_commit_folders(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.settings_commit_folders_core() {
+            Ok(()) => {
+                cx.notify();
+                true
+            }
+            Err(field) => {
+                let message = self
+                    .settings_ui
+                    .error(field)
+                    .unwrap_or(crate::settings::FOLDER_ERROR)
+                    .to_string();
+                self.push_toast(ToastKind::Error, message, None);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    /// kind: 0 = fonte da interface, 1 = leitura, 2 = autosave_ms.
+    fn on_settings_step(&mut self, kind: u8, dir: i32, cx: &mut Context<Self>) {
+        match kind {
+            0 => {
+                let v = crate::settings::step_font_size(self.settings_working.font_size, dir);
+                self.settings_set_font_size(v, cx);
+            }
+            1 => {
+                let v = crate::settings::step_reading_size(self.settings_working.reading_size, dir);
+                self.settings_set_reading(v, cx);
+            }
+            _ => {
+                let v = crate::settings::step_autosave_ms(self.settings_working.autosave_ms, dir);
+                self.settings_set_autosave_core(v);
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_settings_tab_click(
+        &mut self,
+        tab: SettingsTab,
+        _ev: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if tab == self.settings_ui.tab {
+            return;
+        }
+        // Sair da aba Geral confirma as pastas (o lost_focus do egui);
+        // inválido mostra o erro e a tela fica na aba.
+        if self.settings_ui.tab == SettingsTab::General && !self.settings_commit_folders(cx) {
+            return;
+        }
+        self.settings_ui.tab = tab;
+        self.settings_ui.active_field = None;
+        cx.notify();
+    }
+
+    fn on_settings_field_click(
+        &mut self,
+        field: FolderField,
+        _ev: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_ui.active_field = Some(field);
+        cx.notify();
+    }
+
+    /// Teclado da tela (foco do cartão): Esc fecha devolvendo o foco,
+    /// Tab/Shift+Tab cicla a aba (confirmando as pastas ao sair da Geral),
+    /// Enter confirma o campo ativo e o resto digita no draft dele — com
+    /// Ctrl/Alt/Plataforma, nada vaza para o editor.
+    fn on_settings_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            return;
+        }
+        let ks = &ev.keystroke;
+        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+            return;
+        }
+        match ks.key.as_str() {
+            "escape" => self.close_settings(window, cx),
+            "tab" => {
+                if self.settings_ui.tab == SettingsTab::General && !self.settings_commit_folders(cx)
+                {
+                    return;
+                }
+                self.settings_ui.tab = self.settings_ui.tab.cycle(!ks.modifiers.shift);
+                self.settings_ui.active_field = None;
+                cx.notify();
+            }
+            "enter" => {
+                if self.settings_ui.active_field.is_some() {
+                    self.settings_commit_folders(cx);
+                }
+            }
+            _ => {
+                if let Some(field) = self.settings_ui.active_field {
+                    let (draft, cursor) = self.settings_ui.draft_mut(field);
+                    apply_text_key(draft, cursor, ev);
+                    self.settings_ui.set_error(field, None);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn on_settings_backdrop_click(
+        &mut self,
+        _ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_settings(window, cx);
+    }
+
+    fn settings_step_button(
+        &self,
+        id: &'static str,
+        glyph: &'static str,
+        kind: u8,
+        dir: i32,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl gpui::IntoElement {
+        div()
+            .id(id)
+            .w(px(28.0))
+            .h(px(28.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.panel)
+            .hover(|this| this.bg(theme.hover))
+            .cursor(CursorStyle::PointingHand)
+            .text_size(tsz(theme, 14.0))
+            .text_color(theme.strong)
+            .child(glyph)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _window, cx| this.on_settings_step(kind, dir, cx)),
+            )
+    }
+
+    /// Campo de pasta da aba Geral (o `folder_field` do egui): draft com
+    /// cursor quando ativo, erro visível embaixo quando o commit falhou.
+    fn settings_folder_field(
+        &self,
+        field: FolderField,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl gpui::IntoElement {
+        let active = self.settings_ui.active_field == Some(field);
+        let draft = self.settings_ui.draft(field);
+        let cursor = match field {
+            FolderField::Daily => self.settings_ui.daily_cursor.min(draft.len()),
+            FolderField::Templates => self.settings_ui.templates_cursor.min(draft.len()),
+        };
+        let shown = if active {
+            format!("{}▍{}", &draft[..cursor], &draft[cursor..])
+        } else {
+            draft.to_string()
+        };
+        let id = match field {
+            FolderField::Daily => "settings-field-daily",
+            FolderField::Templates => "settings-field-templates",
+        };
+        let mut out = div()
+            .id(id)
+            .w_full()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(if active { theme.accent } else { theme.border })
+            .bg(theme.panel)
+            .cursor(CursorStyle::IBeam)
+            .text_size(tsz(theme, 13.0))
+            .text_color(theme.text)
+            .child(shown)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev, window, cx| {
+                    this.on_settings_field_click(field, ev, window, cx)
+                }),
+            );
+        if let Some(err) = self.settings_ui.error(field) {
+            out = out.child(
+                div()
+                    .mt(px(4.0))
+                    .text_size(tsz(theme, 11.0))
+                    .text_color(theme.danger)
+                    .child(err.to_string()),
+            );
+        }
+        out
+    }
+
+    /// Overlay modal das Settings (§2.10): backdrop que fecha ao clicar
+    /// fora, cartão de 560px centrado no topo, 3 abas fiéis ao egui e
+    /// aplicação imediata de cada gesto (salva pelo serviço na hora).
+    fn settings_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if !self.settings_open {
+            return None;
+        }
+        let theme = self.theme.clone();
+        let backdrop_color = {
+            let mut color = theme.bg;
+            color.a = 0.55;
+            color
+        };
+        let width = (window.viewport_size().width - px(48.0)).min(px(560.0));
+        let working = self.settings_working.clone();
+        let dark_now = working.theme == ThemeMode::Dark;
+        let tab = self.settings_ui.tab;
+
+        let section = |label: &'static str, theme: &Theme| {
+            div()
+                .text_size(tsz(theme, 13.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.strong)
+                .child(label)
+        };
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(tsz(&theme, 15.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.strong)
+                    .child("Configurações"),
+            )
+            .child(div().flex_1())
+            .child(widgets::kbd("ESC", &theme));
+
+        let mut tabs_row = div().flex().items_center().gap(px(8.0));
+        for tab_kind in [
+            SettingsTab::Appearance,
+            SettingsTab::Editor,
+            SettingsTab::General,
+        ] {
+            let active = tab == tab_kind;
+            tabs_row = tabs_row.child(
+                div()
+                    .id(ElementId::Name(format!("settings-tab-{tab_kind:?}").into()))
+                    .h(px(32.0))
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(if active { theme.border } else { theme.panel })
+                    .bg(if active {
+                        theme.accent_soft
+                    } else {
+                        theme.panel
+                    })
+                    .hover(|this| this.bg(theme.hover))
+                    .cursor(CursorStyle::PointingHand)
+                    .text_size(tsz(&theme, 12.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if active { theme.strong } else { theme.muted })
+                    .child(tab_kind.label())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev, window, cx| {
+                            this.on_settings_tab_click(tab_kind, ev, window, cx)
+                        }),
+                    ),
+            );
+        }
+
+        let mut body = div().flex().flex_col().gap(px(16.0)).pt(px(4.0));
+        match tab {
+            SettingsTab::Appearance => {
+                let mut theme_row = div().flex().items_center().gap(px(8.0));
+                for (dark, label) in [(true, "Escuro"), (false, "Claro")] {
+                    let active = dark_now == dark;
+                    theme_row = theme_row.child(
+                        div()
+                            .id(ElementId::Name(format!("settings-theme-{label}").into()))
+                            .h(px(32.0))
+                            .px(px(14.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border_soft)
+                            .bg(if active {
+                                theme.accent_soft
+                            } else {
+                                theme.panel
+                            })
+                            .hover(|this| this.bg(theme.hover))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(tsz(&theme, 13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if active { theme.strong } else { theme.muted })
+                            .child(label)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _window, cx| {
+                                    this.settings_set_theme_dark(dark, cx)
+                                }),
+                            ),
+                    );
+                }
+                body = body
+                    .child(section("Tema", &theme))
+                    .child(theme_row)
+                    .child(section("Acento", &theme));
+                let mut accents = div().flex().flex_col().gap(px(6.0));
+                for (idx, (name, _hex)) in ACCENTS.iter().enumerate() {
+                    let selected = working.accent == idx;
+                    let dot = Theme::new(dark_now, idx).accent;
+                    accents = accents.child(
+                        div()
+                            .id(ElementId::Name(format!("settings-accent-{idx}").into()))
+                            .w_full()
+                            .h(px(36.0))
+                            .px(px(10.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(if selected {
+                                theme.border
+                            } else {
+                                theme.border_soft
+                            })
+                            .bg(if selected {
+                                theme.accent_soft
+                            } else {
+                                theme.card
+                            })
+                            .hover(|this| this.bg(theme.hover))
+                            .cursor(CursorStyle::PointingHand)
+                            .child(
+                                div()
+                                    .size(px(14.0))
+                                    .flex_shrink(0.0)
+                                    .rounded(px(7.0))
+                                    .bg(dot),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(tsz(&theme, 13.0))
+                                    .text_color(theme.text)
+                                    .child(*name),
+                            )
+                            .child(if selected {
+                                div()
+                                    .text_size(tsz(&theme, 13.0))
+                                    .text_color(theme.accent_text)
+                                    .child("✓")
+                            } else {
+                                div()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _window, cx| {
+                                    this.settings_set_accent(idx, cx)
+                                }),
+                            ),
+                    );
+                }
+                body = body
+                    .child(accents)
+                    .child(section("Tamanho da fonte da interface", &theme))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(self.settings_step_button(
+                                "settings-font-minus",
+                                "−",
+                                0,
+                                -1,
+                                &theme,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(tsz(&theme, 13.0))
+                                    .text_color(theme.text)
+                                    .child(
+                                        format!("{:.1} pt", working.font_size).replace('.', ","),
+                                    ),
+                            )
+                            .child(self.settings_step_button(
+                                "settings-font-plus",
+                                "+",
+                                0,
+                                1,
+                                &theme,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(tsz(&theme, 11.0))
+                                    .text_color(theme.faint)
+                                    .child("(10–24)"),
+                            ),
+                    );
+            }
+            SettingsTab::Editor => {
+                body = body
+                    .child(section("Tamanho da fonte de leitura", &theme))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(self.settings_step_button(
+                                "settings-reading-minus",
+                                "−",
+                                1,
+                                -1,
+                                &theme,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(tsz(&theme, 13.0))
+                                    .text_color(theme.text)
+                                    .child(format!(
+                                        "{:.1} pt",
+                                        working.reading_size
+                                    )
+                                    .replace('.', ",")),
+                            )
+                            .child(self.settings_step_button(
+                                "settings-reading-plus",
+                                "+",
+                                1,
+                                1,
+                                &theme,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(tsz(&theme, 11.0))
+                                    .text_color(theme.faint)
+                                    .child("(10–30)"),
+                            ),
+                    )
+                    .child(section("Autosave (ms)", &theme))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(self.settings_step_button(
+                                "settings-autosave-minus",
+                                "−",
+                                2,
+                                -1,
+                                &theme,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(tsz(&theme, 13.0))
+                                    .text_color(theme.text)
+                                    .child(working.autosave_ms.to_string()),
+                            )
+                            .child(self.settings_step_button(
+                                "settings-autosave-plus",
+                                "+",
+                                2,
+                                1,
+                                &theme,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(tsz(&theme, 11.0))
+                                    .text_color(theme.faint)
+                                    .child("(300–10000)"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(tsz(&theme, 11.0))
+                            .text_color(theme.muted)
+                            .child(
+                                "O disparo automático chega na fatia de conflito/recovery (§2.12); aqui o valor só salva e volta do disco.",
+                            ),
+                    );
+            }
+            SettingsTab::General => {
+                body = body
+                    .child(section("Vault atual", &theme))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(tsz(&theme, 13.0))
+                                    .text_color(theme.text)
+                                    .child(self.vault_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(tsz(&theme, 11.0))
+                                    .text_color(theme.muted)
+                                    .child(one_line_truncate(
+                                        &self.vault_root.display().to_string(),
+                                        64,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(section(FolderField::Daily.label(), &theme))
+                            .child(self.settings_folder_field(FolderField::Daily, &theme, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(section(FolderField::Templates.label(), &theme))
+                            .child(self.settings_folder_field(FolderField::Templates, &theme, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(section("Sobre", &theme))
+                            .child(
+                                div()
+                                    .text_size(tsz(&theme, 12.0))
+                                    .text_color(theme.text)
+                                    .child("NEXUS — sistema de conhecimento pessoal local-first"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(tsz(&theme, 11.0))
+                                    .text_color(theme.faint)
+                                    .child("Versão 0.1.0 — Linux desktop, local-first"),
+                            ),
+                    );
+            }
+        }
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(widgets::kbd("Enter", &theme))
+            .child(
+                div()
+                    .text_size(tsz(&theme, 11.0))
+                    .text_color(theme.muted)
+                    .child("confirmar pasta"),
+            )
+            .child(widgets::kbd("Esc", &theme))
+            .child(
+                div()
+                    .text_size(tsz(&theme, 11.0))
+                    .text_color(theme.muted)
+                    .child("fechar"),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(tsz(&theme, 11.0))
+                    .text_color(theme.faint)
+                    .child("Salvar: imediato, pelo serviço"),
+            );
+
+        let mut card = div()
+            .id("nexus-gpui-settings")
+            .w(width)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(16.0))
+            .rounded(px(12.0))
+            .bg(theme.card)
+            .border_1()
+            .border_color(theme.border)
+            .on_key_down(cx.listener(Self::on_settings_key))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(header)
+            .child(tabs_row)
+            .child(widgets::divider(&theme))
+            .child(body)
+            .child(widgets::divider(&theme))
+            .child(footer);
+        if let Some(handle) = &self.settings_focus {
+            let handle = handle.clone();
+            card = card.track_focus(&handle);
+        }
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(backdrop_color)
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(48.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(Self::on_settings_backdrop_click),
                 )
                 .child(card),
         )
@@ -2724,7 +3592,7 @@ impl WorkspaceView {
                         theme.card
                     })
                     .hover(|s| s.bg(theme.hover))
-                    .text_size(px(12.5))
+                    .text_size(tsz(&theme, 12.5))
                     .text_color(fg)
                     .child(icon.element(14.0, fg))
                     .child(label)
@@ -2791,7 +3659,7 @@ impl WorkspaceView {
             .on_key_down(cx.listener(Self::on_dialog_key))
             .child(
                 div()
-                    .text_size(px(16.0))
+                    .text_size(tsz(&theme, 16.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.strong)
                     .child(dialog.title()),
@@ -2799,7 +3667,7 @@ impl WorkspaceView {
         if let Some(hint) = dialog.hint() {
             card = card.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(tsz(&theme, 11.0))
                     .text_color(theme.muted)
                     .child(hint),
             );
@@ -2807,7 +3675,7 @@ impl WorkspaceView {
         if let Some(consequence) = dialog.consequence() {
             card = card.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(tsz(&theme, 11.0))
                     .text_color(theme.muted)
                     .child(consequence),
             );
@@ -2820,7 +3688,7 @@ impl WorkspaceView {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(tsz(&theme, 12.0))
                             .text_color(theme.muted)
                             .child(label),
                     )
@@ -2836,7 +3704,7 @@ impl WorkspaceView {
                             .bg(theme.panel)
                             .border_1()
                             .border_color(theme.border)
-                            .text_size(px(13.0))
+                            .text_size(tsz(&theme, 13.0))
                             .child(field_text),
                     ),
             );
@@ -2874,7 +3742,7 @@ impl WorkspaceView {
                             theme.card
                         })
                         .hover(|s| s.bg(theme.hover))
-                        .text_size(px(12.0))
+                        .text_size(tsz(&theme, 12.0))
                         .text_color(if selected {
                             theme.accent_text
                         } else {
@@ -2896,7 +3764,7 @@ impl WorkspaceView {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(tsz(&theme, 12.0))
                             .text_color(theme.muted)
                             .child("Template"),
                     )
@@ -2940,7 +3808,7 @@ impl WorkspaceView {
                             theme.card
                         })
                         .hover(|s| s.bg(theme.hover))
-                        .text_size(px(12.0))
+                        .text_size(tsz(&theme, 12.0))
                         .text_color(if selected {
                             theme.accent_text
                         } else {
@@ -2962,7 +3830,7 @@ impl WorkspaceView {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(tsz(&theme, 12.0))
                             .text_color(theme.muted)
                             .child("Destino"),
                     )
@@ -2980,7 +3848,7 @@ impl WorkspaceView {
         if let Some(error) = shown_error {
             card = card.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(tsz(&theme, 12.0))
                     .text_color(theme.danger)
                     .child(error),
             );
@@ -3611,14 +4479,14 @@ impl WorkspaceView {
                     ))
                     .child(
                         div()
-                            .text_size(px(14.0))
+                            .text_size(tsz(&theme, 14.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.strong)
                             .child("Favoritos + Tags"),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(tsz(&theme, 11.0))
                             .text_color(theme.faint)
                             .child(
                                 "dados locais de exemplo — índice/favoritos reais dependem do contrato §3.1/§3.6",
@@ -3687,7 +4555,7 @@ impl WorkspaceView {
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(tsz(&theme, 12.0))
                             .text_color(theme.muted)
                             .child(status),
                     )
@@ -3721,21 +4589,21 @@ impl WorkspaceView {
                             .child(widgets::kbd("↑↓", &theme))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(tsz(&theme, 11.0))
                                     .text_color(theme.faint)
                                     .child("navegar"),
                             )
                             .child(widgets::kbd("Enter", &theme))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(tsz(&theme, 11.0))
                                     .text_color(theme.faint)
                                     .child("abrir"),
                             )
                             .child(widgets::kbd("Esc", &theme))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(tsz(&theme, 11.0))
                                     .text_color(theme.faint)
                                     .child("fechar"),
                             ),
@@ -3748,7 +4616,7 @@ impl WorkspaceView {
                             .child(widgets::kbd("Home/End", &theme))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(tsz(&theme, 11.0))
                                     .text_color(theme.faint)
                                     .child("primeiro/último"),
                             ),
@@ -3878,7 +4746,7 @@ impl WorkspaceView {
         if !self.panels.message.is_empty() {
             footer = footer.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(tsz(&theme, 11.0))
                     .text_color(theme.warning)
                     .child(self.panels.message.clone()),
             );
@@ -3891,21 +4759,21 @@ impl WorkspaceView {
                 .child(widgets::kbd("↑↓", &theme))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(tsz(&theme, 11.0))
                         .text_color(theme.faint)
                         .child("navegar"),
                 )
                 .child(widgets::kbd("Enter", &theme))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(tsz(&theme, 11.0))
                         .text_color(theme.faint)
                         .child("abrir"),
                 )
                 .child(widgets::kbd("Esc", &theme))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(tsz(&theme, 11.0))
                         .text_color(theme.faint)
                         .child("fechar"),
                 ),
@@ -3969,7 +4837,7 @@ impl WorkspaceView {
             .bg(theme.bg)
             .border_1()
             .border_color(theme.border)
-            .text_size(px(13.0))
+            .text_size(tsz(&theme, 13.0))
             .child(match field_text {
                 Some(text) => div().child(text),
                 None => div()
@@ -3990,7 +4858,7 @@ impl WorkspaceView {
                 col = col
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(tsz(&theme, 12.0))
                             .text_color(theme.muted)
                             .child("Digite para pesquisar em todo o vault."),
                     )
@@ -4002,7 +4870,7 @@ impl WorkspaceView {
                             .child(widgets::kbd("Ctrl+F", &theme))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(tsz(&theme, 11.0))
                                     .text_color(theme.faint)
                                     .child("abre a busca"),
                             ),
@@ -4019,7 +4887,7 @@ impl WorkspaceView {
             PanelStatus::Ready => {
                 col = col.child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(tsz(&theme, 11.0))
                         .text_color(theme.faint)
                         .child(format!(
                             "{} resultado(s) para “{}”",
@@ -4066,7 +4934,7 @@ impl WorkspaceView {
     ) -> gpui::Div {
         let mut col = col.child(widgets::section_label("Tags", theme)).child(
             div()
-                .text_size(px(14.0))
+                .text_size(tsz(&theme, 14.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.strong)
                 .child("Tags do vault"),
@@ -4113,7 +4981,7 @@ impl WorkspaceView {
     ) -> gpui::Div {
         let mut col = col.child(widgets::section_label("Estrutura", theme)).child(
             div()
-                .text_size(px(14.0))
+                .text_size(tsz(&theme, 14.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.strong)
                 .child("Títulos da nota"),
@@ -4167,7 +5035,7 @@ impl WorkspaceView {
     ) -> gpui::Div {
         let mut col = col.child(widgets::section_label("Conexões", theme)).child(
             div()
-                .text_size(px(14.0))
+                .text_size(tsz(&theme, 14.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.strong)
                 .child("Conexões da nota"),
@@ -4240,7 +5108,7 @@ impl WorkspaceView {
     ) -> gpui::Div {
         let mut col = col.child(widgets::section_label("Favoritos", theme)).child(
             div()
-                .text_size(px(14.0))
+                .text_size(tsz(&theme, 14.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.strong)
                 .child("Notas favoritas"),
@@ -4292,7 +5160,7 @@ impl WorkspaceView {
     ) -> gpui::Div {
         let mut col = col.child(widgets::section_label("Hoje", theme)).child(
             div()
-                .text_size(px(14.0))
+                .text_size(tsz(&theme, 14.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.strong)
                 .child(self.panels.today_key.clone()),
@@ -4310,7 +5178,7 @@ impl WorkspaceView {
         if self.panels.recents.is_empty() {
             col = col.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(tsz(&theme, 12.0))
                     .text_color(theme.muted)
                     .child("As notas abertas aparecem aqui."),
             );
@@ -4339,7 +5207,7 @@ impl WorkspaceView {
         if self.panels.today_tasks.is_empty() {
             col = col.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(tsz(&theme, 12.0))
                     .text_color(theme.muted)
                     .child("Nenhuma tarefa aberta com prazo para hoje."),
             );
@@ -4376,7 +5244,7 @@ impl WorkspaceView {
     fn task_filter_controls(&mut self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let mini_label = |text: &str| {
             div()
-                .text_size(px(11.0))
+                .text_size(tsz(&theme, 11.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.muted)
                 .child(text.to_string())
@@ -4517,7 +5385,7 @@ impl WorkspaceView {
         col = col.child(self.task_filter_controls(theme, cx));
         col = col.child(
             div()
-                .text_size(px(11.0))
+                .text_size(tsz(&theme, 11.0))
                 .text_color(theme.faint)
                 .child(format!(
                     "{} de {} concluídas",
@@ -4531,7 +5399,7 @@ impl WorkspaceView {
                 .unwrap_or(TASKS_EMPTY_FILTER);
             return col.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(tsz(&theme, 12.0))
                     .text_color(theme.muted)
                     .child(message),
             );
@@ -4732,6 +5600,19 @@ impl Render for WorkspaceView {
                 window.focus(&handle, cx);
             }
         }
+        // Foco da tela de Settings recém-aberta: mesmo padrão (nasce no
+        // render, quando o cartão já está rastreado).
+        if self.settings_focus_pending {
+            self.settings_focus_pending = false;
+            if self.settings_open && self.settings_focus.is_none() {
+                self.settings_focus = Some(cx.focus_handle());
+            }
+            if self.settings_open {
+                if let Some(handle) = self.settings_focus.clone() {
+                    window.focus(&handle, cx);
+                }
+            }
+        }
         if self.ctx_focus_pending {
             self.ctx_focus_pending = false;
             if self.ctx_menu.is_some() && self.ctx_focus.is_none() {
@@ -4828,7 +5709,7 @@ impl Render for WorkspaceView {
                     theme.panel
                 })
                 .hover(|this| this.bg(theme.hover))
-                .text_size(px(13.0));
+                .text_size(tsz(&theme, 13.0));
             if is_drag_source {
                 row_div = row_div.text_color(theme.faint);
             }
@@ -4980,7 +5861,7 @@ impl Render for WorkspaceView {
                 } else {
                     theme.panel
                 })
-                .text_size(px(12.0))
+                .text_size(tsz(&theme, 12.0))
                 .text_color(if root_highlight {
                     theme.accent_text
                 } else {
@@ -5021,7 +5902,7 @@ impl Render for WorkspaceView {
                     div()
                         .px(px(12.0))
                         .py(px(16.0))
-                        .text_size(px(12.0))
+                        .text_size(tsz(&theme, 12.0))
                         .text_color(theme.muted)
                         .child("Nenhuma nota correspondente"),
                 );
@@ -5035,13 +5916,13 @@ impl Render for WorkspaceView {
                         .gap(px(4.0))
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(tsz(&theme, 13.0))
                                 .text_color(theme.strong)
                                 .child("Vazio"),
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(tsz(&theme, 12.0))
                                 .text_color(theme.muted)
                                 .child("Crie sua primeira nota para começar"),
                         )
@@ -5096,7 +5977,7 @@ impl Render for WorkspaceView {
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(13.0))
+                        .text_size(tsz(&theme, 13.0))
                         .text_color(query_color)
                         .child(query_text),
                 )
@@ -5125,7 +6006,7 @@ impl Render for WorkspaceView {
                     .px(px(12.0))
                     .border_b_1()
                     .border_color(theme.border)
-                    .text_size(px(13.0))
+                    .text_size(tsz(&theme, 13.0))
                     .child(self.vault_name.clone()),
             )
             .child(search_block)
@@ -5153,7 +6034,7 @@ impl Render for WorkspaceView {
                         .border_color(theme.border_soft)
                         .cursor(CursorStyle::PointingHand)
                         .hover(|s| s.bg(theme.hover))
-                        .text_size(px(11.0))
+                        .text_size(tsz(&theme, 11.0))
                         .text_color(theme.muted)
                         .child(icon.element(13.0, theme.muted))
                         .child(label)
@@ -5199,7 +6080,7 @@ impl Render for WorkspaceView {
                     .py(px(8.0))
                     .border_t_1()
                     .border_color(theme.border)
-                    .text_size(px(11.0))
+                    .text_size(tsz(&theme, 11.0))
                     .text_color(theme.faint)
                     .child(if self.sidebar_query.trim().is_empty() {
                         format!("{} notas · Armazenamento local", self.notes_count)
@@ -5269,7 +6150,7 @@ impl Render for WorkspaceView {
                 .bg(if is_active { theme.card } else { theme.panel })
                 .border_1()
                 .border_color(if is_active { theme.border } else { theme.panel })
-                .text_size(px(13.0));
+                .text_size(tsz(&theme, 13.0));
             let activate_i = i;
             chip = chip.child(div().child(title).on_mouse_down(
                 MouseButton::Left,
@@ -5278,7 +6159,7 @@ impl Render for WorkspaceView {
             if dirty {
                 chip = chip.child(
                     div()
-                        .text_size(px(10.0))
+                        .text_size(tsz(&theme, 10.0))
                         .text_color(theme.warning)
                         .child("●"),
                 );
@@ -5286,7 +6167,7 @@ impl Render for WorkspaceView {
             if confirm {
                 chip = chip.child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(tsz(&theme, 11.0))
                         .text_color(theme.danger)
                         .child("descartar?"),
                 );
@@ -5340,7 +6221,7 @@ impl Render for WorkspaceView {
                 .rounded(px(6.0))
                 .border_1()
                 .border_color(theme.border)
-                .text_size(px(12.0))
+                .text_size(tsz(&theme, 12.0))
                 .child(if self.panels.open {
                     "Fechar painéis"
                 } else {
@@ -5363,13 +6244,13 @@ impl Render for WorkspaceView {
             .border_color(theme.border)
             .child(
                 div()
-                    .text_size(px(13.0))
+                    .text_size(tsz(&theme, 13.0))
                     .text_color(theme.accent_text)
                     .child("◆ NEXUS"),
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(tsz(&theme, 12.0))
                     .text_color(theme.muted)
                     .child(self.vault_name.clone()),
             )
@@ -5384,7 +6265,7 @@ impl Render for WorkspaceView {
                     .rounded(px(6.0))
                     .border_1()
                     .border_color(theme.border)
-                    .text_size(px(12.0))
+                    .text_size(tsz(&theme, 12.0))
                     .cursor(CursorStyle::PointingHand)
                     .child(Icon::Calendar.element(13.0, theme.muted))
                     .child("Nota de hoje")
@@ -5403,7 +6284,7 @@ impl Render for WorkspaceView {
                     .rounded(px(6.0))
                     .border_1()
                     .border_color(theme.border)
-                    .text_size(px(12.0))
+                    .text_size(tsz(&theme, 12.0))
                     .cursor(CursorStyle::PointingHand)
                     .child(Icon::Search.element(13.0, theme.muted))
                     .child("Buscar")
@@ -5431,13 +6312,17 @@ impl Render for WorkspaceView {
             .border_color(theme.border_soft);
         for (i, crumb) in crumb_list.iter().enumerate() {
             if i > 0 {
-                breadcrumb =
-                    breadcrumb.child(div().text_size(px(12.0)).text_color(theme.faint).child("›"));
+                breadcrumb = breadcrumb.child(
+                    div()
+                        .text_size(tsz(&theme, 12.0))
+                        .text_color(theme.faint)
+                        .child("›"),
+                );
             }
             let label = crumb.label.clone();
             let item = match &crumb.target {
                 CrumbTarget::Root => div()
-                    .text_size(px(12.0))
+                    .text_size(tsz(&theme, 12.0))
                     .text_color(theme.muted)
                     .cursor(CursorStyle::PointingHand)
                     .hover(|this| this.text_color(theme.accent_text))
@@ -5449,7 +6334,7 @@ impl Render for WorkspaceView {
                 CrumbTarget::Dir(dir) => {
                     let dir = dir.clone();
                     div()
-                        .text_size(px(12.0))
+                        .text_size(tsz(&theme, 12.0))
                         .text_color(theme.muted)
                         .cursor(CursorStyle::PointingHand)
                         .hover(|this| this.text_color(theme.accent_text))
@@ -5460,7 +6345,7 @@ impl Render for WorkspaceView {
                         )
                 }
                 CrumbTarget::Current => div()
-                    .text_size(px(12.0))
+                    .text_size(tsz(&theme, 12.0))
                     .text_color(theme.strong)
                     .child(label),
             };
@@ -5476,7 +6361,7 @@ impl Render for WorkspaceView {
                 } else {
                     theme.panel
                 })
-                .text_size(px(12.0))
+                .text_size(tsz(&theme, 12.0))
                 .text_color(if active {
                     theme.accent_text
                 } else {
@@ -5513,7 +6398,7 @@ impl Render for WorkspaceView {
                     .items_center()
                     .justify_center()
                     .text_color(theme.faint)
-                    .text_size(px(13.0))
+                    .text_size(tsz(&theme, 13.0))
                     .child("Selecione uma nota na árvore"),
             );
         }
@@ -5548,7 +6433,7 @@ impl Render for WorkspaceView {
             .bg(theme.panel)
             .border_t_1()
             .border_color(theme.border)
-            .text_size(px(12.0))
+            .text_size(tsz(&theme, 12.0))
             .child(div().child(state_title))
             .child(div().text_color(state_color).child(state_label));
         if let Some(words) = word_label {
@@ -5586,7 +6471,8 @@ impl Render for WorkspaceView {
             .key_context(PALETTE_SHELL_CONTEXT)
             .on_action(cx.listener(Self::on_history_back))
             .on_action(cx.listener(Self::on_history_forward))
-            .on_action(cx.listener(Self::on_open_palette));
+            .on_action(cx.listener(Self::on_open_palette))
+            .on_action(cx.listener(Self::on_open_settings));
         if self.left_open {
             root = root.child(sidebar);
         }
@@ -5633,7 +6519,7 @@ impl Render for WorkspaceView {
                         div()
                             .flex()
                             .flex_col()
-                            .child(div().text_size(px(12.0)).child(toast.text.clone())),
+                            .child(div().text_size(tsz(&theme, 12.0)).child(toast.text.clone())),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -5647,7 +6533,7 @@ impl Render for WorkspaceView {
                 if let Some(detail) = &toast.detail {
                     card = card.child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(tsz(&theme, 11.0))
                             .text_color(theme.muted)
                             .child(detail.clone()),
                     );
@@ -5663,6 +6549,9 @@ impl Render for WorkspaceView {
             }
             if let Some(palette) = self.palette_overlay(window, cx) {
                 wrapper = wrapper.child(palette);
+            }
+            if let Some(settings) = self.settings_overlay(window, cx) {
+                wrapper = wrapper.child(settings);
             }
             wrapper
         }
@@ -5995,13 +6884,13 @@ impl Render for RootView {
                     .gap(px(14.0))
                     .child(
                         div()
-                            .text_size(px(30.0))
+                            .text_size(tsz(&theme, 30.0))
                             .text_color(theme.accent_text)
                             .child("NEXUS"),
                     )
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(tsz(&theme, 13.0))
                             .text_color(theme.muted)
                             .child("Editor GPUI — abra um vault para começar."),
                     )
@@ -6016,7 +6905,7 @@ impl Render for RootView {
                             .bg(theme.panel)
                             .border_1()
                             .border_color(theme.border)
-                            .text_size(px(14.0))
+                            .text_size(tsz(&theme, 14.0))
                             .child(display)
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_focus_welcome)),
                     )
@@ -6032,7 +6921,7 @@ impl Render for RootView {
                             .bg(theme.panel)
                             .border_1()
                             .border_color(theme.border)
-                            .text_size(px(14.0))
+                            .text_size(tsz(&theme, 14.0))
                             .track_focus(&self.create_focus)
                             .child(
                                 if self.create_text.is_empty() && !self.create_field_focused {
@@ -6052,7 +6941,7 @@ impl Render for RootView {
                     let err = self.welcome_error.clone();
                     column = column.child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(tsz(&theme, 12.0))
                             .text_color(theme.danger)
                             .child(err),
                     );
@@ -6069,7 +6958,7 @@ impl Render for RootView {
                                     .rounded(px(8.0))
                                     .bg(theme.accent)
                                     .text_color(theme.on_accent)
-                                    .text_size(px(13.0))
+                                    .text_size(tsz(&theme, 13.0))
                                     .cursor(CursorStyle::PointingHand)
                                     .child("Abrir vault")
                                     .on_mouse_down(
@@ -6084,7 +6973,7 @@ impl Render for RootView {
                                     .rounded(px(8.0))
                                     .bg(theme.accent)
                                     .text_color(theme.on_accent)
-                                    .text_size(px(13.0))
+                                    .text_size(tsz(&theme, 13.0))
                                     .cursor(CursorStyle::PointingHand)
                                     .child("Criar vault")
                                     .on_mouse_down(
@@ -6100,7 +6989,7 @@ impl Render for RootView {
                                     .bg(theme.panel)
                                     .border_1()
                                     .border_color(theme.border)
-                                    .text_size(px(13.0))
+                                    .text_size(tsz(&theme, 13.0))
                                     .cursor(CursorStyle::PointingHand)
                                     .child("Abrir demonstração")
                                     .on_mouse_down(
@@ -6111,7 +7000,7 @@ impl Render for RootView {
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(tsz(&theme, 12.0))
                             .text_color(theme.faint)
                             .child("ou inicie pelo terminal: nexus-gpui <caminho-do-vault>"),
                     );
@@ -6121,7 +7010,7 @@ impl Render for RootView {
                 if !self.recents.is_empty() {
                     let mut section = div().flex().flex_col().gap(px(4.0)).child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(tsz(&theme, 12.0))
                             .text_color(theme.faint)
                             .child("Recentes"),
                     );
@@ -6150,10 +7039,10 @@ impl Render for RootView {
                                     div()
                                         .flex_1()
                                         .cursor(CursorStyle::PointingHand)
-                                        .child(div().text_size(px(13.0)).child(label))
+                                        .child(div().text_size(tsz(&theme, 13.0)).child(label))
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(tsz(&theme, 11.0))
                                                 .text_color(theme.faint)
                                                 .child(sub),
                                         )
@@ -6167,7 +7056,7 @@ impl Render for RootView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(tsz(&theme, 11.0))
                                         .text_color(theme.accent_text)
                                         .cursor(CursorStyle::PointingHand)
                                         .child("hoje")
@@ -6185,7 +7074,7 @@ impl Render for RootView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(tsz(&theme, 11.0))
                                         .text_color(theme.faint)
                                         .cursor(CursorStyle::PointingHand)
                                         .child("esquecer")
@@ -6886,10 +7775,8 @@ mod tests {
     #[test]
     fn palette_pending_commands_toast_honestly_instead_of_faking_success() {
         let (mut ws, _dir) = seeded_ws("pal-pending");
-        for (command, label) in [
-            (PaletteCommand::Settings, "Configurações"),
-            (PaletteCommand::ToggleGraph, "Abrir grafo"),
-        ] {
+        // Configurações ganhou tela na fatia 10: só o grafo segue pendente.
+        for (command, label) in [(PaletteCommand::ToggleGraph, "Abrir grafo")] {
             let outcome = ws.palette_dispatch_core(PaletteAction::Command(command));
             assert!(matches!(outcome, PaletteOutcome::Handled), "{label}");
             let toast = ws.toasts.last().expect("pendente vira toast visível");
@@ -7023,5 +7910,107 @@ mod tests {
         assert_eq!(ws.palette.tab, PaletteTab::Links);
         assert_eq!(ws.palette.query, "via");
         assert!(ws.palette_focus_pending);
+    }
+
+    // ---------- Settings (§2.10, fatia 10) ----------
+    //
+    // Núcleo sem janela sobre o serviço com settings temporário: o comando
+    // da palette abre a tela (saiu do conjunto pendente), cada mudança
+    // grava pelo serviço na hora e relê certo, pasta inválida não grava
+    // nada. O gesto físico (Ctrl+comma, cliques, digitação) é da sessão
+    // manual da QA, como nas fatias anteriores.
+
+    #[test]
+    fn settings_palette_command_opens_screen_and_only_graph_stays_pending() {
+        let (mut ws, _dir) = seeded_ws("set-pal");
+        let outcome = ws.palette_dispatch_core(PaletteAction::Command(PaletteCommand::Settings));
+        assert!(matches!(outcome, PaletteOutcome::OpenSettings));
+        assert!(ws.try_open_settings(None));
+        assert!(ws.settings_open);
+        // Settings aberta bloqueia a palette (modal dono do teclado).
+        assert!(!ws.try_open_palette(None));
+        // O grafo segue pendente honesto (toast, nunca finge sucesso).
+        let outcome = ws.palette_dispatch_core(PaletteAction::Command(PaletteCommand::ToggleGraph));
+        assert!(matches!(outcome, PaletteOutcome::Handled));
+        assert_eq!(ws.toasts.last().unwrap().text, "Abrir grafo — em breve");
+        let _returned = ws.settings_close_state();
+        assert!(!ws.settings_open);
+    }
+
+    #[test]
+    fn settings_changes_persist_through_service_and_reload() {
+        let (mut ws, dir) = seeded_ws("set-persist");
+        ws.settings_set_theme_dark_core(false);
+        ws.settings_set_accent_core(2);
+        ws.settings_set_accent_core(99); // fora da faixa: no-op
+        ws.settings_set_font_size_core(18.0);
+        ws.settings_set_reading_core(20.0);
+        ws.settings_set_autosave_core(1500);
+        ws.settings_ui.daily_draft = "Diarios".to_string();
+        ws.settings_ui.templates_draft = "a/b".to_string();
+        let err = ws.settings_commit_folders_core().unwrap_err();
+        assert_eq!(err, FolderField::Templates);
+
+        // Tokens da casca já aplicados na hora do gesto.
+        assert!(!ws.theme.dark, "tema claro ao vivo");
+        assert!((ws.theme.font_scale - 18.0 / 15.0).abs() < 0.001);
+
+        // Reload: um serviço novo sobre o mesmo settings.json temporário
+        // enxerga exatamente o que a tela gravou pelo serviço (§3.6).
+        let settings_path = dir.with_extension("settings-test.json");
+        let reopened =
+            EditorService::new_with_settings_path(Vault::open(dir.clone()).unwrap(), settings_path);
+        let saved = reopened.settings().clone();
+        assert_eq!(saved.theme, ThemeMode::Light);
+        assert_eq!(saved.accent, 2);
+        assert_eq!(saved.font_size, 18.0);
+        assert_eq!(saved.reading_size, 20.0);
+        assert_eq!(saved.autosave_ms, 1500);
+        assert_eq!(saved.daily_folder, "Diarios", "pasta válida gravou");
+        assert_eq!(
+            saved.templates_folder, "Templates",
+            "inválida não escreveu nada"
+        );
+    }
+
+    #[test]
+    fn settings_invalid_folder_shows_error_and_writes_nothing() {
+        let (mut ws, dir) = seeded_ws("set-folder");
+        ws.settings_ui.templates_draft = "..".to_string();
+        assert!(ws.settings_commit_folders_core().is_err());
+        assert_eq!(
+            ws.settings_ui.error(FolderField::Templates),
+            Some(crate::settings::FOLDER_ERROR),
+            "erro visível no campo"
+        );
+        assert_eq!(
+            ws.settings_ui.templates_draft, "Templates",
+            "draft revertido"
+        );
+        assert_eq!(ws.settings_working.templates_folder, "Templates");
+        let settings_path = dir.with_extension("settings-test.json");
+        let reopened =
+            EditorService::new_with_settings_path(Vault::open(dir.clone()).unwrap(), settings_path);
+        assert_eq!(reopened.settings().templates_folder, "Templates");
+    }
+
+    #[test]
+    fn settings_blocked_by_dialog_and_initial_dev_open() {
+        let (mut ws, _dir) = seeded_ws("set-block");
+        ws.dialog = Some(DialogState::new_folder(""));
+        assert!(!ws.try_open_settings(None), "diálogo aberto bloqueia");
+        assert!(!ws.settings_open);
+        ws.dialog = None;
+
+        ws.set_initial_settings(SettingsTab::General);
+        assert!(ws.settings_open);
+        assert_eq!(ws.settings_ui.tab, SettingsTab::General);
+        assert!(ws.settings_focus_pending);
+        assert_eq!(
+            ws.settings_close_state(),
+            None,
+            "abertura dev não guarda foco anterior"
+        );
+        assert!(!ws.settings_open);
     }
 }

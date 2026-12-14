@@ -3,7 +3,7 @@
 //! F2: spike do editor. F3: casca P0 mínima (Welcome + workspace com
 //! sidebar/abas/estado, modo leitura).
 //!
-//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=search|tags|outline|connections|favorites|today|tasks] [--search=<query>] [--tasks-done] [--tasks-project=<nome>] [--tasks-priority=<all|high|medium|low|none>] [--palette=<notes|actions|links>] [--palette-query=<texto>]`
+//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=search|tags|outline|connections|favorites|today|tasks] [--search=<query>] [--tasks-done] [--tasks-project=<nome>] [--tasks-priority=<all|high|medium|low|none>] [--palette=<notes|actions|links>] [--palette-query=<texto>] [--settings=<appearance|editor|general>] [--settings-accent=<0-3>]`
 //! - Sem caminho, abre o Welcome (ou a demo, com `--bench`).
 //! - Caminho para pasta abre o vault; para arquivo `.md`, o vault da pasta
 //!   pai com a nota aberta em aba (igual ao `nexus <vault>` do egui).
@@ -70,7 +70,8 @@ struct Cli {
     positional: Option<PathBuf>,
     bench: bool,
     quit_after_ms: Option<u64>,
-    theme_name: String,
+    /// Tema explícito (flag/env); `None` = vale o salvo nas Settings.
+    theme_name: Option<String>,
     shot: Option<PathBuf>,
     read: bool,
     demo_widgets: bool,
@@ -86,13 +87,18 @@ struct Cli {
     find_demo: bool,
     palette_tab: Option<palette::PaletteTab>,
     palette_query: Option<String>,
+    settings_tab: Option<settings::SettingsTab>,
+    settings_accent: Option<usize>,
 }
 
 fn parse_cli() -> Cli {
     let mut positional: Option<PathBuf> = None;
     let mut bench = false;
     let mut quit_after_ms = None;
-    let mut theme_name = std::env::var("NEXUS_GPUI_THEME").unwrap_or_else(|_| "dark".to_string());
+    // Tema explícito só quando o env existe (precedência da fatia 10: a
+    // flag/env é ferramenta dev e vence a sessão salva; sem ela, vale o
+    // `theme` persistido nas Settings).
+    let mut theme_name = std::env::var("NEXUS_GPUI_THEME").ok();
     let mut shot: Option<PathBuf> = None;
     let mut read = false;
     let mut demo_widgets = false;
@@ -108,6 +114,8 @@ fn parse_cli() -> Cli {
     let mut find_demo = false;
     let mut palette_tab: Option<palette::PaletteTab> = None;
     let mut palette_query: Option<String> = None;
+    let mut settings_tab: Option<settings::SettingsTab> = None;
+    let mut settings_accent: Option<usize> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -151,6 +159,12 @@ fn parse_cli() -> Cli {
             palette_tab = palette::PaletteTab::from_name(v);
         } else if let Some(v) = arg.strip_prefix("--palette-query=") {
             palette_query = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--settings=") {
+            // Dev/smoke (fatia 10): tela de Settings aberta na aba pedida.
+            settings_tab = settings::SettingsTab::from_name(v);
+        } else if let Some(v) = arg.strip_prefix("--settings-accent=") {
+            // Dev/smoke (fatia 10): acento inicial da captura, sem persistir.
+            settings_accent = v.parse().ok();
         } else if let Some(v) = arg.strip_prefix("--dialog=") {
             // Dev/smoke (F4 fatia 6): abre um diálogo sobre o vault demo
             // para captura --shot (new-note|new-folder|rename|trash|move).
@@ -170,7 +184,7 @@ fn parse_cli() -> Cli {
         } else if let Some(v) = arg.strip_prefix("--quit-after-ms=") {
             quit_after_ms = v.parse().ok();
         } else if let Some(v) = arg.strip_prefix("--theme=") {
-            theme_name = v.to_string();
+            theme_name = Some(v.to_string());
         } else if !arg.starts_with("--") && positional.is_none() {
             positional = Some(PathBuf::from(arg));
         }
@@ -196,6 +210,8 @@ fn parse_cli() -> Cli {
         find_demo,
         palette_tab,
         palette_query,
+        settings_tab,
+        settings_accent,
     }
 }
 
@@ -203,7 +219,20 @@ fn main() {
     let args = parse_cli();
     let started = std::time::Instant::now();
     let metrics_enabled = args.bench || std::env::var_os("NEXUS_GPUI_METRICS").is_some();
-    let theme = theme::Theme::by_name(&args.theme_name);
+    // Precedência do tema na abertura (fatia 10): flag `--theme` ou env
+    // `NEXUS_GPUI_THEME` explícitos vencem a sessão; sem eles, tema,
+    // acento e escala vêm das Settings salvas (contrato §3.6, leitura pelo
+    // serviço — nenhuma escrita aqui). `--settings-accent` é só captura.
+    let saved = nexus_service::workspace_service::load_settings();
+    let dark = match &args.theme_name {
+        Some(name) => name != "light",
+        None => saved.theme == nexus_storage::settings::ThemeMode::Dark,
+    };
+    let accent = args
+        .settings_accent
+        .filter(|i| *i < theme::ACCENTS.len())
+        .unwrap_or(saved.accent);
+    let theme = theme::Theme::new(dark, accent).with_font_size(saved.font_size);
 
     if let Some(shot) = &args.shot {
         if let Some(dir) = shot.parent() {
@@ -230,9 +259,13 @@ fn main() {
             || args.demo_widgets
             || args.panels
             || args.find_demo
-            || args.palette_tab.is_some() =>
+            || args.palette_tab.is_some()
+            || args.settings_tab.is_some() =>
         {
-            let file = if (args.panels || args.find_demo || args.palette_tab.is_some())
+            let file = if (args.panels
+                || args.find_demo
+                || args.palette_tab.is_some()
+                || args.settings_tab.is_some())
                 && !args.bench
                 && !args.demo_widgets
             {
@@ -258,7 +291,11 @@ fn main() {
             if args.demo_widgets {
                 ws_view.set_demo_widgets(true);
             }
-            if args.panels || args.find_demo || args.palette_tab.is_some() {
+            if args.panels
+                || args.find_demo
+                || args.palette_tab.is_some()
+                || args.settings_tab.is_some()
+            {
                 ws_view.set_panels_enabled(true);
                 ws_view.set_panel_shot_focus(true);
                 // Semente dev das capturas (favorito/recentes locais).
@@ -310,6 +347,9 @@ fn main() {
             }
             if let Some(tab) = args.palette_tab {
                 ws_view.set_initial_palette(tab, args.palette_query.as_deref().unwrap_or(""));
+            }
+            if let Some(tab) = args.settings_tab {
+                ws_view.set_initial_settings(tab);
             }
             let title = ws_view.vault_name().to_string();
             (Some(ws_view), pending, title)

@@ -174,7 +174,10 @@ impl Theme {
     /// inclusive os quirks fiéis: no claro, `accent_soft` é o tile sólido
     /// `#EEE9FF` e `selection` vem do Violeta (`PRIMARY`), não do acento.
     pub fn new(dark: bool, accent_idx: usize) -> Self {
-        let accent_hex = ACCENTS.get(accent_idx).map(|(_, c)| *c).unwrap_or(ACCENTS[0].1);
+        let accent_hex = ACCENTS
+            .get(accent_idx)
+            .map(|(_, c)| *c)
+            .unwrap_or(ACCENTS[0].1);
         let accent = rgb_of(accent_hex);
         let on_accent = hsla_of(readable_on(accent));
         if dark {
@@ -239,27 +242,24 @@ impl Theme {
     /// Ajusta `accent_text` pela regra AA sobre as superfícies reais
     /// (bg/panel/card/rail + `accent_soft` sólido no claro), como no egui.
     fn with_accent_text(mut self) -> Self {
-        let accent = rgb_of(ACCENTS
-            .iter()
-            .find(|(_, hex)| {
-                let this: Rgb = {
-                    let r: Rgba = self.accent.into();
-                    (
-                        (r.r * 255.0).round() as u8,
-                        (r.g * 255.0).round() as u8,
-                        (r.b * 255.0).round() as u8,
-                    )
-                };
-                rgb_of(*hex) == this
-            })
-            .map(|(_, hex)| *hex)
-            .unwrap_or(ACCENTS[0].1));
-        let mut surfaces = [
-            self.bg,
-            self.panel,
-            self.card,
-            self.rail_surface(),
-        ];
+        let accent = rgb_of(
+            ACCENTS
+                .iter()
+                .find(|(_, hex)| {
+                    let this: Rgb = {
+                        let r: Rgba = self.accent.into();
+                        (
+                            (r.r * 255.0).round() as u8,
+                            (r.g * 255.0).round() as u8,
+                            (r.b * 255.0).round() as u8,
+                        )
+                    };
+                    rgb_of(*hex) == this
+                })
+                .map(|(_, hex)| *hex)
+                .unwrap_or(ACCENTS[0].1),
+        );
+        let mut surfaces = [self.bg, self.panel, self.card, self.rail_surface()];
         if !self.dark {
             surfaces[3] = self.accent_soft;
             let soft = surfaces[3];
@@ -296,14 +296,18 @@ impl Theme {
         self
     }
 
+    // Atalhos dos testes (produção usa `new`+`with_font_size` na abertura).
+    #[allow(dead_code)]
     pub fn dark() -> Self {
         Self::new(true, 0)
     }
 
+    #[allow(dead_code)]
     pub fn light() -> Self {
         Self::new(false, 0)
     }
 
+    #[allow(dead_code)]
     pub fn by_name(name: &str) -> Self {
         if name == "light" {
             Self::light()
@@ -353,7 +357,11 @@ mod tests {
                 ("card", p.card),
                 ("rail", p.rail_surface()),
             ] {
-                assert_aa(&format!("{theme}/{name} text/{label}"), to_rgb(p.text), to_rgb(surface));
+                assert_aa(
+                    &format!("{theme}/{name} text/{label}"),
+                    to_rgb(p.text),
+                    to_rgb(surface),
+                );
                 assert_aa(
                     &format!("{theme}/{name} accent_text/{label}"),
                     to_rgb(p.accent_text),
@@ -367,13 +375,29 @@ mod tests {
                     to_rgb(p.accent_soft),
                 );
             }
-            assert_aa(&format!("{theme}/{name} muted"), to_rgb(p.muted), to_rgb(p.panel));
-            assert_aa(&format!("{theme}/{name} faint"), to_rgb(p.faint), to_rgb(p.panel));
-            assert_aa(&format!("{theme}/{name} on_accent"), to_rgb(p.on_accent), accent);
+            assert_aa(
+                &format!("{theme}/{name} muted"),
+                to_rgb(p.muted),
+                to_rgb(p.panel),
+            );
+            assert_aa(
+                &format!("{theme}/{name} faint"),
+                to_rgb(p.faint),
+                to_rgb(p.panel),
+            );
+            assert_aa(
+                &format!("{theme}/{name} on_accent"),
+                to_rgb(p.on_accent),
+                accent,
+            );
             assert_aa(
                 &format!("{theme}/{name} on_danger"),
                 to_rgb(hsla_of(readable_on(rgb_of(0xd85d5d)))),
-                if p.dark { rgb_of(0xf87171) } else { rgb_of(0xd85d5d) },
+                if p.dark {
+                    rgb_of(0xf87171)
+                } else {
+                    rgb_of(0xd85d5d)
+                },
             );
         }
     }

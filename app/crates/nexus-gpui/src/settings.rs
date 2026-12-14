@@ -46,11 +46,7 @@ impl SettingsTab {
         ];
         let i = all.iter().position(|t| *t == self).unwrap_or(0);
         let n = all.len();
-        all[if next {
-            (i + 1) % n
-        } else {
-            (i + n - 1) % n
-        }]
+        all[if next { (i + 1) % n } else { (i + n - 1) % n }]
     }
 }
 
@@ -146,7 +142,7 @@ impl SettingsUiState {
         }
     }
 
-    fn set_error(&mut self, field: FolderField, error: Option<String>) {
+    pub fn set_error(&mut self, field: FolderField, error: Option<String>) {
         match field {
             FolderField::Daily => self.daily_error = error,
             FolderField::Templates => self.templates_error = error,
@@ -247,6 +243,7 @@ pub fn step_autosave_ms(v: u64, dir: i32) -> u64 {
 // Tabela campo -> efeito (relatório da fatia 10; o teste trava o declarado).
 
 /// `(campo, status, nota)` — o que cada campo FAZ de verdade nesta fatia.
+#[allow(dead_code)] // consumido pelos testes / gate de animações futuras
 pub const FIELD_STATUS: &[(&str, &str, &str)] = &[
     (
         "theme",
@@ -299,6 +296,7 @@ pub const FIELD_STATUS: &[(&str, &str, &str)] = &[
 // Reduced-motion (porte de `theme.rs::prefers_reduced_motion` do egui).
 
 /// Valores do override `NEXUS_REDUCED_MOTION` que optam explicitamente.
+#[allow(dead_code)] // consumido pelos testes / gate de animações futuras
 pub fn env_override_says_reduced(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -307,6 +305,7 @@ pub fn env_override_says_reduced(value: &str) -> bool {
 }
 
 /// Parse da seção `[KDE]` de um `kdeglobals` (fatorado para teste).
+#[allow(dead_code)] // consumido pelos testes / gate de animações futuras
 pub fn kde_globals_text_disables_animations(text: &str) -> bool {
     let mut in_kde_section = false;
     for line in text.lines() {
@@ -328,13 +327,13 @@ pub fn kde_globals_text_disables_animations(text: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)] // consumido pelos testes / gate de animações futuras
 fn kde_globals_disables_animations() -> bool {
     let dir = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|path| std::path::Path::new(path).is_absolute())
         .map(std::path::PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|home| std::path::PathBuf::from(home).join(".config"))
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
         });
     let Some(dir) = dir else {
         return false;
@@ -348,6 +347,7 @@ fn kde_globals_disables_animations() -> bool {
 /// Programa helper com prazo compartilhado (como no egui): helper lento ou
 /// quebrado nunca segura a abertura; o resultado é simplesmente descartado.
 #[cfg(target_os = "linux")]
+#[allow(dead_code)] // consumido pelos testes / gate de animações futuras
 fn probe_stdout(program: &str, args: &[&str]) -> Option<Vec<u8>> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
     let program = program.to_owned();
@@ -372,6 +372,7 @@ fn probe_stdout(program: &str, args: &[&str]) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)] // consumido pelos testes / gate de animações futuras
 fn desktop_prefers_reduced_motion() -> bool {
     // GNOME/GTK: o mesmo switch de "reduzir animações" dos apps.
     if let Some(output) = probe_stdout(
@@ -401,6 +402,7 @@ fn desktop_prefers_reduced_motion() -> bool {
 /// casca GPUI anima (o toast aparece estático), então o efeito prático é
 /// nulo até haver animação para desligar — a detecção fica portada e
 /// testada pelas regras puras acima.
+#[allow(dead_code)] // consumido pelos testes / gate de animações futuras
 pub fn prefers_reduced_motion() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
@@ -426,7 +428,16 @@ mod tests {
 
     #[test]
     fn folder_segment_rejects_separator_dotdot_and_empty() {
-        for bad in ["a/b", "a\\b", "..", "../x", "", "   ", "/abs", "pasta..aninhada"] {
+        for bad in [
+            "a/b",
+            "a\\b",
+            "..",
+            "../x",
+            "",
+            "   ",
+            "/abs",
+            "pasta..aninhada",
+        ] {
             assert_eq!(
                 commit_folder(bad),
                 Err(FOLDER_ERROR.to_string()),
@@ -509,7 +520,10 @@ mod tests {
 
     #[test]
     fn settings_tabs_cycle_and_parse_dev_names() {
-        assert_eq!(SettingsTab::from_name("appearance"), Some(SettingsTab::Appearance));
+        assert_eq!(
+            SettingsTab::from_name("appearance"),
+            Some(SettingsTab::Appearance)
+        );
         assert_eq!(SettingsTab::from_name("editor"), Some(SettingsTab::Editor));
         assert_eq!(SettingsTab::from_name("geral"), Some(SettingsTab::General));
         assert_eq!(SettingsTab::from_name("xyz"), None);
@@ -541,8 +555,14 @@ mod tests {
         // Nenhum campo finge efeito que não tem: todo status é um dos três.
         for (campo, status, _) in FIELD_STATUS {
             assert!(
-                ["aplicado ao vivo + persistido", "persistido", "persistido; disparo pendente", "persistido; tela pendente", "detecção portada; sem superfície animada hoje"]
-                    .contains(status),
+                [
+                    "aplicado ao vivo + persistido",
+                    "persistido",
+                    "persistido; disparo pendente",
+                    "persistido; tela pendente",
+                    "detecção portada; sem superfície animada hoje"
+                ]
+                .contains(status),
                 "{campo}: status inesperado {status}"
             );
         }
@@ -553,8 +573,13 @@ mod tests {
         for value in ["1", "true", "TRUE", " Yes ", "on", "ON", "yes"] {
             assert!(env_override_says_reduced(value), "{value:?} deveria optar");
         }
-        for value in ["0", "false", "no", "off", "", "   ", "maybe", "2", "enabled"] {
-            assert!(!env_override_says_reduced(value), "{value:?} não deveria optar");
+        for value in [
+            "0", "false", "no", "off", "", "   ", "maybe", "2", "enabled",
+        ] {
+            assert!(
+                !env_override_says_reduced(value),
+                "{value:?} não deveria optar"
+            );
         }
     }
 
