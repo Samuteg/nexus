@@ -2312,6 +2312,9 @@ impl WorkspaceView {
     /// Dev para captura (`--graph[|-large|-orphans]`, fatia 11): grafo
     /// aberto (com o filtro de órfãs se pedido) sobre o vault demo.
     pub fn set_initial_graph(&mut self, orphans_only: bool) {
+        // Captura dev: o inspector do grafo ocupa a lateral; o painel
+        // direito de painéis fecharia a tela só para a foto.
+        self.panels.open = false;
         if !self.graph_open {
             self.toggle_graph_core();
         }
@@ -6136,13 +6139,55 @@ impl WorkspaceView {
                     .child(format!("Truncado: limite de {GRAPH_LIMIT} notas")),
             );
         }
-        toolbar = toolbar.child(div().flex_1()).child(widgets::ghost_button(
-            "graph-back",
-            "Voltar ao editor",
-            &theme,
-            false,
-            cx.listener(|this, _ev, window, cx| this.close_graph(window, cx)),
-        ));
+        // Zoom no fluxo da toolbar (o `zoom_overlay` flutuante do egui
+        // como referência visual; pill absoluta sobre o elemento
+        // customizado não renderizou neste pin — nada de controle
+        // invisível, o grupo mora na toolbar como os demais botões).
+        toolbar = toolbar
+            .child(div().flex_1())
+            .child(
+                graph_pill_button(&theme, "graph-zoom-out", "-".to_string(), 30.0).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.graph.borrow_mut().zoom_at(Pos::ZERO, 1.0 / ZOOM_STEP);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                div()
+                    .w(px(44.0))
+                    .text_center()
+                    .text_size(tsz(&theme, 12.0))
+                    .text_color(theme.muted)
+                    .child(format!("{:.0}%", zoom * 100.0)),
+            )
+            .child(
+                graph_pill_button(&theme, "graph-zoom-in", "+".to_string(), 30.0).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.graph.borrow_mut().zoom_at(Pos::ZERO, ZOOM_STEP);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                graph_pill_button(&theme, "graph-fit", "Ajustar".to_string(), 58.0).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.graph.borrow_mut().fit_requested = true;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(div().w(px(6.0)))
+            .child(widgets::ghost_button(
+                "graph-back",
+                "Voltar ao editor",
+                &theme,
+                false,
+                cx.listener(|this, _ev, window, cx| this.close_graph(window, cx)),
+            ));
 
         // --- canvas --------------------------------------------------
         let mut canvas = div()
@@ -6161,96 +6206,40 @@ impl WorkspaceView {
         if let Some(handle) = &self.graph_focus {
             canvas = canvas.track_focus(handle);
         }
-        // Zoom pill flutuante (o `zoom_overlay` do egui): −, %, +, Ajustar.
-        // Cada botão para a propagação — clique na pill não pan nem abre nó.
-        let pill = div()
-            .absolute()
-            .left(px(12.0))
-            .bottom(px(12.0))
+        let mut canvas_wrap = div()
+            .relative()
+            .flex_1()
+            .h_full()
             .flex()
-            .items_center()
-            .gap(px(2.0))
-            .p(px(4.0))
-            .rounded(px(10.0))
-            .bg(theme.card)
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                graph_pill_button(&theme, "graph-zoom-out", "-".to_string(), 32.0).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _ev, _window, cx| {
-                        cx.stop_propagation();
-                        this.graph.borrow_mut().zoom_at(Pos::ZERO, 1.0 / ZOOM_STEP);
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
+            .flex_col()
+            .child(canvas);
+        // Avisos de vazio em faixa no fluxo (sob o canvas): overlay
+        // absoluto sobre o elemento customizado não renderiza neste pin.
+        let empty_msg: Option<String> = if layout_nodes == 0 {
+            Some(if self.panels.is_building() {
+                "Construindo o índice…".to_string()
+            } else {
+                "Nenhuma nota no vault para mostrar no grafo.".to_string()
+            })
+        } else if visible.is_empty() {
+            Some("Nenhum nó passa nos filtros — Limpar no inspector".to_string())
+        } else {
+            None
+        };
+        if let Some(msg) = empty_msg {
+            canvas_wrap = canvas_wrap.child(
                 div()
-                    .w(px(46.0))
-                    .text_center()
+                    .h(px(28.0))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme.card)
+                    .border_t_1()
+                    .border_color(theme.border)
                     .text_size(tsz(&theme, 12.0))
                     .text_color(theme.muted)
-                    .child(format!("{:.0}%", zoom * 100.0)),
-            )
-            .child(
-                graph_pill_button(&theme, "graph-zoom-in", "+".to_string(), 32.0).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _ev, _window, cx| {
-                        cx.stop_propagation();
-                        this.graph.borrow_mut().zoom_at(Pos::ZERO, ZOOM_STEP);
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                graph_pill_button(&theme, "graph-fit", "Ajustar".to_string(), 58.0).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _ev, _window, cx| {
-                        cx.stop_propagation();
-                        this.graph.borrow_mut().fit_requested = true;
-                        cx.notify();
-                    }),
-                ),
-            );
-        canvas = canvas.child(pill);
-        if layout_nodes == 0 {
-            let msg = if self.panels.is_building() {
-                "Construindo o índice…"
-            } else {
-                "Nenhuma nota no vault para mostrar no grafo."
-            };
-            canvas = canvas.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(tsz(&theme, 13.0))
-                    .text_color(theme.muted)
                     .child(msg),
-            );
-        } else if visible.is_empty() {
-            canvas = canvas.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .px(px(14.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(theme.card)
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_size(tsz(&theme, 12.0))
-                            .text_color(theme.muted)
-                            .child("Nenhum nó passa nos filtros — Limpar no inspector"),
-                    ),
             );
         }
 
@@ -6642,7 +6631,7 @@ impl WorkspaceView {
             .w_full()
             .flex()
             .flex_row()
-            .child(canvas)
+            .child(canvas_wrap)
             .child(inspector);
         div()
             .flex_1()
