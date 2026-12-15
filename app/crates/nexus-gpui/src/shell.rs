@@ -89,6 +89,10 @@ pub fn demo_vault_dir() -> PathBuf {
 pub fn panels_demo_vault_dir() -> PathBuf {
     let dir = std::env::temp_dir().join("nexus-gpui-panels-demo");
     let _ = std::fs::create_dir_all(&dir);
+    // Fatia 15: journals de recovery de capturas anteriores não vazam para
+    // a próxima semente (o vault demo renasce determinístico a cada uso).
+    let journals = dir.join(".nexus").join("recovery");
+    let _ = std::fs::remove_dir_all(&journals);
     // Fatia 7: as notas demo ganham tarefas com prioridade/prazo/projeto e
     // concluídas para as capturas do painel de Tarefas terem dado real.
     let today = nexus_storage::vault::today_key();
@@ -4599,16 +4603,21 @@ impl WorkspaceView {
                     }
                 }
                 ServiceEvent::ExternalChangeDetected { rel } => {
+                    let is_active = self.active_tab().is_some_and(|t| t.rel == rel);
                     if let Some(tab) = self.tabs.iter().find(|t| t.rel == rel) {
                         let view = tab.view.clone();
                         let owned = ServiceEvent::ExternalChangeDetected { rel: rel.clone() };
                         view.update(cx, |v, _cx| v.on_service_event(&owned));
                     }
-                    self.push_toast(
-                        ToastKind::Warning,
-                        "Mudança externa detectada",
-                        Some(format!("{rel} mudou no disco")),
-                    );
+                    // Na aba ativa o banner já pergunta; toast só avisa
+                    // quem está olhando outra aba (fatia 15).
+                    if !is_active {
+                        self.push_toast(
+                            ToastKind::Warning,
+                            "Mudança externa detectada",
+                            Some(format!("{rel} mudou no disco")),
+                        );
+                    }
                 }
                 // O estado autoritativo vem de `index_state()` no refresh.
                 ServiceEvent::IndexStateChanged { .. } => {}
@@ -4653,6 +4662,7 @@ impl WorkspaceView {
     fn session_tick(&mut self, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
         let interval_ms = crate::settings::clamp_autosave_ms(self.settings_working.autosave_ms);
+        let active_rel = self.active_tab().map(|t| t.rel.clone());
         let mut changed = false;
         let tabs: Vec<(String, Entity<EditorView>)> = self
             .tabs
@@ -4670,11 +4680,15 @@ impl WorkspaceView {
                 Ok(AutosaveOutcome::Idle) => {}
                 Err(message) => {
                     changed = true;
-                    self.push_toast(
-                        ToastKind::Error,
-                        "Erro ao salvar (autosave)",
-                        Some(format!("{rel}: {message}")),
-                    );
+                    // Na aba ativa o erro já virou banner (conflito ou retry);
+                    // toast só avisa quem está em outra aba.
+                    if active_rel.as_deref() != Some(rel.as_str()) {
+                        self.push_toast(
+                            ToastKind::Error,
+                            "Erro ao salvar (autosave)",
+                            Some(format!("{rel}: {message}")),
+                        );
+                    }
                 }
             }
             changed |= recovered;
