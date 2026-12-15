@@ -1,0 +1,8 @@
+G16 gates @ 1fca185 (worktree /home/void/qa-g16-properties)
+CARGO_TARGET_DIR=/home/void/Projects/nexus/app/target (cache compartilhada de dependencias)
+fmt: 0
+build: 0 (2m13s)
+test: 0 (524 passed / 1 ignored; nexus-gpui 212)
+clippy --workspace --all-targets -- -D warnings: 0 (12.93s)
+finished 2026-12-14T22:44:58Z
+recount 2026-12-15: 113+0+55+212+63+81 = 524; ignored 1 (nexus-storage)
