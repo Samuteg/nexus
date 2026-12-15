@@ -1,0 +1,27 @@
+   Compiling foldhash v0.1.5
+   Compiling libsqlite3-sys v0.32.0
+   Compiling dirs-sys v0.4.1
+error: failed to run custom build command for `libsqlite3-sys v0.32.0`
+
+Caused by:
+  process didn't exit successfully: `/tmp/opencode/nexus-f4-conflict/app/target/debug/build/libsqlite3-sys/19eb3e25b4450f93/out/build_script_build` (exit status: 101)
+  --- stdout
+  cargo:rerun-if-env-changed=LIBSQLITE3_SYS_USE_PKG_CONFIG
+
+  --- stderr
+
+  thread 'main' (21640) panicked at /home/void/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libsqlite3-sys-0.32.0/build.rs:36:35:
+  Could not copy bindings to output directory: Os { code: 28, kind: StorageFull, message: "No space left on device" }
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+warning: build failed, waiting for other jobs to finish...
+error: failed to write `/tmp/opencode/nexus-f4-conflict/app/target/debug/build/dirs-sys/a81d9f0798c7f344/fingerprint/invoked.timestamp`
+
+Caused by:
+  No space left on device (os error 28)
+error: could not compile `foldhash` (lib)
+
+Caused by:
+  No space left on device (os error 28)
+
+Caused by:
+  failed to parse process output: `/home/void/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc --crate-name foldhash --edition=2021 /home/void/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/foldhash-0.1.5/src/lib.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent --crate-type lib --emit=dep-info,metadata,link -C opt-level=2 -C embed-bitcode=no -C debuginfo=2 -C debug-assertions=on --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values("default", "std"))' -C metadata=4a5fa0af75967161 -C extra-filename=-df46b2717d86f50b --out-dir /tmp/opencode/nexus-f4-conflict/app/target/debug/build/foldhash/df46b2717d86f50b/out --cap-lints allow -C target-feature=-crt-static --force-warn=unused_crate_dependencies` (exit status: 1)

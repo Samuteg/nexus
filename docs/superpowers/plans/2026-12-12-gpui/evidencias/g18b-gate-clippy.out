@@ -1,0 +1,6 @@
+    Checking nexus-core v0.1.0 (/home/void/qa-g18-conflict/app/crates/nexus-core)
+   Compiling nexus-gpui v0.1.0 (/home/void/qa-g18-conflict/app/crates/nexus-gpui)
+    Checking nexus-storage v0.1.0 (/home/void/qa-g18-conflict/app/crates/nexus-storage)
+    Checking nexus-service v0.1.0 (/home/void/qa-g18-conflict/app/crates/nexus-service)
+    Checking nexus v0.1.0 (/home/void/qa-g18-conflict/app/crates/nexus-ui)
+    Finished `dev` profile [optimized + debuginfo] target(s) in 22.82s
