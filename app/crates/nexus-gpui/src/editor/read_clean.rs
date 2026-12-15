@@ -44,7 +44,39 @@ pub struct CleanLine {
 impl CleanLine {
     /// Projeta `source` (uma linha lógica, sem `\n`/`\r` final).
     pub fn project(source: &str) -> Self {
-        let hidden = hidden_ranges(source);
+        Self::from_hidden(source, hidden_ranges(source))
+    }
+
+    /// Projeta uma linha de TABELA (fatia 14): mesma limpeza inline da
+    /// prosa, mais os `|` separadores de célula escondidos (fora de code
+    /// spans). O display é a subsequência visível da fonte — pipes somem,
+    /// os espaços ao redor ficam, então as células se leem separadas sem
+    /// o shaping por bloco do egui (decisão registrada no módulo do
+    /// editor: a linha lógica sustenta a tabela como subtexto limpo).
+    pub fn project_table(source: &str) -> Self {
+        let mut hidden = hidden_ranges(source);
+        let mut in_code = false;
+        for (i, c) in source.char_indices() {
+            match c {
+                '`' => in_code = !in_code,
+                '|' if !in_code => hidden.push(i..i + 1),
+                _ => {}
+            }
+        }
+        hidden.sort_by_key(|r| r.start);
+        // Funde sobreposições (o scanner inline nunca esconde `|`, mas a
+        // fusão mantém o invariante de `visible_ranges` para qualquer par).
+        let mut merged: Vec<Range<usize>> = Vec::new();
+        for r in hidden {
+            match merged.last_mut() {
+                Some(last) if r.start < last.end => last.end = last.end.max(r.end),
+                _ => merged.push(r),
+            }
+        }
+        Self::from_hidden(source, merged)
+    }
+
+    fn from_hidden(source: &str, hidden: Vec<Range<usize>>) -> Self {
         let clean = CleanLine {
             display: String::new(),
             source_len: source.len(),
@@ -115,6 +147,164 @@ impl CleanLine {
         }
         s - hidden_before
     }
+}
+
+// ------------------------------------------------- links clicáveis (fatia 14)
+//
+// Hit-test puro do Read (§2.6): o scanner varre a linha-fonte com a mesma
+// precedência do shaping (código inline vence tudo; nada dentro dele é
+// link) e devolve os trechos VISÍVEIS clicáveis em offsets da FONTE. Quem
+// chama traduz o ponto do mouse para byte da fonte (PaintedLine já faz
+// display→fonte) e pergunta `link_at` — emoji/CJK são só bytes comuns
+// aqui, nenhum corte de codepoint acontece porque os ranges nascem de
+// índices de constructos ASCII (`[[`, `](`, `)`).
+
+/// Para onde um trecho clicável do Read leva (a casca executa).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadLinkKind {
+    /// `[[alvo]]` / `[[alvo|rótulo]]`: a casca resolve; quebrado abre o
+    /// diálogo Link da fatia 12.
+    Wiki { target: String },
+    /// `[texto](url)`: abre no sistema.
+    Url(String),
+    /// `![alt](alvo)`: reportado para teste/paridade; no Read inline o
+    /// egui não torna a imagem clicável (só o alt aparece).
+    Image { target: String },
+}
+
+/// Um trecho visível clicável de uma linha, em bytes da fonte.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadLinkSpan {
+    /// Range do rótulo visível na fonte (o que o leitor vê e clica).
+    pub source: Range<usize>,
+    pub kind: ReadLinkKind,
+}
+
+/// Trechos clicáveis de `source` (uma linha lógica), em ordem.
+pub fn link_spans(source: &str) -> Vec<ReadLinkSpan> {
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < source.len() {
+        let rest = &source[i..];
+
+        // Código inline vence: nada dentro é link.
+        if let Some(after_tick) = rest.strip_prefix('`') {
+            if let Some(rel) = after_tick.find('`') {
+                i += 1 + rel + 2;
+                continue;
+            }
+        }
+
+        // [[alvo]] / [[alvo|rótulo]] — o alvo perde alias e fragmento.
+        if let Some(after_brackets) = rest.strip_prefix("[[") {
+            if let Some(rel) = after_brackets.find("]]") {
+                let content_start = i + 2;
+                let content_end = content_start + rel;
+                let content = &source[content_start..content_end];
+                let (target_part, visible) = match content.find('|') {
+                    Some(pipe) => (&content[..pipe], (content_start + pipe + 1)..content_end),
+                    None => (content, content_start..content_end),
+                };
+                let target = target_part
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !target.is_empty() && visible.start < visible.end {
+                    spans.push(ReadLinkSpan {
+                        source: visible,
+                        kind: ReadLinkKind::Wiki { target },
+                    });
+                }
+                i = content_end + 2;
+                continue;
+            }
+        }
+
+        // Imagem/link Markdown.
+        let (is_image, bracket) = if let Some(after) = rest.strip_prefix("![") {
+            let _ = after;
+            (true, 2usize)
+        } else if rest.starts_with('[') {
+            (false, 1usize)
+        } else {
+            (false, 0usize)
+        };
+        if bracket > 0 {
+            if let Some(close_rel) = rest.find("](") {
+                if close_rel >= bracket {
+                    let open_paren = i + close_rel + 2;
+                    if let Some(end_rel) = source[open_paren..].find(')') {
+                        let label = (i + bracket)..(i + close_rel);
+                        let inside = &source[open_paren..open_paren + end_rel];
+                        // Dentro dos parênteses: destino (+ título opcional).
+                        let dest = inside.split_whitespace().next().unwrap_or("");
+                        if !dest.is_empty() && label.start < label.end {
+                            let kind = if is_image {
+                                ReadLinkKind::Image {
+                                    target: dest.to_string(),
+                                }
+                            } else {
+                                ReadLinkKind::Url(dest.to_string())
+                            };
+                            spans.push(ReadLinkSpan {
+                                source: label,
+                                kind,
+                            });
+                        }
+                        i = open_paren + end_rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        i += rest.chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+    spans
+}
+
+/// O trecho clicável que contém `byte` (offset da fonte na linha), se houver.
+pub fn link_at(spans: &[ReadLinkSpan], byte: usize) -> Option<&ReadLinkSpan> {
+    spans
+        .iter()
+        .find(|s| byte >= s.source.start && byte < s.source.end)
+}
+
+/// Checkbox de tarefa sob `byte` (offset da fonte NA LINHA): devolve o
+/// estado atual (`true` = `[x]`). A faixa `[`..=`]` espelha o alvo do
+/// clique em edição (`task_toggle_at` do F-07); clicar no texto não conta.
+pub fn task_checkbox_at(source: &str, byte: usize) -> Option<bool> {
+    let after = task_prefix_end(source, 0)?;
+    // Reencontra os colchetes dentro do prefixo da tarefa.
+    let prefix = &source[..after];
+    let open_rel = prefix.rfind('[')?;
+    let close_rel = prefix.rfind(']')?;
+    if byte < open_rel || byte > close_rel {
+        return None;
+    }
+    match prefix[open_rel + 1..close_rel].chars().next()? {
+        ' ' => Some(false),
+        'x' | 'X' => Some(true),
+        _ => None,
+    }
+}
+
+/// Display de um bloco de imagem no Read (fatia 14): sem render real de
+/// imagem nesta fatia — o alt como `[imagem: alt]`, como o inline do egui.
+pub fn image_block_display(alt: &str) -> String {
+    format!("[imagem: {alt}]")
+}
+
+/// Data do disco do metadado do Read (`DD/MM/YYYY`), espelho do
+/// `disk_date` do egui: mtime pré-epoch não tem data honesta — `None`.
+pub fn disk_date(mtime: std::time::SystemTime) -> Option<String> {
+    let secs = mtime.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    nexus_core::clock::timestamp(secs)
+        .split(' ')
+        .next()
+        .map(str::to_string)
 }
 
 /// Intervalos (relativos à linha) cuja sintaxe some no modo leitura.
@@ -501,5 +691,142 @@ mod tests {
         let clean = CleanLine::project(&source);
         assert_eq!(source, before);
         assert_eq!(clean.display, "Título com negrito e link");
+    }
+
+    // ---- fatia 14: links clicáveis, tabela, imagem, metadados ----
+
+    #[test]
+    fn link_spans_finds_wiki_url_and_image_with_visible_ranges() {
+        let source = "ver [[viagem]] e [o site](https://x.dev) e ![foto](img/1.png) fim";
+        let spans = link_spans(source);
+        assert_eq!(spans.len(), 3);
+        // Wiki sem alias: visível = o alvo dentro dos colchetes.
+        let wiki = &spans[0];
+        assert_eq!(&source[wiki.source.clone()], "viagem");
+        assert_eq!(
+            wiki.kind,
+            ReadLinkKind::Wiki {
+                target: "viagem".to_string()
+            }
+        );
+        // URL: visível = o rótulo; destino sem os parênteses.
+        let url = &spans[1];
+        assert_eq!(&source[url.source.clone()], "o site");
+        assert_eq!(url.kind, ReadLinkKind::Url("https://x.dev".to_string()));
+        // Imagem: visível = o alt.
+        let img = &spans[2];
+        assert_eq!(&source[img.source.clone()], "foto");
+        assert_eq!(
+            img.kind,
+            ReadLinkKind::Image {
+                target: "img/1.png".to_string()
+            }
+        );
+        // Hit-test por byte: dentro acerta, fora (nos marcadores) não.
+        assert!(link_at(&spans, source.find("viagem").unwrap()).is_some());
+        assert!(link_at(&spans, source.find("[[").unwrap()).is_none());
+        assert!(link_at(&spans, source.find("https://").unwrap()).is_none());
+        assert!(link_at(&spans, 0).is_none());
+    }
+
+    #[test]
+    fn link_spans_alias_and_fragment_and_code_span_exclusion() {
+        let source = "[[nota|o rótulo]] e [[alvo#seção]] e `[[não-link]]` e [[日本語 🐴]]";
+        let spans = link_spans(source);
+        assert_eq!(spans.len(), 3, "{spans:?}");
+        // Com alias: visível é o rótulo, alvo é a parte antes do |.
+        assert_eq!(&source[spans[0].source.clone()], "o rótulo");
+        assert_eq!(
+            spans[0].kind,
+            ReadLinkKind::Wiki {
+                target: "nota".to_string()
+            }
+        );
+        // Com fragmento: alvo sem o #seção.
+        assert_eq!(
+            spans[1].kind,
+            ReadLinkKind::Wiki {
+                target: "alvo".to_string()
+            }
+        );
+        // Código inline vence: [[não-link]] dentro de crases não é link.
+        assert!(link_at(&spans, source.find("não-link").unwrap()).is_none());
+        // Emoji/CJK no alvo: ranges em bytes, sem corte de codepoint.
+        assert_eq!(
+            spans[2].kind,
+            ReadLinkKind::Wiki {
+                target: "日本語 🐴".to_string()
+            }
+        );
+        let at = source.find("日本語").unwrap();
+        assert!(link_at(&spans, at).is_some());
+        assert_eq!(&source[spans[2].source.clone()], "日本語 🐴");
+    }
+
+    #[test]
+    fn task_checkbox_hit_test_only_on_marker() {
+        let open = "- [ ] comprar pão 🐴";
+        let open_at = open.find('[').unwrap();
+        assert_eq!(task_checkbox_at(open, open_at), Some(false));
+        assert_eq!(task_checkbox_at(open, open_at + 1), Some(false));
+        assert_eq!(task_checkbox_at(open, open_at + 2), Some(false));
+        // No texto da tarefa ou no bullet: nada (só o checkbox clica).
+        assert_eq!(task_checkbox_at(open, open.find("comprar").unwrap()), None);
+        assert_eq!(task_checkbox_at(open, 0), None);
+        let done = "  - [x] feito";
+        assert_eq!(
+            task_checkbox_at(done, done.find('[').unwrap() + 1),
+            Some(true)
+        );
+        let upper = "* [X] feito";
+        assert_eq!(
+            task_checkbox_at(upper, upper.find('[').unwrap() + 1),
+            Some(true)
+        );
+        assert_eq!(task_checkbox_at("texto [ ] não é tarefa", 6), None);
+        assert_eq!(task_checkbox_at("- sem checkbox", 2), None);
+    }
+
+    #[test]
+    fn table_line_hides_pipes_and_cleans_cells() {
+        let clean = CleanLine::project_table("| Nome | Preço |");
+        assert_eq!(clean.display, " Nome  Preço ");
+        assert_eq!(
+            clean.display_to_source(1),
+            "| Nome | Preço |".find("Nome").unwrap(),
+            "display->fonte cai no início da célula"
+        );
+        // Ênfase/link dentro da célula limpam igual à prosa.
+        let cell = CleanLine::project_table("| **negrito** | [[nota]] |");
+        assert_eq!(cell.display, " negrito  nota ");
+        // Pipe dentro de code span na célula NÃO some.
+        let code = CleanLine::project_table("| `a|b` | x |");
+        assert!(code.display.contains("a|b"), "{}", code.display);
+        // Linha comum (sem pipes) projeta igual à prosa.
+        assert_eq!(
+            CleanLine::project_table("**forte**").display,
+            CleanLine::project("**forte**").display
+        );
+    }
+
+    #[test]
+    fn image_block_display_and_disk_date() {
+        assert_eq!(
+            image_block_display("foto do bolo"),
+            "[imagem: foto do bolo]"
+        );
+        assert_eq!(image_block_display(""), "[imagem: ]");
+        // Espelho do egui: DD/MM/YYYY do mtime; pré-epoch sem data honesta.
+        let mtime =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let date = disk_date(mtime).expect("mtime válido formata");
+        let parts: Vec<&str> = date.split('/').collect();
+        assert_eq!(parts.len(), 3, "{date}");
+        assert_eq!(parts[0].len(), 2);
+        assert_eq!(parts[2].len(), 4);
+        assert_eq!(
+            disk_date(std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(1)),
+            None
+        );
     }
 }
