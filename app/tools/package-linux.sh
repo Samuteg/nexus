@@ -40,9 +40,9 @@ while [ $# -gt 0 ]; do
 done
 
 # Versão direto do Cargo.toml do binário (sem hardcode).
-VERSION="$(sed -nE 's/^version = "(.+)"$/\1/p' crates/nexus-ui/Cargo.toml | head -n1)"
+VERSION="$(sed -nE 's/^version = "(.+)"$/\1/p' crates/nexus-gpui/Cargo.toml | head -n1)"
 if [ -z "$VERSION" ]; then
-  echo "erro: não achei 'version' em crates/nexus-ui/Cargo.toml" >&2
+  echo "erro: não achei 'version' em crates/nexus-gpui/Cargo.toml" >&2
   exit 1
 fi
 
