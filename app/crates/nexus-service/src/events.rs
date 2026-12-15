@@ -7,11 +7,12 @@
 //! obrigatório, sem canal obrigatório (spec-backend-nexus-service.md §3.3).
 //!
 //! P0 (`SaveFinished`, `ExternalChangeDetected`) e as extensões autorizadas da
-//! F4: `IndexStateChanged` (§3.1/§3.5) e `VaultChanged` (§3.3) — este último
-//! oficializa a variante rascunhada na spec e deixa as abas com o frontend.
-//! Conflito de gravação não é evento — é o erro
-//! `ServiceError::ConflictDetected` retornado por
-//! [`crate::service::EditorService::save`].
+//! F4: `IndexStateChanged` (§3.1/§3.5), `VaultChanged` (§3.3) e
+//! `RecoveryAvailable` (§3.5) — este último avisa na abertura do vault quais
+//! notas têm journal de recovery não obsoleto. Conflito de gravação não é
+//! evento — é o erro `ServiceError::ConflictDetected` retornado por
+//! [`crate::service::EditorService::save`]/`save_async` e resolvido por
+//! [`crate::service::EditorService::resolve_conflict`].
 
 /// Evento de serviço para o frontend consumir via
 /// [`EditorService::poll_events`](crate::service::EditorService::poll_events).
@@ -33,4 +34,9 @@ pub enum ServiceEvent {
     /// removido, na lixeira). O frontend GPUI decide o que fazer com abas
     /// abertas (fechar/reabrir/re-enfileirar) — o serviço não tem abas.
     VaultChanged { rel: String },
+    /// Há um rascunho de recovery não obsoleto para a nota (journal em
+    /// `.nexus/recovery/` cujo texto difere do disco). Emitido na abertura do
+    /// vault; notas abertas depois consultam
+    /// [`EditorService::check_recovery`](crate::service::EditorService::check_recovery).
+    RecoveryAvailable { rel: String },
 }

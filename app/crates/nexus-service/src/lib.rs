@@ -13,7 +13,11 @@
 //!   CRLF preservado), `save` (conflito nunca sobrescreve:
 //!   `ServiceError::ConflictDetected` com o texto do disco) e `poll_events`
 //!   (`SaveFinished`, `ExternalChangeDetected`, `IndexStateChanged`,
-//!   `VaultChanged`).
+//!   `VaultChanged`, `RecoveryAvailable`).
+//! - [`session_service`] (F4 §3.5) — `save_async`/`flush` sobre o
+//!   `SaveWorker` do storage, `resolve_conflict` (Local/External/Merged pelo
+//!   `ConflictResolver`) e recovery com dono no serviço (`write_recovery`,
+//!   `check_recovery`, `discard_recovery`; journal limpo no save).
 //! - [`service::apply_edit`] — devolve DELTA obrigatório
 //!   (`EditOutcome`: delta em bytes + inserção, highlights invalidados,
 //!   seleção pós-edição em bytes).
@@ -46,5 +50,6 @@ pub mod events;
 pub mod graph_service;
 pub mod index_service;
 pub mod service;
+pub mod session_service;
 pub mod vault_service;
 pub mod workspace_service;

@@ -168,6 +168,15 @@ pub fn service_error_message(err: &ServiceError) -> String {
         }
         ServiceError::IndexNotReady => "O índice ainda está sendo construído.".to_string(),
         ServiceError::Io(msg) => msg.clone(),
+        ServiceError::NoActiveConflict { rel } => {
+            format!("Não há conflito pendente para {rel}.")
+        }
+        ServiceError::SaveQueueClosed { rel } => {
+            format!("A fila de gravação não está disponível para {rel}.")
+        }
+        ServiceError::PendingSaveLost { rel } => {
+            format!("A gravação de {rel} não foi concluída.")
+        }
     }
 }
 
@@ -4512,6 +4521,9 @@ impl WorkspaceView {
                 }
                 // O estado autoritativo vem de `index_state()` no refresh.
                 ServiceEvent::IndexStateChanged { .. } => {}
+                // Recovery (§3.5) ainda não tem banner no GPUI; a fatia da UI
+                // consome `check_recovery`/`RecoveryAvailable`.
+                ServiceEvent::RecoveryAvailable { .. } => {}
                 ServiceEvent::VaultChanged { rel } => {
                     self.handle_vault_changed(&rel, window, cx);
                 }

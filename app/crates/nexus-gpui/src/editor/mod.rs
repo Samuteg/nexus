@@ -533,7 +533,9 @@ impl EditorView {
                     eprintln!("NEXUS_GPUI_METRICS events_external rel={rel}");
                 }
             }
-            ServiceEvent::IndexStateChanged { .. } | ServiceEvent::VaultChanged { .. } => {}
+            ServiceEvent::IndexStateChanged { .. }
+            | ServiceEvent::VaultChanged { .. }
+            | ServiceEvent::RecoveryAvailable { .. } => {}
         }
     }
 

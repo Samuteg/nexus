@@ -18,7 +18,10 @@
 //!   [`ServiceError::ConflictDetected`] com o texto do disco.
 //! - **`poll_events` P0**: [`ServiceEvent::SaveFinished`] e
 //!   [`ServiceEvent::ExternalChangeDetected`]; a F4 acrescentou
-//!   [`ServiceEvent::IndexStateChanged`] (única extensão autorizada de §3.5).
+//!   [`ServiceEvent::IndexStateChanged`], [`ServiceEvent::VaultChanged`] e
+//!   [`ServiceEvent::RecoveryAvailable`] (extensões autorizadas de §3.5/§3.3).
+//!   Save assíncrono, conflito e recovery vivem em
+//!   [`crate::session_service`].
 //!
 //! Índice consultável (F4 §3.1) vive em [`crate::index_service`]: o serviço é
 //! dono do índice real (`nexus-storage`), com busca, tags, metadados e estado.
@@ -30,9 +33,10 @@ use crate::completion::{self, CompletionKind};
 use crate::events::ServiceEvent;
 use nexus_core::markdown::{highlight_ranges, HighlightSpan};
 use nexus_storage::index::{self, Index, IndexMsg, IndexWithSqlite};
+use nexus_storage::save_queue::SaveWorker;
 use nexus_storage::settings::Settings;
 use nexus_storage::vault::Vault;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
@@ -64,6 +68,12 @@ pub enum ServiceError {
     NotANote { rel: String },
     /// Caminho relativo inválido (fora do vault ou não normalizável).
     InvalidPath { rel: String },
+    /// `resolve_conflict` chamado sem conflito pendente para a nota.
+    NoActiveConflict { rel: String },
+    /// O worker de escrita não existe mais (fila fechada).
+    SaveQueueClosed { rel: String },
+    /// `flush` não recebeu desfecho para uma nota que estava pendente.
+    PendingSaveLost { rel: String },
 }
 
 impl From<String> for ServiceError {
@@ -263,7 +273,7 @@ fn char_to_byte(text: &str, char_index: usize) -> usize {
 }
 
 /// Lê bytes de um caminho já resolvido, com o erro tipado de UTF-8.
-fn read_note_bytes(path: &Path) -> Result<String, ServiceError> {
+pub(crate) fn read_note_bytes(path: &Path) -> Result<String, ServiceError> {
     let bytes = std::fs::read(path).map_err(|e| ServiceError::Io(e.to_string()))?;
     String::from_utf8(bytes).map_err(|_| ServiceError::InvalidUtf8 {
         path: path.to_path_buf(),
@@ -284,6 +294,19 @@ pub struct EditorService {
     /// `None` = `settings::settings_path()` padrão; testes usam um arquivo
     /// próprio, sempre no mesmo formato JSON.
     settings_path: Option<PathBuf>,
+    /// Fila de escrita do storage (§3.5): coalescing, cancelamento e
+    /// detecção de conflito por mtime, sem fork no serviço.
+    pub(crate) save_worker: SaveWorker,
+    /// Notas com escrita assíncrona enfileirada e ainda sem desfecho.
+    pub(crate) pending_saves: HashSet<String>,
+    /// Último desfecho por nota, devolvido por [`EditorService::flush`].
+    pub(crate) save_results: HashMap<String, Result<(), ServiceError>>,
+    /// Conflitos aguardando escolha: `rel` → base conhecida do frontend.
+    pub(crate) conflicts: HashMap<String, String>,
+    /// Base enviada junto com cada `save_async` (usada no three-way).
+    pub(crate) async_bases: HashMap<String, String>,
+    /// Journals já anunciados via `RecoveryAvailable` (evita repetir evento).
+    pub(crate) recovery_announced: HashSet<String>,
 }
 
 impl EditorService {
@@ -320,7 +343,7 @@ impl EditorService {
                 .unwrap_or_default(),
             None => Settings::load(),
         };
-        Self {
+        let mut service = Self {
             vault,
             events: VecDeque::new(),
             index,
@@ -329,7 +352,17 @@ impl EditorService {
             revision: 1,
             settings,
             settings_path,
-        }
+            save_worker: SaveWorker::spawn(),
+            pending_saves: HashSet::new(),
+            save_results: HashMap::new(),
+            conflicts: HashMap::new(),
+            async_bases: HashMap::new(),
+            recovery_announced: HashSet::new(),
+        };
+        // Journals de uma sessão anterior: o frontend sabe quais notas têm
+        // recovery disponível sem varrer o disco.
+        service.announce_recoveries();
+        service
     }
 
     /// Abre uma nota do vault por caminho relativo (adendo: leitura via
@@ -358,18 +391,18 @@ impl EditorService {
         })
     }
 
-    /// Grava uma nota. Se o texto em disco mudou desde a base conhecida do
-    /// frontend, **não sobrescreve**: devolve
-    /// [`ServiceError::ConflictDetected`] com o texto do disco e registra
+    /// Grava uma nota de forma síncrona. Se o texto em disco mudou desde a
+    /// base conhecida do frontend, **não sobrescreve**: devolve
+    /// [`ServiceError::ConflictDetected`] com o texto do disco, registra o
+    /// conflito para [`EditorService::resolve_conflict`] e emite
     /// `ExternalChangeDetected`. Em caso de sucesso ou erro de I/O, registra
-    /// `SaveFinished`.
+    /// `SaveFinished`. O save confirmado limpa o journal de recovery da nota.
     pub fn save(&mut self, rel: &str, text: &str, base_text: &str) -> Result<(), ServiceError> {
         let path = self.vault.absolute(rel)?;
         let disk_text = read_note_bytes(&path)?;
 
         if disk_text != base_text {
-            self.events
-                .push_back(ServiceEvent::ExternalChangeDetected { rel: rel.into() });
+            self.register_conflict(rel, base_text, text);
             return Err(ServiceError::ConflictDetected {
                 rel: rel.to_string(),
                 disk_text,
@@ -385,6 +418,10 @@ impl EditorService {
                     index.upsert(rel, text);
                     self.revision += 1;
                 }
+                // Save confirmado: o journal de recovery desta nota já não é
+                // necessário, e qualquer conflito pendente foi superado.
+                self.clear_recovery(rel);
+                self.conflicts.remove(rel);
                 self.events.push_back(ServiceEvent::SaveFinished {
                     rel: rel.into(),
                     success: true,
@@ -404,8 +441,11 @@ impl EditorService {
     }
 
     /// Drena a fila de eventos (`SaveFinished`, `ExternalChangeDetected`,
-    /// `IndexStateChanged`), consumindo também o progresso do build do índice.
+    /// `IndexStateChanged`, `VaultChanged`, `RecoveryAvailable`), aplicando
+    /// primeiro os desfechos do worker de escrita e depois o progresso do
+    /// build do índice.
     pub fn poll_events(&mut self) -> Vec<ServiceEvent> {
+        self.poll_saves();
         self.poll_index();
         self.events.drain(..).collect()
     }
@@ -439,6 +479,10 @@ impl EditorService {
 
     pub(crate) fn index(&self) -> Option<&IndexWithSqlite> {
         self.index.as_ref()
+    }
+
+    pub(crate) fn index_mut(&mut self) -> Option<&mut IndexWithSqlite> {
+        self.index.as_mut()
     }
 
     pub(crate) fn set_index(&mut self, index: Option<IndexWithSqlite>) {
