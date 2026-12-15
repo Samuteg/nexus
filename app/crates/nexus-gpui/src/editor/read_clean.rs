@@ -190,7 +190,7 @@ pub fn link_spans(source: &str) -> Vec<ReadLinkSpan> {
         // Código inline vence: nada dentro é link.
         if let Some(after_tick) = rest.strip_prefix('`') {
             if let Some(rel) = after_tick.find('`') {
-                i += 1 + rel + 2;
+                i += rel + 2;
                 continue;
             }
         }
@@ -761,6 +761,37 @@ mod tests {
         let at = source.find("日本語").unwrap();
         assert!(link_at(&spans, at).is_some());
         assert_eq!(&source[spans[2].source.clone()], "日本語 🐴");
+    }
+
+    #[test]
+    fn link_spans_finds_link_glued_to_code_span_g17_01() {
+        // BUG-G17-01: code span colado ao link (sem espaço) não pode pular
+        // o primeiro byte do constructo seguinte.
+        let wiki = "`x`[[a]]";
+        let spans = link_spans(wiki);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(&wiki[spans[0].source.clone()], "a");
+        assert_eq!(
+            spans[0].kind,
+            ReadLinkKind::Wiki {
+                target: "a".to_string()
+            }
+        );
+        assert!(link_at(&spans, wiki.find("a]]").unwrap()).is_some());
+
+        let md = "`code`[o site](https://x.dev)";
+        let spans = link_spans(md);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(&md[spans[0].source.clone()], "o site");
+        assert_eq!(
+            spans[0].kind,
+            ReadLinkKind::Url("https://x.dev".to_string())
+        );
+        assert!(link_at(&spans, md.find("o site").unwrap()).is_some());
+
+        // Com espaço continua verde (o salto antigo acertava por acaso).
+        assert_eq!(link_spans("`x` [[a]]").len(), 1);
+        assert_eq!(link_spans("`code` [o site](https://x.dev)").len(), 1);
     }
 
     #[test]
