@@ -1,0 +1,21 @@
+Compilando nexus 0.1.0 (release, --locked)...
+warning: unused workspace dependency `image`
+  --> Cargo.toml:12:1
+   |
+12 | image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+   | ^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `image`
+warning: unused workspace dependency `winit`
+  --> Cargo.toml:11:1
+   |
+11 | winit = { version = "0.30.13", default-features = false, features = ["x11", "wayland", "wayland-dlopen"] }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `winit`
+warning: workspace (manifest) generated 2 warnings
+error: package ID specification `nexus` did not match any packages
+
+help: a package with a similar name exists: `aes`
+exit=101 

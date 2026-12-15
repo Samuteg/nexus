@@ -1,0 +1,3 @@
+erro: binário não encontrado em /tmp/opencode/g20-empty-target/release/nexus.
+Rode 'tools/package-linux.sh' (com build) ou 'cargo build --release -p nexus' antes de --no-build.
+exit=1

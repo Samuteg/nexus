@@ -1,0 +1,23 @@
+Compilando nexus 0.1.0 (release, --locked)...
+warning: unused workspace dependency `image`
+  --> Cargo.toml:12:1
+   |
+12 | image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+   | ^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `image`
+warning: unused workspace dependency `winit`
+  --> Cargo.toml:11:1
+   |
+11 | winit = { version = "0.30.13", default-features = false, features = ["x11", "wayland", "wayland-dlopen"] }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `winit`
+warning: workspace (manifest) generated 2 warnings
+    Finished `release` profile [optimized] target(s) in 1.29s
+/tmp/nexus-package.hVeAQj/usr/share/applications/nexus.desktop: hint: value "Office;Utility;" for key "Categories" in group "Desktop Entry" contains more than one main category; application might appear more than once in the application menu
+Pacote gerado:
+-rw-r--r-- 1 void void 14734444 dez 15 18:30 dist/nexus-0.1.0-linux-x86_64.tar.gz
+-rw-r--r-- 1 void void       98 dez 15 18:30 dist/nexus-0.1.0-linux-x86_64.tar.gz.sha256
+exit=0
