@@ -3,7 +3,7 @@
 //! F2: spike do editor. F3: casca P0 mínima (Welcome + workspace com
 //! sidebar/abas/estado, modo leitura).
 //!
-//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=search|tags|outline|connections|favorites|today|tasks] [--search=<query>] [--tasks-done] [--tasks-project=<nome>] [--tasks-priority=<all|high|medium|low|none>] [--palette=<notes|actions|links>] [--palette-query=<texto>] [--settings=<appearance|editor|general>] [--settings-accent=<0-3>] [--graph] [--graph-large] [--graph-orphans]`
+//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=search|tags|outline|connections|favorites|today|tasks] [--search=<query>] [--tasks-done] [--tasks-project=<nome>] [--tasks-priority=<all|high|medium|low|none>] [--palette=<notes|actions|links>] [--palette-query=<texto>] [--settings=<appearance|editor|general>] [--settings-accent=<0-3>] [--graph] [--graph-large] [--graph-orphans] [--session=conflict|external|recovery|save-error]`
 //! - Sem caminho, abre o Welcome (ou a demo, com `--bench`).
 //! - Caminho para pasta abre o vault; para arquivo `.md`, o vault da pasta
 //!   pai com a nota aberta em aba (igual ao `nexus <vault>` do egui).
@@ -95,6 +95,7 @@ struct Cli {
     graph_demo: bool,
     graph_large: bool,
     graph_orphans: bool,
+    session_demo: Option<shell::SessionDemoKind>,
 }
 
 fn parse_cli() -> Cli {
@@ -125,6 +126,7 @@ fn parse_cli() -> Cli {
     let mut graph_demo = false;
     let mut graph_large = false;
     let mut graph_orphans = false;
+    let mut session_demo: Option<shell::SessionDemoKind> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -184,6 +186,10 @@ fn parse_cli() -> Cli {
             // órfãs já aplicado.
             graph_orphans = true;
             graph_demo = true;
+        } else if let Some(v) = arg.strip_prefix("--session=") {
+            // Dev/smoke (fatia 15): banner de sessão semeado sobre o vault
+            // demo dos painéis para a captura --shot.
+            session_demo = shell::SessionDemoKind::from_name(v);
         } else if let Some(v) = arg.strip_prefix("--settings-accent=") {
             // Dev/smoke (fatia 10): acento inicial da captura, sem persistir.
             settings_accent = v.parse().ok();
@@ -238,6 +244,7 @@ fn parse_cli() -> Cli {
         graph_demo,
         graph_large,
         graph_orphans,
+        session_demo,
     }
 }
 
@@ -287,6 +294,7 @@ fn main() {
             || args.find_demo
             || args.palette_tab.is_some()
             || args.settings_tab.is_some()
+            || args.session_demo.is_some()
             || args.graph_demo =>
         {
             let file = if args.graph_large {
@@ -295,6 +303,7 @@ fn main() {
                 || args.find_demo
                 || args.palette_tab.is_some()
                 || args.settings_tab.is_some()
+                || args.session_demo.is_some()
                 || args.graph_demo)
                 && !args.bench
                 && !args.demo_widgets
@@ -384,6 +393,9 @@ fn main() {
             if args.graph_demo {
                 ws_view.set_initial_graph(args.graph_orphans);
             }
+            if let Some(kind) = args.session_demo {
+                ws_view.set_initial_session(kind);
+            }
             let title = ws_view.vault_name().to_string();
             (Some(ws_view), pending, title)
         }
@@ -405,7 +417,8 @@ fn main() {
         bindings.extend(shell::palette_key_bindings());
         bindings.push(KeyBinding::new("ctrl-q", QuitBinding, None));
         cx.bind_keys(bindings);
-        cx.on_action(|_: &QuitBinding, cx: &mut App| cx.quit());
+        // Ctrl+Q é tratado na raiz (RootView drena os saves antes de sair,
+        // fatia 15) — handler no App não teria acesso ao workspace.
 
         let theme_for_view = theme.clone();
         let (screen_kind, pending) = match screen {

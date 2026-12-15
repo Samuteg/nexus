@@ -267,8 +267,8 @@ pub const FIELD_STATUS: &[(&str, &str, &str)] = &[
     ),
     (
         "autosave_ms",
-        "persistido; disparo pendente",
-        "o motor de autosave é da fatia §2.12 (conflito/recovery); aqui só grava e relê",
+        "aplicado ao vivo + persistido",
+        "debounce no intervalo: save_async + journal de recovery; flush no fechar/sair (fatia 15)",
     ),
     (
         "daily_folder",
@@ -540,8 +540,8 @@ mod tests {
             .find(|(campo, _, _)| *campo == "autosave_ms")
             .expect("autosave_ms na tabela");
         assert!(
-            autosave.1.contains("pendente"),
-            "disparo do autosave declarado pendente: {}",
+            autosave.1.contains("aplicado ao vivo") && !autosave.1.contains("pendente"),
+            "disparo do autosave ligado na fatia 15: {}",
             autosave.1
         );
         let template = FIELD_STATUS
@@ -559,7 +559,6 @@ mod tests {
                 [
                     "aplicado ao vivo + persistido",
                     "persistido",
-                    "persistido; disparo pendente",
                     "persistido; tela pendente",
                     "detecção portada; sem superfície animada hoje"
                 ]

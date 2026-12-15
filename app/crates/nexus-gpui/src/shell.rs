@@ -4,7 +4,7 @@
 //! entre as abas — um dono só do vault.
 
 use crate::dialog::{parent_dir, DialogState, DialogSubmit};
-use crate::editor::{EditorView, ReadClickAction};
+use crate::editor::{AutosaveOutcome, EditorView, ReadClickAction};
 use crate::graph_layout::{
     folder_list, is_dimmed, label_lines, neighbors_of, node_at, node_radius_screen, short_title,
     suggestions as graph_suggestions, tag_counts, to_screen_rel, GNodeInput, GraphCache,
@@ -39,6 +39,7 @@ use gpui::{
     PathBuilder, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle,
     StatefulInteractiveElement, TextAlign, TextRun, Window, WrappedLine,
 };
+use nexus_service::conflict::ResolutionChoice;
 use nexus_service::events::ServiceEvent;
 use nexus_service::index_service::{TaskDueFilter, TaskPriorityFilter};
 use nexus_service::service::{EditorService, ServiceError};
@@ -743,6 +744,64 @@ pub struct WorkspaceView {
     graph_focus_pending: bool,
     graph_drag: Option<GraphDrag>,
     graph_scroll: ScrollHandle,
+    // Sessão §3.5 (fatia 15): loop de tick (autosave/journal) iniciado uma
+    // vez na abertura do workspace e semente dev `--session=` para as
+    // capturas dos banners sobre o vault demo.
+    session_tick_started: bool,
+    session_demo: Option<SessionDemoKind>,
+}
+
+/// Cenário dev dos banners da fatia 15 (`--session=<nome>`), só para
+/// captura `--shot` sobre o vault demo dos painéis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionDemoKind {
+    Conflict,
+    External,
+    Recovery,
+    SaveError,
+}
+
+impl SessionDemoKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "conflict" => Some(Self::Conflict),
+            "external" => Some(Self::External),
+            "recovery" => Some(Self::Recovery),
+            "save-error" => Some(Self::SaveError),
+            _ => None,
+        }
+    }
+}
+
+/// Botão de banner de sessão (fatia 15): pill simples no padrão da casca;
+/// `primary` é o acento (Restaurar), o resto é ghost com borda.
+fn session_banner_button(
+    id: String,
+    label: &str,
+    primary: bool,
+    theme: &Theme,
+    cx: &mut Context<WorkspaceView>,
+    on_click: impl Fn(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>) + 'static,
+) -> impl gpui::IntoElement {
+    let accent = theme.accent;
+    let hover = theme.hover;
+    div()
+        .id(ElementId::Name(id.into()))
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(if primary { theme.accent } else { theme.bg })
+        .text_color(if primary { theme.on_accent } else { theme.text })
+        .text_size(tsz(theme, 12.0))
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |this| this.bg(if primary { accent } else { hover }))
+        .child(label.to_string())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _ev, window, cx| on_click(this, window, cx)),
+        )
 }
 
 /// Bounds (x, y, w, h) do canvas na janela, guardados no prepaint.
@@ -1094,6 +1153,8 @@ impl WorkspaceView {
             graph_focus_pending: false,
             graph_drag: None,
             graph_scroll: ScrollHandle::default(),
+            session_tick_started: false,
+            session_demo: None,
         }
     }
 
@@ -1396,6 +1457,10 @@ impl WorkspaceView {
     ) {
         if let Some(i) = self.tabs.iter().position(|t| t.rel == rel) {
             self.activate_tab(i, window, cx);
+            // Recovery na (re)abertura (§3.5): journal não obsoleto vira
+            // banner na aba, sem aplicar nada sozinho.
+            let existing = self.tabs[i].view.clone();
+            existing.update(cx, |v, _cx| v.check_recovery_now());
             if record {
                 self.history.push(rel);
             }
@@ -1430,6 +1495,9 @@ impl WorkspaceView {
         // Fonte de leitura corrente (Settings, fatia 10) já na abertura.
         let reading = self.settings_working.reading_size;
         view.update(cx, |editor, cx| editor.set_reading_size(reading, cx));
+        // Recovery (§3.5): journal desta nota montado como banner já na
+        // abertura — `RecoveryAvailable` do serviço cobre o resto.
+        view.update(cx, |editor, _cx| editor.check_recovery_now());
         self.tabs.push(Tab {
             rel: rel.to_string(),
             title,
@@ -1460,8 +1528,23 @@ impl WorkspaceView {
             return;
         }
         // Fechar aba suja exige segundo clique (proteção mínima do spike).
+        // Confirmado, o fechamento SALVA o pendente (flush da fatia 15,
+        // como o `close_tab` do egui que enfileira o sujo): erro de
+        // gravação mantém a aba aberta com o banner dela, sem remover.
         if self.tabs[i].view.read(cx).is_dirty() && !self.tabs[i].confirm_close {
             self.tabs[i].confirm_close = true;
+            cx.notify();
+            return;
+        }
+        let closing = self.tabs[i].view.clone();
+        let closing_rel = self.tabs[i].rel.clone();
+        if let Err(message) = closing.update(cx, |v, _cx| v.flush_before_close()) {
+            self.tabs[i].confirm_close = false;
+            self.push_toast(
+                ToastKind::Error,
+                "Não fechei a aba — a gravação falhou",
+                Some(format!("{closing_rel}: {message}")),
+            );
             cx.notify();
             return;
         }
@@ -4417,15 +4500,17 @@ impl WorkspaceView {
     /// Drena os cliques do modo leitura da aba ativa (fatia 14): wiki
     /// resolvido abre, quebrado abre o diálogo Link (fatia 12), URL abre
     /// no sistema e chip de tag abre a busca — o editor só enfileira.
-    fn drain_read_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(i) = self.active else { return };
+    /// Devolve `true` quando drenou algo (a casca notifica para repintar
+    /// o resultado — cliques do Read e, na fatia 15, o poll do tick).
+    fn drain_read_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(i) = self.active else { return false };
         let (view, from_rel) = match self.tabs.get(i) {
             Some(tab) => (tab.view.clone(), tab.rel.clone()),
-            None => return,
+            None => return false,
         };
         let actions = view.update(cx, |v, _cx| v.take_read_actions());
         if actions.is_empty() {
-            return;
+            return false;
         }
         for action in actions {
             match action {
@@ -4446,6 +4531,7 @@ impl WorkspaceView {
             }
         }
         cx.notify();
+        true
     }
 
     /// Abre a URL externa no sistema (mesmo gesto do `open_external` do
@@ -4480,9 +4566,14 @@ impl WorkspaceView {
         }
     }
 
-    fn poll_service(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.drain_read_actions(window, cx);
+    /// Drena cliques do Read + eventos do serviço uma vez. Devolve `true`
+    /// quando algo mudou de verdade (clique drenado, evento aplicado ou
+    /// toast novo) — o loop de tick usa para notificar sem repintar à toa;
+    /// no render o retorno é ignorado.
+    fn poll_service(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut changed = self.drain_read_actions(window, cx);
         let events = self.service.borrow_mut().poll_events();
+        changed |= !events.is_empty();
         for event in events {
             match event {
                 ServiceEvent::SaveFinished {
@@ -4521,9 +4612,15 @@ impl WorkspaceView {
                 }
                 // O estado autoritativo vem de `index_state()` no refresh.
                 ServiceEvent::IndexStateChanged { .. } => {}
-                // Recovery (§3.5) ainda não tem banner no GPUI; a fatia da UI
-                // consome `check_recovery`/`RecoveryAvailable`.
-                ServiceEvent::RecoveryAvailable { .. } => {}
+                // Recovery (§3.5, fatia 15): a aba lê o journal pelo
+                // serviço e monta o banner (restaurar/descartar nela).
+                ServiceEvent::RecoveryAvailable { rel } => {
+                    if let Some(tab) = self.tabs.iter().find(|t| t.rel == rel) {
+                        let view = tab.view.clone();
+                        let owned = ServiceEvent::RecoveryAvailable { rel: rel.clone() };
+                        view.update(cx, |v, _cx| v.on_service_event(&owned));
+                    }
+                }
                 ServiceEvent::VaultChanged { rel } => {
                     self.handle_vault_changed(&rel, window, cx);
                 }
@@ -4538,8 +4635,435 @@ impl WorkspaceView {
         let building = self.panels.is_building();
         if self.was_building && !building {
             self.push_toast(ToastKind::Success, "Índice pronto", None);
+            changed = true;
         }
         self.was_building = building;
+        changed
+    }
+
+    // ---------- sessão §3.5 (fatia 15): tick, flush, banners ----------
+
+    fn active_view_rel(&self) -> Option<(String, Entity<EditorView>)> {
+        let tab = self.active_tab()?;
+        Some((tab.rel.clone(), tab.view.clone()))
+    }
+
+    /// Um passo do relógio da sessão: autosave + journal por aba, no
+    /// intervalo das Settings. Devolve se algo mudou para repintar.
+    fn session_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = Instant::now();
+        let interval_ms = crate::settings::clamp_autosave_ms(self.settings_working.autosave_ms);
+        let mut changed = false;
+        let tabs: Vec<(String, Entity<EditorView>)> = self
+            .tabs
+            .iter()
+            .map(|t| (t.rel.clone(), t.view.clone()))
+            .collect();
+        for (rel, view) in tabs {
+            let (autosave, recovered) = view.update(cx, |v, _cx| {
+                let autosave = v.autosave_tick(now, interval_ms);
+                let recovered = v.recovery_tick(now);
+                (autosave, recovered)
+            });
+            match autosave {
+                Ok(AutosaveOutcome::Submitted) => changed = true,
+                Ok(AutosaveOutcome::Idle) => {}
+                Err(message) => {
+                    changed = true;
+                    self.push_toast(
+                        ToastKind::Error,
+                        "Erro ao salvar (autosave)",
+                        Some(format!("{rel}: {message}")),
+                    );
+                }
+            }
+            changed |= recovered;
+        }
+        changed
+    }
+
+    /// Loop periódico (200 ms) de tick + poll: o fim de um `save_async`
+    /// não empurra nada para a UI, então a casca busca no relógio dela.
+    /// Começa uma vez na abertura do workspace.
+    fn start_session_tick(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.session_tick_started {
+            return;
+        }
+        self.session_tick_started = true;
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let alive = this.update_in(cx, |this, window, cx| {
+                let mut changed = this.session_tick(cx);
+                changed |= this.poll_service(window, cx);
+                if changed {
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// Flush de saída (Ctrl+Q/fechar a janela): submete o sujo de todas
+    /// as abas e drena a fila uma vez, aplicando cada desfecho na sua aba.
+    pub(crate) fn flush_all_saves(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Vec<(String, Result<(), String>)> {
+        for tab in &self.tabs {
+            let view = tab.view.clone();
+            let _ = view.update(cx, |v, _cx| v.submit_pending_if_dirty());
+        }
+        let results = self.service.borrow_mut().flush();
+        let mut out = Vec::new();
+        for (rel, result) in results {
+            let applied = match self.tabs.iter().find(|t| t.rel == rel) {
+                Some(tab) => {
+                    let view = tab.view.clone();
+                    view.update(cx, |v, _cx| v.apply_flush_result(&rel, result))
+                }
+                None => result.map_err(|e| service_error_message(&e)),
+            };
+            out.push((rel, applied));
+        }
+        out
+    }
+
+    /// Botões do banner de conflito: a escolha vai ao serviço
+    /// (`resolve_conflict`), o texto resultante entra na aba por fora do
+    /// funil — o método da aba devolve o erro honesto.
+    fn resolve_active_conflict(&mut self, choice: ResolutionChoice, cx: &mut Context<Self>) {
+        let Some((rel, view)) = self.active_view_rel() else {
+            return;
+        };
+        match view.update(cx, |v, _cx| v.resolve_conflict_choice(choice)) {
+            Ok(_) => {
+                self.panels.invalidate();
+                self.push_toast(ToastKind::Success, "Conflito resolvido", Some(rel));
+            }
+            Err(message) => self.push_toast(
+                ToastKind::Error,
+                "Não consegui resolver o conflito",
+                Some(message),
+            ),
+        }
+        cx.notify();
+    }
+
+    fn load_active_external(&mut self, cx: &mut Context<Self>) {
+        let Some((rel, view)) = self.active_view_rel() else {
+            return;
+        };
+        match view.update(cx, |v, _cx| v.load_external_version()) {
+            Ok(()) => {
+                self.panels.invalidate();
+                self.push_toast(ToastKind::Success, "Versão do disco carregada", Some(rel));
+            }
+            Err(message) => self.push_toast(
+                ToastKind::Error,
+                "Não consegui carregar a versão do disco",
+                Some(message),
+            ),
+        }
+        cx.notify();
+    }
+
+    fn keep_active_external(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, view)) = self.active_view_rel() {
+            view.update(cx, |v, _cx| v.keep_external_version());
+        }
+        cx.notify();
+    }
+
+    fn restore_active_recovery(&mut self, cx: &mut Context<Self>) {
+        let Some((_, view)) = self.active_view_rel() else {
+            return;
+        };
+        match view.update(cx, |v, _cx| v.restore_recovery()) {
+            Ok(()) => self.push_toast(
+                ToastKind::Success,
+                "Rascunho restaurado",
+                Some("A aba ficou suja: salve com Ctrl+S ou aguarde o autosave".to_string()),
+            ),
+            Err(message) => self.push_toast(
+                ToastKind::Error,
+                "Não consegui restaurar o rascunho",
+                Some(message),
+            ),
+        }
+        cx.notify();
+    }
+
+    fn discard_active_recovery(&mut self, cx: &mut Context<Self>) {
+        let Some((_, view)) = self.active_view_rel() else {
+            return;
+        };
+        match view.update(cx, |v, _cx| v.discard_recovery()) {
+            Ok(()) => self.push_toast(ToastKind::Info, "Rascunho descartado", None),
+            Err(message) => self.push_toast(
+                ToastKind::Error,
+                "Não consegui descartar o rascunho",
+                Some(message),
+            ),
+        }
+        cx.notify();
+    }
+
+    fn retry_active_save(&mut self, cx: &mut Context<Self>) {
+        let Some((rel, view)) = self.active_view_rel() else {
+            return;
+        };
+        match view.update(cx, |v, _cx| v.retry_save()) {
+            Ok(()) => {
+                self.panels.invalidate();
+                self.push_toast(ToastKind::Success, "Nota salva", Some(rel));
+            }
+            Err(message) => {
+                self.push_toast(ToastKind::Error, "Ainda não consegui salvar", Some(message))
+            }
+        }
+        cx.notify();
+    }
+
+    /// Banners da sessão (§3.5) da aba ativa, na ordem do egui (erro,
+    /// conflito/externo, recovery). `None` quando a aba está limpa de
+    /// avisos — nada é desenhado, nem placeholder.
+    fn session_banners(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let tab = self.active_tab()?;
+        let banners = tab.view.read(cx).banners().clone();
+        if !banners.conflict
+            && !banners.external
+            && banners.recovery.is_none()
+            && banners.save_error.is_none()
+        {
+            return None;
+        }
+        let theme = self.theme.clone();
+        let title = |text: &'static str, color: Hsla| {
+            div()
+                .text_size(tsz(&theme, 12.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(color)
+                .child(text)
+        };
+        let detail = |text: String| {
+            div()
+                .text_size(tsz(&theme, 11.5))
+                .text_color(theme.text)
+                .child(text)
+        };
+        let frame = |col: Div, color: Hsla| {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .bg(theme.panel)
+                .border_b_1()
+                .border_color(color)
+                .child(col)
+        };
+        let mut col = div().flex().flex_col().w_full();
+
+        if let Some(error) = &banners.save_error {
+            let inner = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(title("Falha ao salvar", theme.danger))
+                .child(detail(error.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(session_banner_button(
+                            "session-retry-save".to_string(),
+                            "Tentar salvar de novo",
+                            false,
+                            &theme,
+                            cx,
+                            |this, _window, cx| this.retry_active_save(cx),
+                        )),
+                );
+            col = col.child(frame(inner, theme.danger));
+        }
+
+        if banners.conflict {
+            let inner = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(title("Conflito de salvamento", theme.warning))
+                .child(detail(
+                    "O arquivo foi alterado em outro programa ou a última tentativa de salvamento perdeu a corrida."
+                        .to_string(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(session_banner_button(
+                            "session-conflict-local".to_string(),
+                            "Manter minha versão",
+                            false,
+                            &theme,
+                            cx,
+                            |this, _window, cx| {
+                                this.resolve_active_conflict(ResolutionChoice::Local, cx)
+                            },
+                        ))
+                        .child(session_banner_button(
+                            "session-conflict-external".to_string(),
+                            "Usar versão do disco",
+                            false,
+                            &theme,
+                            cx,
+                            |this, _window, cx| {
+                                this.resolve_active_conflict(ResolutionChoice::External, cx)
+                            },
+                        ))
+                        .child(session_banner_button(
+                            "session-conflict-merged".to_string(),
+                            "Fazer merge",
+                            false,
+                            &theme,
+                            cx,
+                            |this, _window, cx| {
+                                this.resolve_active_conflict(ResolutionChoice::Merged, cx)
+                            },
+                        )),
+                );
+            col = col.child(frame(inner, theme.warning));
+        } else if banners.external {
+            let inner = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(title("A nota mudou no disco", theme.warning))
+                .child(detail(
+                    "Outro programa alterou este arquivo enquanto você editava.".to_string(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(session_banner_button(
+                            "session-external-load".to_string(),
+                            "Carregar a versão do disco",
+                            false,
+                            &theme,
+                            cx,
+                            |this, _window, cx| this.load_active_external(cx),
+                        ))
+                        .child(session_banner_button(
+                            "session-external-keep".to_string(),
+                            "Manter minha versão",
+                            false,
+                            &theme,
+                            cx,
+                            |this, _window, cx| this.keep_active_external(cx),
+                        )),
+                );
+            col = col.child(frame(inner, theme.warning));
+        }
+
+        if banners.recovery.is_some() {
+            let inner = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(title("Rascunho não salvo encontrado", theme.info))
+                .child(detail(
+                    "O NEXUS guardou uma versão escrita pouco antes de um encerramento inesperado."
+                        .to_string(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(session_banner_button(
+                            "session-recovery-restore".to_string(),
+                            "Restaurar versão",
+                            true,
+                            &theme,
+                            cx,
+                            |this, _window, cx| this.restore_active_recovery(cx),
+                        ))
+                        .child(session_banner_button(
+                            "session-recovery-discard".to_string(),
+                            "Descartar",
+                            false,
+                            &theme,
+                            cx,
+                            |this, _window, cx| this.discard_active_recovery(cx),
+                        )),
+                );
+            col = col.child(frame(inner, theme.info));
+        }
+
+        Some(col)
+    }
+
+    /// Dev (`--session=<nome>`, fatia 15): monta o cenário do banner sobre
+    /// o vault demo, com os caminhos reais (journal no serviço, save_now
+    /// contra disco divergente) — só o erro de save é estado semeado.
+    pub fn set_initial_session(&mut self, kind: SessionDemoKind) {
+        self.session_demo = Some(kind);
+        self.panels.open = false;
+    }
+
+    fn seed_session_demo(&mut self, kind: SessionDemoKind, cx: &mut Context<Self>) {
+        self.panels.open = false;
+        let Some((rel, view)) = self.active_view_rel() else {
+            return;
+        };
+        match kind {
+            SessionDemoKind::Recovery => {
+                let _ = self.service.borrow().write_recovery(
+                    &rel,
+                    "Rascunho recuperado: texto escrito pouco antes do encerramento inesperado.\n",
+                );
+                view.update(cx, |v, _cx| v.check_recovery_now());
+            }
+            SessionDemoKind::Conflict => {
+                view.update(cx, |v, _cx| {
+                    v.seed_demo_dirty_text("\n[linha digitada localmente — ainda não salva]\n")
+                });
+                let _ = self.service.borrow_mut().vault().save(
+                    &rel,
+                    "Texto alterado por outro programa (versão do disco).\n",
+                );
+                view.update(cx, |v, _cx| {
+                    let _ = v.save_now();
+                });
+            }
+            SessionDemoKind::External => {
+                let _ = self.service.borrow_mut().vault().save(
+                    &rel,
+                    "Texto alterado por outro programa (versão do disco).\n",
+                );
+                view.update(cx, |v, _cx| {
+                    let _ = v.save_now();
+                });
+            }
+            SessionDemoKind::SaveError => {
+                view.update(cx, |v, _cx| {
+                    v.seed_demo_dirty_text("\n[rascunho]\n");
+                    v.seed_demo_save_error("o disco recusou a gravação (erro simulado da captura)");
+                });
+            }
+        }
+        cx.notify();
     }
 
     fn focus_panel(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -8482,6 +9006,11 @@ impl Render for WorkspaceView {
             main_col = main_col.child(self.graph_view(window, cx));
         } else if let Some(tab) = self.active_tab() {
             let view = tab.view.clone();
+            // Banners da sessão (§3.5, fatia 15) entre o breadcrumb e o
+            // editor, só da aba ativa e só quando há o que perguntar.
+            if let Some(banners) = self.session_banners(cx) {
+                main_col = main_col.child(banners);
+            }
             main_col = main_col.child(div().flex_1().w_full().relative().child(view));
         } else {
             main_col = main_col.child(
@@ -8786,6 +9315,15 @@ impl RootView {
         self.pending_daily = false;
         if let ScreenKind::Workspace(ws) = &self.screen {
             let ws = ws.clone();
+            // Fechar a janela drena os saves pendentes antes (fatia 15);
+            // o retorno `true` deixa o fechamento seguir depois do flush.
+            let ws_for_close = ws.clone();
+            window.on_window_should_close(cx, move |_window, app| {
+                let _ = ws_for_close.update(app, |view, cx| {
+                    view.flush_all_saves(cx);
+                });
+                true
+            });
             ws.update(cx, |ws, cx| {
                 ws.ensure_demo_focus(cx);
                 ws.ensure_panel_focus(cx);
@@ -8806,6 +9344,12 @@ impl RootView {
                     ws.open_daily_note(window, cx);
                 }
                 ws.apply_find_demo(window, cx);
+                // Sessão §3.5 (fatia 15): relógio de autosave/journal e a
+                // semente dev dos banners, já com a aba inicial aberta.
+                ws.start_session_tick(window, cx);
+                if let Some(kind) = ws.session_demo {
+                    ws.seed_session_demo(kind, cx);
+                }
                 // Modo dev (--demo-widgets): o painel nasce focado para a
                 // captura mostrar o anel; fora dele, foco é do editor.
                 ws.focus_demo_panel_if_enabled(window, cx);
@@ -8818,6 +9362,25 @@ impl RootView {
     /// tela é o RootView (o workspace só pede, via ação que borbulha
     /// da palette até aqui). O tema corrente acompanha (Alternar tema
     /// da palette pode tê-lo trocado) e os recentes recarregam.
+    /// Ctrl+Q (fatia 15): drena os saves pendentes do workspace antes de
+    /// sair — o handler antigo vivia no `App` sem acesso à vista (e o
+    /// `quit()` do App não passa pelo `on_window_should_close`). Na tela
+    /// inicial não há o que drenar.
+    fn on_quit_action(
+        &mut self,
+        _: &crate::QuitBinding,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let ScreenKind::Workspace(ws) = &self.screen {
+            let ws = ws.clone();
+            ws.update(cx, |ws, cx| {
+                ws.flush_all_saves(cx);
+            });
+        }
+        cx.quit();
+    }
+
     fn on_go_home_action(&mut self, _: &GoHomeAction, window: &mut Window, cx: &mut Context<Self>) {
         if let ScreenKind::Workspace(workspace) = &self.screen {
             self.theme = workspace.read(cx).theme.clone();
@@ -8955,6 +9518,7 @@ impl Render for RootView {
                 div()
                     .size_full()
                     .on_action(cx.listener(Self::on_go_home_action))
+                    .on_action(cx.listener(Self::on_quit_action))
                     .child(div().size_full().child(ws))
             }
             ScreenKind::Welcome => {
@@ -9196,6 +9760,7 @@ impl Render for RootView {
                         .font_family(FONT_SANS)
                         .track_focus(&self.welcome_focus)
                         .on_key_down(cx.listener(Self::on_welcome_key))
+                        .on_action(cx.listener(Self::on_quit_action))
                         .child(column),
                 )
             }
