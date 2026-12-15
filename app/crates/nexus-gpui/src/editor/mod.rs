@@ -101,6 +101,16 @@ fn line_height_for(body_px: f32) -> f32 {
     body_px * LINE_HEIGHT_PX / FONT_SIZE_PX
 }
 
+/// Linha de topo do scroll ao ENTRAR no modo leitura (fatia 14, sync
+/// leitura↔edição do §2.6): a leitura abre mostrando a linha do cursor
+/// (com duas linhas de contexto acima, sem passar do fim). Ao voltar
+/// para a edição, o `scroll_line` compartilhado já é a primeira linha
+/// visível da leitura — nada a converter, Buffer intacto nos dois sentidos.
+fn sync_target_line(cursor_line: usize, total_lines: usize) -> usize {
+    let last = total_lines.saturating_sub(1);
+    cursor_line.saturating_sub(2).min(last)
+}
+
 struct ImeSnapshot {
     range: Range<usize>,
     removed: String,
@@ -272,6 +282,21 @@ pub struct EditorView {
     /// campo simples da vista — lido sem borrow do layout em todo o
     /// hit-test/pintura. Default histórico do GPUI: 15px.
     body_px: f32,
+    /// Ações de clique do modo leitura (fatia 14) aguardando a casca:
+    /// o editor não abre aba/diálogo/URL — só enfileira, e o
+    /// `WorkspaceView` drena a cada render (`poll_service`).
+    pending_read_actions: Vec<ReadClickAction>,
+}
+
+/// Ação de um clique no modo leitura, executada pela casca (fatia 14, §2.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadClickAction {
+    /// Wiki clicado: a casca resolve (abre) ou abre o diálogo Link.
+    Wiki { target: String },
+    /// URL externa: a casca abre no sistema.
+    Url(String),
+    /// Chip de tag dos metadados: a casca abre a busca `#tag`.
+    Tag(String),
 }
 
 /// Divide o texto recem-lido em (trabalho, base salva) compartilhando a
@@ -338,6 +363,7 @@ impl EditorView {
             find_replace_cursor: 0,
             text_version: 0,
             body_px: FONT_SIZE_PX,
+            pending_read_actions: Vec::new(),
         }
     }
 
@@ -407,6 +433,7 @@ impl EditorView {
     }
 
     pub fn set_read_mode(&mut self, read: bool, cx: &mut Context<Self>) {
+        let was_read = self.read_mode;
         self.read_mode = read;
         if read {
             self.buffer.marked = None;
@@ -414,8 +441,29 @@ impl EditorView {
             // A barra de find só existe no modo Edição (como no egui).
             self.find.open = false;
             self.find_field = None;
+            if !was_read {
+                // Sync de scroll (§2.6): a leitura abre na linha do cursor;
+                // o scroll_line compartilhado devolve a mesma linha ao
+                // voltar para a edição. Cursor/seleção nunca são tocados.
+                let (cursor_line, total) = {
+                    let state = self.layout.borrow();
+                    (
+                        state.lines.line_of_byte(self.buffer.cursor()),
+                        state.lines.line_count(),
+                    )
+                };
+                let mut state = self.layout.borrow_mut();
+                state.scroll_line = sync_target_line(cursor_line, total);
+                state.scroll_sub_px = 0.0;
+            }
         }
         cx.notify();
+    }
+
+    /// Ações de clique do modo leitura acumuladas desde o último dreno
+    /// (a casca consome um lote por render).
+    pub fn take_read_actions(&mut self) -> Vec<ReadClickAction> {
+        std::mem::take(&mut self.pending_read_actions)
     }
 
     /// Salta o cursor (e a rolagem) para o início da linha `line`
@@ -1758,6 +1806,61 @@ impl EditorView {
     /// A barra de find/replace (§2.5): Buscar/Substituir com contagem,
     /// Anterior/Próximo, Substituir/Substituir tudo (só quando há match e
     /// replacement, como no egui) e fechar. Fica entre o header e o texto.
+    /// Linha de metadados do modo leitura (fatia 14, §2.6): chips de tag
+    /// do índice (§3.1 `note_meta`, clicáveis como no egui — a casca abre
+    /// a busca) e a data do disco à direita. Sem tags nem data, nada é
+    /// pintado (sem aba ativa nem se chama este caminho).
+    fn render_metadata_row(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let meta = self.service.borrow().note_meta(&self.rel)?;
+        let date = meta.mtime.and_then(read_clean::disk_date);
+        if meta.tags.is_empty() && date.is_none() {
+            return None;
+        }
+        let mut chips = div().flex().flex_wrap().gap(px(6.0));
+        for tag in &meta.tags {
+            let tag_click = tag.clone();
+            chips = chips.child(
+                div()
+                    .id(ElementId::Name(format!("read-meta-tag-{tag}").into()))
+                    .cursor(CursorStyle::PointingHand)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _window, cx| {
+                            this.pending_read_actions
+                                .push(ReadClickAction::Tag(tag_click.clone()));
+                            cx.notify();
+                        }),
+                    )
+                    .child(crate::widgets::tag_chip(tag, theme)),
+            );
+        }
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(PAD_X))
+            .pt(px(10.0))
+            .pb(px(2.0))
+            .child(chips)
+            .child(div().flex_1());
+        if let Some(date) = date {
+            row = row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(crate::icons::Icon::Clock.element(11.0, theme.faint))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.muted)
+                            .child(date),
+                    ),
+            );
+        }
+        Some(row)
+    }
+
     fn render_find_bar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme.clone();
         self.refresh_find();
@@ -2091,6 +2194,48 @@ impl EditorView {
         last.start_byte + last.display_to_source(last.shaped_len)
     }
 
+    /// Clique simples no modo leitura (fatia 14): checkbox alterna a tarefa
+    /// pelo funil do painel; wiki/URL enfileiram para a casca executar
+    /// (o editor não abre aba nem navegador). Clique fora de qualquer
+    /// alvo é no-op — seleção de texto continua bloqueada na leitura.
+    fn handle_read_click(&mut self, byte: usize, cx: &mut Context<Self>) {
+        let line_ix = self.layout.borrow().lines.line_of_byte(byte);
+        let (start, line_src) = {
+            let state = self.layout.borrow();
+            let range = state.lines.content_range(line_ix, self.text.len());
+            let start = range.start;
+            (start, self.text[range].to_string())
+        };
+        let local = byte.saturating_sub(start).min(line_src.len());
+        if read_clean::task_checkbox_at(&line_src, local).is_some() {
+            // O erro de save mora no save_state da aba (barra de estado).
+            let _ = self.toggle_task_line(line_ix, cx);
+            return;
+        }
+        // Bloco de imagem no Read é só o alt: nada clicável nele.
+        if matches!(
+            read_line_block(&self.read_blocks, line_ix),
+            Some(LineBlock::Image { .. })
+        ) {
+            return;
+        }
+        if let Some(span) = read_clean::link_at(&read_clean::link_spans(&line_src), local) {
+            match &span.kind {
+                read_clean::ReadLinkKind::Wiki { target } => {
+                    self.pending_read_actions.push(ReadClickAction::Wiki {
+                        target: target.clone(),
+                    });
+                }
+                read_clean::ReadLinkKind::Url(url) => {
+                    self.pending_read_actions
+                        .push(ReadClickAction::Url(url.clone()));
+                }
+                read_clean::ReadLinkKind::Image { .. } => {}
+            }
+        }
+        cx.notify();
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -2098,6 +2243,10 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         if self.read_mode {
+            if event.click_count == 1 && !event.modifiers.shift {
+                let idx = self.index_for_mouse(event.position);
+                self.handle_read_click(idx, cx);
+            }
             return;
         }
         // Clicar no texto devolve o teclado à nota (a barra continua aberta,
@@ -2269,6 +2418,33 @@ enum ReadKind {
     Frontmatter,
 }
 
+/// Bloco especial da linha no modo leitura (fatia 14), por NÚMERO de
+/// linha (o índice dos blocos é linha, não byte): tabela e imagem ganham
+/// tratamento próprio no shaping por linha lógica.
+#[derive(Clone, Debug, PartialEq)]
+enum LineBlock {
+    Table { header: bool, separator: bool },
+    Image { alt: String },
+}
+
+fn read_line_block(blocks: &[(usize, MdBlock)], line_ix: usize) -> Option<LineBlock> {
+    for (i, (start, block)) in blocks.iter().enumerate() {
+        let end = blocks.get(i + 1).map(|(s, _)| *s).unwrap_or(usize::MAX);
+        if line_ix < *start || line_ix >= end {
+            continue;
+        }
+        return match block {
+            MdBlock::Table { .. } => Some(LineBlock::Table {
+                header: line_ix == *start,
+                separator: line_ix == *start + 1,
+            }),
+            MdBlock::Image { alt, .. } => Some(LineBlock::Image { alt: alt.clone() }),
+            _ => None,
+        };
+    }
+    None
+}
+
 fn read_kind_for_line(blocks: &[(usize, MdBlock)], line_start: usize) -> Option<ReadKind> {
     for (i, (start, block)) in blocks.iter().enumerate() {
         let end = blocks.get(i + 1).map(|(s, _)| *s).unwrap_or(usize::MAX);
@@ -2403,16 +2579,48 @@ impl Element for EditorElement {
             // não muda — só o shaping. Display vazio (linha só de marcadores)
             // cai de volta para a fonte, para nunca moldar string vazia aqui.
             let source_slice = &view.text[range.start..shaped_end];
+            // Fatia 14: tabela/imagem como blocos próprios na leitura,
+            // sustentados pela linha lógica (sem shaping por bloco novo):
+            // pipes some e a separação vira linha vazia; imagem vira o alt.
+            let line_block = if view.read_mode {
+                read_line_block(&view.read_blocks, line_ix)
+            } else {
+                None
+            };
+            let mut display_owned: Option<String> = None;
             let clean: Option<Arc<read_clean::CleanLine>> = if view.read_mode {
-                let kind = read_kind_for_line(&view.read_blocks, range.start);
-                if matches!(kind, Some(ReadKind::Code | ReadKind::Frontmatter)) {
-                    None
-                } else {
-                    let projected = read_clean::CleanLine::project(source_slice);
-                    if projected.hidden_ranges().is_empty() || projected.display.is_empty() {
+                match &line_block {
+                    Some(LineBlock::Image { alt }) => {
+                        display_owned = Some(read_clean::image_block_display(alt));
                         None
-                    } else {
-                        Some(Arc::new(projected))
+                    }
+                    Some(LineBlock::Table {
+                        separator: true, ..
+                    }) => {
+                        display_owned = Some(" ".to_string());
+                        None
+                    }
+                    Some(LineBlock::Table { .. }) => {
+                        let projected = read_clean::CleanLine::project_table(source_slice);
+                        if projected.display.is_empty() {
+                            None
+                        } else {
+                            Some(Arc::new(projected))
+                        }
+                    }
+                    None => {
+                        let kind = read_kind_for_line(&view.read_blocks, range.start);
+                        if matches!(kind, Some(ReadKind::Code | ReadKind::Frontmatter)) {
+                            None
+                        } else {
+                            let projected = read_clean::CleanLine::project(source_slice);
+                            if projected.hidden_ranges().is_empty() || projected.display.is_empty()
+                            {
+                                None
+                            } else {
+                                Some(Arc::new(projected))
+                            }
+                        }
                     }
                 }
             } else {
@@ -2435,6 +2643,26 @@ impl Element for EditorElement {
                     &code_tokens,
                 );
                 highlight::runs_for_clean_line(clean, &source_runs, &view.theme)
+            } else if let Some(owned) = &display_owned {
+                // Linha substituída no shaping (imagem/separador de tabela):
+                // um run só, no estilo do egui para o alt.
+                let is_image = matches!(line_block, Some(LineBlock::Image { .. }));
+                vec![TextRun {
+                    len: owned.len(),
+                    font: if is_image {
+                        gpui::font(FONT_SANS).italic()
+                    } else {
+                        gpui::font(FONT_SANS)
+                    },
+                    color: if is_image {
+                        view.theme.faint
+                    } else {
+                        view.theme.text
+                    },
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }]
             } else {
                 highlight::runs_for_line(
                     range.start,
@@ -2448,7 +2676,16 @@ impl Element for EditorElement {
             if view.read_mode {
                 apply_read_block_style(&mut runs, &view.read_blocks, range.start, &view.theme);
             }
-            let display_slice: &str = clean.as_ref().map_or(source_slice, |c| c.display.as_str());
+            if matches!(line_block, Some(LineBlock::Table { header: true, .. })) {
+                for run in runs.iter_mut() {
+                    run.font.weight = FontWeight::BOLD;
+                }
+            }
+            let display_slice: &str = match (&clean, &display_owned) {
+                (Some(c), _) => c.display.as_str(),
+                (None, Some(s)) => s.as_str(),
+                (None, None) => source_slice,
+            };
             let Some(wrapped) = state.wrap.get_or_shape(
                 line_ix,
                 display_slice,
@@ -2888,6 +3125,11 @@ impl Render for EditorView {
         if self.find.open && !self.read_mode {
             root = root.child(self.render_find_bar(cx));
         }
+        if self.read_mode {
+            if let Some(meta_row) = self.render_metadata_row(&theme, cx) {
+                root = root.child(meta_row);
+            }
+        }
         root = root.child(container);
         root
     }
@@ -3227,6 +3469,75 @@ mod tests {
         assert!((line_height_for(15.0) - 22.0).abs() < 0.001);
         assert!((line_height_for(30.0) - 44.0).abs() < 0.001);
         assert!((line_height_for(16.5) - 24.2).abs() < 0.001);
+    }
+
+    #[test]
+    fn sync_target_line_opens_read_at_cursor_with_context() {
+        // Fatia 14 (§2.6): entrar na leitura mostra a linha do cursor com
+        // duas de contexto, sem passar do fim; nota de 1 linha não quebra.
+        assert_eq!(sync_target_line(0, 100), 0);
+        assert_eq!(sync_target_line(1, 100), 0);
+        assert_eq!(sync_target_line(2, 100), 0);
+        assert_eq!(sync_target_line(50, 100), 48);
+        assert_eq!(sync_target_line(99, 100), 97);
+        assert_eq!(
+            sync_target_line(150, 100),
+            99,
+            "cursor além do fim: última linha"
+        );
+        assert_eq!(sync_target_line(0, 1), 0);
+        assert_eq!(sync_target_line(5, 0), 0, "total vazio não entra em pânico");
+    }
+
+    #[test]
+    fn read_line_block_classifies_table_and_image_by_line() {
+        let blocks: Vec<(usize, MdBlock)> = vec![
+            (0, MdBlock::Paragraph(vec!["intro".into()])),
+            (
+                2,
+                MdBlock::Table {
+                    header: vec!["A".into(), "B".into()],
+                    rows: vec![vec!["1".into(), "2".into()]],
+                },
+            ),
+            (
+                5,
+                MdBlock::Image {
+                    alt: "foto".into(),
+                    target: "img/1.png".into(),
+                },
+            ),
+            (6, MdBlock::Paragraph(vec!["depois".into()])),
+        ];
+        assert_eq!(read_line_block(&blocks, 0), None);
+        assert_eq!(
+            read_line_block(&blocks, 2),
+            Some(LineBlock::Table {
+                header: true,
+                separator: false
+            })
+        );
+        assert_eq!(
+            read_line_block(&blocks, 3),
+            Some(LineBlock::Table {
+                header: false,
+                separator: true
+            })
+        );
+        assert_eq!(
+            read_line_block(&blocks, 4),
+            Some(LineBlock::Table {
+                header: false,
+                separator: false
+            }),
+            "linha da única linha de dados"
+        );
+        assert_eq!(
+            read_line_block(&blocks, 5),
+            Some(LineBlock::Image { alt: "foto".into() })
+        );
+        assert_eq!(read_line_block(&blocks, 6), None);
+        assert_eq!(read_line_block(&blocks, 99), None);
     }
 
     #[test]
