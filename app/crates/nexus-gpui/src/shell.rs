@@ -4,7 +4,7 @@
 //! entre as abas — um dono só do vault.
 
 use crate::dialog::{parent_dir, DialogState, DialogSubmit};
-use crate::editor::EditorView;
+use crate::editor::{EditorView, ReadClickAction};
 use crate::graph_layout::{
     folder_list, is_dimmed, label_lines, neighbors_of, node_at, node_radius_screen, short_title,
     suggestions as graph_suggestions, tag_counts, to_screen_rel, GNodeInput, GraphCache,
@@ -95,7 +95,7 @@ pub fn panels_demo_vault_dir() -> PathBuf {
     // painel de Conexões completo e do diálogo Link.
     let _ = std::fs::write(
         dir.join("receitas.md"),
-        "---\nstatus: ativa\nprojeto: Casa\n---\n# Receitas\n\nBolo de cenoura com cobertura.\n\n#cozinha #doce\n\n## Ingredientes\n\n- [ ] comprar cenoura !p2 #projeto/Casa\n- [ ] pagar boleto vencido !p1 @2020-01-01 #projeto/Casa\n- [x] pré-aquecer o forno\n\nVeja [[viagem]] e [[rascunho]].\n",
+        "---\nstatus: ativa\nprojeto: Casa\n---\n# Receitas\n\nBolo de cenoura com cobertura.\n\n#cozinha #doce\n\n## Ingredientes\n\n- [ ] comprar cenoura !p2 #projeto/Casa\n- [ ] pagar boleto vencido !p1 @2020-01-01 #projeto/Casa\n- [x] pré-aquecer o forno\n\nVeja [[viagem]] e [[rascunho]] e [o site](https://example.com).\n\n![foto do bolo](img/bolo.png)\n\n| Item | Preço |\n| --- | --- |\n| Bolo | 25 |\n| Torta | 30 |\n",
     );
     let _ = std::fs::write(
         dir.join("viagem.md"),
@@ -4405,7 +4405,74 @@ impl WorkspaceView {
     /// `VaultChanged` resolve as abas, `IndexStateChanged` só sincroniza
     /// os painéis (que relêem `index_state()` no `refresh`). Embutido, o
     /// `EditorView` não drena (ver `poll_service_events` do editor).
+    /// Drena os cliques do modo leitura da aba ativa (fatia 14): wiki
+    /// resolvido abre, quebrado abre o diálogo Link (fatia 12), URL abre
+    /// no sistema e chip de tag abre a busca — o editor só enfileira.
+    fn drain_read_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.active else { return };
+        let (view, from_rel) = match self.tabs.get(i) {
+            Some(tab) => (tab.view.clone(), tab.rel.clone()),
+            None => return,
+        };
+        let actions = view.update(cx, |v, _cx| v.take_read_actions());
+        if actions.is_empty() {
+            return;
+        }
+        for action in actions {
+            match action {
+                ReadClickAction::Wiki { target } => {
+                    let resolved = self.service.borrow().resolve_link(&target, &from_rel);
+                    match resolved {
+                        Some(dst) => self.open_rel(&dst, window, cx),
+                        None => self.open_dialog(DialogState::link(&target, &from_rel), cx),
+                    }
+                }
+                ReadClickAction::Url(url) => self.open_external(&url),
+                ReadClickAction::Tag(tag) => {
+                    self.panels.apply_tag(&tag);
+                    self.panels.open = true;
+                    self.focus_panel(window, cx);
+                    self.persist_workspace(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Abre a URL externa no sistema (mesmo gesto do `open_external` do
+    /// egui); falha de spawn vira toast honesto, nunca clique silencioso.
+    fn open_external(&mut self, url: &str) {
+        let spawned = {
+            #[cfg(target_os = "windows")]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "start", "", url])
+                    .spawn()
+                    .is_ok()
+            }
+            #[cfg(target_os = "macos")]
+            {
+                std::process::Command::new("open").arg(url).spawn().is_ok()
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            {
+                std::process::Command::new("xdg-open")
+                    .arg(url)
+                    .spawn()
+                    .is_ok()
+            }
+        };
+        if !spawned {
+            self.push_toast(
+                ToastKind::Error,
+                "Não consegui abrir o link",
+                Some(url.to_string()),
+            );
+        }
+    }
+
     fn poll_service(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drain_read_actions(window, cx);
         let events = self.service.borrow_mut().poll_events();
         for event in events {
             match event {
