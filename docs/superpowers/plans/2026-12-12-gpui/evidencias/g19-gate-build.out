@@ -1,0 +1,6 @@
+   Compiling nexus-core v0.1.0 (/home/void/qa-g19-conflict-ui/app/crates/nexus-core)
+   Compiling nexus-gpui v0.1.0 (/home/void/qa-g19-conflict-ui/app/crates/nexus-gpui)
+   Compiling nexus-storage v0.1.0 (/home/void/qa-g19-conflict-ui/app/crates/nexus-storage)
+   Compiling nexus-service v0.1.0 (/home/void/qa-g19-conflict-ui/app/crates/nexus-service)
+   Compiling nexus v0.1.0 (/home/void/qa-g19-conflict-ui/app/crates/nexus-ui)
+    Finished `dev` profile [optimized + debuginfo] target(s) in 4m 08s

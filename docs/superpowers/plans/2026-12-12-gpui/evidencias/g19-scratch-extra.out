@@ -1,0 +1,14 @@
+   Compiling nexus-core v0.1.0 (/home/void/qa-g19-scratch/app/crates/nexus-core)
+   Compiling nexus-gpui v0.1.0 (/home/void/qa-g19-scratch/app/crates/nexus-gpui)
+   Compiling nexus-storage v0.1.0 (/home/void/qa-g19-scratch/app/crates/nexus-storage)
+   Compiling nexus-service v0.1.0 (/home/void/qa-g19-scratch/app/crates/nexus-service)
+    Finished `test` profile [optimized + debuginfo] target(s) in 1m 10s
+     Running unittests src/main.rs (/home/void/Projects/nexus/app/target/debug/build/nexus-gpui/ef1f5c7ee9abe586/out/nexus_gpui-ef1f5c7ee9abe586)
+
+running 2 tests
+NEXUS_GPUI_METRICS conflict disk_len=18 local_len=21
+test editor::tests::qa_g19_recovery_tick_writes_journal_to_disk_with_throttle ... ok
+test editor::tests::qa_g19_save_after_resolve_does_not_reconflict ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 230 filtered out; finished in 0.01s
+
