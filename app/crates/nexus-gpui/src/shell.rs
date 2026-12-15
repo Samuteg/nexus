@@ -9333,7 +9333,7 @@ impl RootView {
             // o retorno `true` deixa o fechamento seguir depois do flush.
             let ws_for_close = ws.clone();
             window.on_window_should_close(cx, move |_window, app| {
-                let _ = ws_for_close.update(app, |view, cx| {
+                ws_for_close.update(app, |view, cx| {
                     view.flush_all_saves(cx);
                 });
                 true
