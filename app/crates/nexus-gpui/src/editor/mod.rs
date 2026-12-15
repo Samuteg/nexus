@@ -16,6 +16,9 @@ pub mod highlight;
 pub mod layout;
 pub mod read_clean;
 
+use crate::session_ui::{
+    autosave_due, recovery_decision, recovery_write_due, RecoveryDecision, TabBanners,
+};
 use crate::theme::{Theme, FONT_MONO, FONT_SANS};
 use buffer::{spliced, Buffer, UndoRecord};
 use completion::CompletionPopup;
@@ -31,10 +34,11 @@ use gpui::{
 use layout::{visual_rows, LineIndex, WrapCache};
 use nexus_core::markdown::HighlightSpan;
 use nexus_core::markdown::MdBlock;
+use nexus_service::conflict::ResolutionChoice;
 use nexus_service::editor_cache::ReaderCache;
 use nexus_service::events::ServiceEvent;
-use nexus_service::service::EditorService;
 use nexus_service::service::{apply_edit, detect_completion, EditOutcome, OpenNote};
+use nexus_service::service::{EditorService, ServiceError};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -286,6 +290,27 @@ pub struct EditorView {
     /// o editor não abre aba/diálogo/URL — só enfileira, e o
     /// `WorkspaceView` drena a cada render (`poll_service`).
     pending_read_actions: Vec<ReadClickAction>,
+    /// Banners de sessão (§3.5, fatia 15): classificação pura em
+    /// `session_ui`; a casca pinta os da aba ativa e executa os botões
+    /// chamando os métodos de sessão desta vista.
+    banners: TabBanners,
+    /// Texto submetido ao `save_async` e ainda não confirmado — o evento
+    /// `SaveFinished` não carrega o texto, então é esta cópia que vira
+    /// `saved_text` na confirmação (o usuário pode seguir digitando).
+    pending_save_text: Option<String>,
+    /// Última mudança do texto de trabalho (funil interno): relógio do
+    /// debounce de autosave e da escrita do journal de recovery.
+    last_change_at: Option<Instant>,
+    /// Última escrita do journal de recovery nesta aba (throttle de 2 s).
+    last_recovery_at: Option<Instant>,
+}
+
+/// Resultado de um tick de autosave (fatia 15): submeteu ao worker, ou nada
+/// a fazer (limpo, em voo, ou dentro do intervalo configurado).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutosaveOutcome {
+    Idle,
+    Submitted,
 }
 
 /// Ação de um clique no modo leitura, executada pela casca (fatia 14, §2.6).
@@ -364,6 +389,10 @@ impl EditorView {
             text_version: 0,
             body_px: FONT_SIZE_PX,
             pending_read_actions: Vec::new(),
+            banners: TabBanners::default(),
+            pending_save_text: None,
+            last_change_at: None,
+            last_recovery_at: None,
         }
     }
 
@@ -506,6 +535,7 @@ impl EditorView {
     /// Aplica UM evento já drenado pela casca (dono único da fila quando
     /// embutido) ao `save_state` desta nota. `IndexStateChanged` é dos
     /// painéis e `VaultChanged` resolve as abas no shell (F4 fatia 5).
+    /// `RecoveryAvailable` lê o journal pelo serviço (fatia 15).
     pub fn on_service_event(&mut self, event: &ServiceEvent) {
         match event {
             ServiceEvent::SaveFinished {
@@ -514,28 +544,48 @@ impl EditorView {
                 error,
             } => {
                 if rel == &self.rel {
-                    self.save_state = if *success {
-                        SaveState::Saved
+                    if *success {
+                        // O evento não carrega o texto: quem confirma a base
+                        // é o texto submetido ao save_async (a pessoa pode
+                        // ter digitado mais durante a escrita — `saved_text`
+                        // espelha o disco, o trabalho segue sujo se divergir).
+                        if let Some(submitted) = self.pending_save_text.take() {
+                            self.saved_text = Rc::new(submitted);
+                        }
+                        self.banners.save_error = None;
+                        self.banners.clear_external_notice();
+                        self.save_state = SaveState::Saved;
                     } else {
-                        SaveState::Error(
-                            error
-                                .clone()
-                                .unwrap_or_else(|| "falha ao salvar".to_string()),
-                        )
-                    };
+                        self.pending_save_text = None;
+                        let message = error
+                            .clone()
+                            .unwrap_or_else(|| "falha ao salvar".to_string());
+                        self.banners.save_error = Some(message.clone());
+                        self.save_state = SaveState::Error(message);
+                    }
                 }
             }
             ServiceEvent::ExternalChangeDetected { rel } => {
                 if rel == &self.rel {
-                    self.save_state = SaveState::Error("conflito externo detectado".to_string());
+                    // Classificação da fatia 15: sujo = conflito (3 escolhas),
+                    // limpo = aviso externo (carregar/manter).
+                    if self.banners.notice_external(self.dirty())
+                        == crate::session_ui::ExternalBanner::Conflict
+                    {
+                        self.save_state =
+                            SaveState::Error("conflito externo detectado".to_string());
+                    }
                 }
                 if self.metrics_enabled {
                     eprintln!("NEXUS_GPUI_METRICS events_external rel={rel}");
                 }
             }
-            ServiceEvent::IndexStateChanged { .. }
-            | ServiceEvent::VaultChanged { .. }
-            | ServiceEvent::RecoveryAvailable { .. } => {}
+            ServiceEvent::RecoveryAvailable { rel } => {
+                if rel == &self.rel {
+                    self.check_recovery_now();
+                }
+            }
+            ServiceEvent::IndexStateChanged { .. } | ServiceEvent::VaultChanged { .. } => {}
         }
     }
 
@@ -834,6 +884,9 @@ impl EditorView {
         let t_note = t_svc.elapsed();
         self.text = Rc::new(std::mem::take(&mut self.note.text));
         self.text_version = self.text_version.wrapping_add(1);
+        // Toda mutação pelo funil (inclusive undo/redo) rearma o debounce de
+        // autosave e o journal de recovery (fatia 15).
+        self.last_change_at = Some(Instant::now());
         self.buffer.set_cursor(&self.text, outcome.selection_byte);
         let t_lines = Instant::now();
         {
@@ -1390,12 +1443,18 @@ impl EditorView {
         self.do_redo(window, cx);
     }
 
-    /// Grava já pelo serviço (o mesmo caminho do Ctrl+S): sucesso vira a
-    /// base salva; conflito/IO viram `SaveState::Error` e a mensagem volta
-    /// para quem chamou (painel de Tarefas mostra na tela). Devolve a
-    /// mensagem honesta em caso de falha.
+    /// Grava já pelo serviço (o mesmo caminho do Ctrl+S, síncrono de
+    /// propósito — fatia 15): sucesso vira a base salva; conflito/IO viram
+    /// `SaveState::Error` + banner (conflito/externo ou erro com retry) e a
+    /// mensagem volta para quem chamou (painel de Tarefas mostra na tela).
+    /// Save assíncrono em voo é drenado antes (flush), para o worker não
+    /// terminar com texto velho por cima do síncrono.
     pub(crate) fn save_now(&mut self) -> Result<(), String> {
+        if self.pending_save_text.is_some() {
+            self.flush_saves();
+        }
         self.save_state = SaveState::Saving;
+        let was_dirty = self.dirty();
         let result = self
             .service
             .borrow_mut()
@@ -1404,9 +1463,12 @@ impl EditorView {
             Ok(()) => {
                 self.saved_text = self.text.clone();
                 self.save_state = SaveState::Saved;
+                self.banners.save_error = None;
+                self.banners.clear_external_notice();
                 Ok(())
             }
-            Err(nexus_service::service::ServiceError::ConflictDetected { disk_text, .. }) => {
+            Err(ServiceError::ConflictDetected { disk_text, .. }) => {
+                self.banners.notice_external(was_dirty);
                 let message = "conflito externo: o disco mudou (não sobrescrevi)".to_string();
                 self.save_state = SaveState::Error(message.clone());
                 eprintln!(
@@ -1416,18 +1478,341 @@ impl EditorView {
                 );
                 Err(message)
             }
-            Err(nexus_service::service::ServiceError::Io(msg)) => {
-                let message = format!("falha ao salvar: {msg}");
+            Err(e) => {
+                let message = crate::shell::service_error_message(&e);
+                self.banners.save_error = Some(message.clone());
+                self.save_state = SaveState::Error(format!("falha ao salvar: {message}"));
+                eprintln!("NEXUS_GPUI_METRICS save_error={e:?}");
+                Err(format!("falha ao salvar: {message}"))
+            }
+        }
+    }
+
+    /// Banners de sessão desta aba (§3.5): a casca pinta os da aba ativa.
+    pub(crate) fn banners(&self) -> &TabBanners {
+        &self.banners
+    }
+
+    /// Submete o texto corrente ao `save_async` do serviço. Pré-condição:
+    /// sem save em voo. Conflito imediato do serviço vira banner
+    /// (conflito/externo pela classificação); fila fechada/IO viram o
+    /// banner de erro com retry — nunca silencioso.
+    fn submit_save_async(&mut self) -> Result<(), String> {
+        debug_assert!(self.pending_save_text.is_none());
+        let text = (*self.text).clone();
+        match self
+            .service
+            .borrow_mut()
+            .save_async(&self.rel, &text, &self.saved_text)
+        {
+            Ok(()) => {
+                self.pending_save_text = Some(text);
+                self.save_state = SaveState::Saving;
+                Ok(())
+            }
+            Err(ServiceError::ConflictDetected { .. }) => {
+                self.banners.notice_external(self.dirty());
+                let message = "conflito externo: o disco mudou (não sobrescrevi)".to_string();
                 self.save_state = SaveState::Error(message.clone());
                 Err(message)
             }
             Err(e) => {
-                let message = format!("falha ao salvar: {e:?}");
-                self.save_state = SaveState::Error(message.clone());
-                eprintln!("NEXUS_GPUI_METRICS save_error={e:?}");
+                let message = crate::shell::service_error_message(&e);
+                self.banners.save_error = Some(message.clone());
+                self.save_state = SaveState::Error(format!("falha ao salvar: {message}"));
+                Err(format!("falha ao salvar: {message}"))
+            }
+        }
+    }
+
+    /// Enfileira gravação se houver texto sujo e nenhum save em voo
+    /// (autosave já disparado, preparação de flush no fechar/sair).
+    /// `Ok(true)` = submeteu agora.
+    pub(crate) fn submit_pending_if_dirty(&mut self) -> Result<bool, String> {
+        if self.pending_save_text.is_some() || !self.dirty() {
+            return Ok(false);
+        }
+        self.submit_save_async()?;
+        Ok(true)
+    }
+
+    /// Tick de autosave (fatia 15): chamado pela casca no relógio dela; o
+    /// instante é injetado para o debounce ser testável sem dormir. Erro de
+    /// submissão desarma a próxima tentativa até a próxima edição ou ação
+    /// explícita (nada de laço de retry a cada tick; o banner fica).
+    pub(crate) fn autosave_tick(
+        &mut self,
+        now: Instant,
+        interval_ms: u64,
+    ) -> Result<AutosaveOutcome, String> {
+        if self.pending_save_text.is_some()
+            || !autosave_due(self.dirty(), self.last_change_at, now, interval_ms)
+        {
+            return Ok(AutosaveOutcome::Idle);
+        }
+        match self.submit_save_async() {
+            Ok(()) => Ok(AutosaveOutcome::Submitted),
+            Err(message) => {
+                self.last_change_at = None;
                 Err(message)
             }
         }
+    }
+
+    /// Tick do journal de recovery: escreve o rascunho sujo pelo serviço
+    /// quando o texto parou e o throttle de 2 s deixou (nunca por
+    /// keystroke). Falha de escrita é silenciosa aqui — o banner de erro de
+    /// save não deve nascer de um best-effort de journal (o egui também
+    /// ignora) — mas fica métrica no stderr.
+    pub(crate) fn recovery_tick(&mut self, now: Instant) -> bool {
+        if !recovery_write_due(
+            self.dirty(),
+            self.last_change_at,
+            self.last_recovery_at,
+            now,
+        ) {
+            return false;
+        }
+        match self.service.borrow().write_recovery(&self.rel, &self.text) {
+            Ok(()) => {
+                self.last_recovery_at = Some(now);
+                true
+            }
+            Err(e) => {
+                eprintln!(
+                    "NEXUS_GPUI_METRICS recovery_write_error rel={} err={e:?}",
+                    self.rel
+                );
+                false
+            }
+        }
+    }
+
+    /// Aplica UM desfecho de `flush()` do serviço a esta aba (a casca chama
+    /// em lote no fechar/sair; aqui só o `rel` desta nota interessa).
+    pub(crate) fn apply_flush_result(
+        &mut self,
+        rel: &str,
+        result: Result<(), ServiceError>,
+    ) -> Result<(), String> {
+        if rel != self.rel {
+            return Ok(());
+        }
+        match result {
+            Ok(()) => {
+                if let Some(submitted) = self.pending_save_text.take() {
+                    self.saved_text = Rc::new(submitted);
+                }
+                self.banners.save_error = None;
+                self.banners.clear_external_notice();
+                self.save_state = SaveState::Saved;
+                Ok(())
+            }
+            Err(ServiceError::ConflictDetected { .. }) => {
+                self.pending_save_text = None;
+                self.banners.notice_external(self.dirty());
+                let message = "conflito externo: o disco mudou (não sobrescrevi)".to_string();
+                self.save_state = SaveState::Error(message.clone());
+                Err(message)
+            }
+            Err(e) => {
+                self.pending_save_text = None;
+                let message = crate::shell::service_error_message(&e);
+                self.banners.save_error = Some(message.clone());
+                self.save_state = SaveState::Error(format!("falha ao salvar: {message}"));
+                Err(format!("falha ao salvar: {message}"))
+            }
+        }
+    }
+
+    /// Drena o `flush()` do serviço aplicando só os desfechos desta aba
+    /// (os de outras abas chegam também como `SaveFinished` no poll).
+    /// Devolve `(rel, resultado)` convertidos para exibição.
+    pub(crate) fn flush_saves(&mut self) -> Vec<(String, Result<(), String>)> {
+        let results = self.service.borrow_mut().flush();
+        let mut out = Vec::new();
+        for (rel, result) in results {
+            let expected = rel == self.rel;
+            let applied = self.apply_flush_result(&rel, result);
+            if expected {
+                out.push((rel, applied));
+            }
+        }
+        out
+    }
+
+    /// Flush antes de fechar a aba (fatia 15, como o `close_tab` do egui
+    /// que enfileira o sujo): submete o que estiver sujo e drena a fila.
+    /// Conflito/erro devolvem `Err` COM a aba intacta (banner já montado
+    /// nela) — quem chama não remove a aba.
+    pub(crate) fn flush_before_close(&mut self) -> Result<(), String> {
+        loop {
+            if self.pending_save_text.is_none() {
+                if !self.dirty() {
+                    return Ok(());
+                }
+                self.submit_save_async()?;
+            }
+            // A chamada é síncrona: ninguém digita durante o flush, então
+            // `saved_text` converge para `text` numa volta (ou o `?` sai
+            // com o erro honesto do serviço).
+            for (_, result) in self.flush_saves() {
+                result?;
+            }
+        }
+    }
+
+    /// Troca o texto inteiro POR FORA do funil de edição registrado:
+    /// resolução de conflito, carregar externo e restaurar recovery.
+    /// Sem `UndoRecord` — e as pilhas são limpas de propósito, porque um
+    /// registro antigo referencia offsets do texto anterior; fingir que
+    /// Ctrl+Z desfaz a troca corromperia o documento. Cursor/seleção caem
+    /// no mesmo byte (aparado à fronteira do texto novo), sem perder o
+    /// lugar de forma arbitrária.
+    fn replace_text_outside_funnel(&mut self, new_text: &str) {
+        let cursor = buffer::floor_boundary(new_text, self.buffer.cursor().min(new_text.len()));
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.completion = None;
+        self.buffer.marked = None;
+        self.apply_replacement_inner(0..self.text.len(), new_text, cursor, false, None, None);
+        self.buffer.set_cursor(&self.text, cursor);
+    }
+
+    /// Resolve o conflito registrado no serviço pela escolha do usuário
+    /// (Local/Merged gravam lá; External adota o disco). O texto resultante
+    /// entra por fora do funil (sem undo — ver
+    /// `replace_text_outside_funnel`) e vira a nova base salva, porque o
+    /// serviço já o colocou no disco. Sem conflito ativo no serviço, o
+    /// banner é velho: limpa e devolve o erro honesto.
+    pub(crate) fn resolve_conflict_choice(
+        &mut self,
+        choice: ResolutionChoice,
+    ) -> Result<String, String> {
+        let local = (*self.text).clone();
+        let result = {
+            self.service
+                .borrow_mut()
+                .resolve_conflict(&self.rel, choice, &local)
+        };
+        match result {
+            Ok(resolved) => {
+                self.replace_text_outside_funnel(&resolved);
+                self.saved_text = self.text.clone();
+                self.pending_save_text = None;
+                self.last_change_at = None;
+                self.banners.clear_external_notice();
+                self.banners.save_error = None;
+                self.save_state = SaveState::Saved;
+                Ok(resolved)
+            }
+            Err(e @ ServiceError::NoActiveConflict { .. }) => {
+                self.banners.conflict = false;
+                Err(crate::shell::service_error_message(&e))
+            }
+            Err(e) => Err(crate::shell::service_error_message(&e)),
+        }
+    }
+
+    /// Carrega a versão do disco (banner externo): relê pelo serviço
+    /// (`open_note`), troca o texto por fora do funil e adota o disco como
+    /// base salva. Erro de leitura vira banner de erro com retry.
+    pub(crate) fn load_external_version(&mut self) -> Result<(), String> {
+        let result = {
+            self.service
+                .borrow()
+                .open_note(&self.rel)
+                .map(|note| note.text)
+        };
+        match result {
+            Ok(disk) => {
+                self.replace_text_outside_funnel(&disk);
+                self.saved_text = self.text.clone();
+                self.pending_save_text = None;
+                self.last_change_at = None;
+                self.banners.clear_external_notice();
+                self.banners.save_error = None;
+                self.save_state = SaveState::Saved;
+                Ok(())
+            }
+            Err(e) => {
+                let message = crate::shell::service_error_message(&e);
+                self.banners.save_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Mantém a versão local diante do aviso externo: só dispensa o
+    /// banner. A base salva NÃO muda — a próxima tentativa de save diverge
+    /// do disco e o serviço registra o conflito (banner de três escolhas),
+    /// sem sobrescrever nada por baixo.
+    pub(crate) fn keep_external_version(&mut self) {
+        self.banners.external = false;
+    }
+
+    /// Lê o journal de recovery pelo serviço e monta (ou não) o banner:
+    /// diferente do disco e do trabalho = oferece; igual ao salvo =
+    /// obsoleto, descarta no serviço sem banner.
+    pub(crate) fn check_recovery_now(&mut self) {
+        let journal = self.service.borrow().check_recovery(&self.rel);
+        match recovery_decision(journal.as_deref(), &self.saved_text, &self.text) {
+            RecoveryDecision::Offer(draft) => self.banners.recovery = Some(draft),
+            RecoveryDecision::Obsolete => {
+                let _ = self.service.borrow_mut().discard_recovery(&self.rel);
+                self.banners.recovery = None;
+            }
+            RecoveryDecision::None => {}
+        }
+    }
+
+    /// Restaura o rascunho do journal como texto SUJO, por fora do funil:
+    /// NÃO salva sozinho (o save vem do próximo gesto/autosave no
+    /// intervalo, como uma digitação) e o journal continua no disco até o
+    /// save confirmado (o serviço limpa) ou um descarte explícito.
+    pub(crate) fn restore_recovery(&mut self) -> Result<(), String> {
+        let Some(draft) = self.banners.recovery.take() else {
+            return Err("não há rascunho de recovery para restaurar".to_string());
+        };
+        self.replace_text_outside_funnel(&draft);
+        self.banners.save_error = None;
+        Ok(())
+    }
+
+    /// Descarta o journal no serviço; o banner só sai com a confirmação —
+    /// erro devolve a mensagem e o banner fica para tentar de novo.
+    pub(crate) fn discard_recovery(&mut self) -> Result<(), String> {
+        match self.service.borrow_mut().discard_recovery(&self.rel) {
+            Ok(()) => {
+                self.banners.recovery = None;
+                Ok(())
+            }
+            Err(e) => Err(crate::shell::service_error_message(&e)),
+        }
+    }
+
+    /// Botão "Tentar salvar de novo" do banner de erro: save síncrono já,
+    /// pelo mesmo caminho do Ctrl+S.
+    pub(crate) fn retry_save(&mut self) -> Result<(), String> {
+        self.banners.save_error = None;
+        self.save_now()
+    }
+
+    /// Dev (`--session`, fatia 15): anexa texto sujo pelo funil interno,
+    /// sem salvação — a casca completa o cenário (disco externo/save_now).
+    pub(crate) fn seed_demo_dirty_text(&mut self, extra: &str) {
+        let new_text = format!("{}{extra}", self.text);
+        let cursor = self.buffer.cursor().min(new_text.len());
+        self.apply_replacement_inner(0..self.text.len(), &new_text, cursor, false, None, None);
+    }
+
+    /// Dev (`--session=save-error`): banner de erro montado sem mexer no
+    /// disco, com o autosave desarmado para a captura não apagar o banner
+    /// antes do `--shot`.
+    pub(crate) fn seed_demo_save_error(&mut self, message: &str) {
+        self.banners.save_error = Some(message.to_string());
+        self.save_state = SaveState::Error(message.to_string());
+        self.last_change_at = None;
     }
 
     /// Conclui/reabre a tarefa da linha `line` (zero-based) pelo painel de
@@ -3463,6 +3848,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn line_height_scales_with_reading_size() {
@@ -3583,5 +3969,308 @@ mod tests {
         // Salvar volta a compartilhar a alocacao, sem copia integral.
         let saved = work.clone();
         assert!(Rc::ptr_eq(&work, &saved));
+    }
+
+    // ---- fatia 15: sessão (§3.5) sobre vault real temporário ----
+    //
+    // A vista é montada num `#[gpui::test]` (sem janela): o serviço real
+    // grava/lê o disco, o editor aplica as escolhas ao Buffer de verdade.
+    // O gesto físico (clique nos botões do banner) é da sessão manual.
+
+    fn session_vault(tag: &str, disk: &str) -> (Rc<RefCell<EditorService>>, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("nexus-gpui-sessao-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("nota.md"), disk).unwrap();
+        let settings = dir.with_extension("settings.json");
+        let service = EditorService::new_with_settings_path(
+            nexus_storage::vault::Vault::open(dir.clone()).unwrap(),
+            settings,
+        );
+        (Rc::new(RefCell::new(service)), dir)
+    }
+
+    fn session_view(
+        cx: &mut gpui::TestAppContext,
+        tag: &str,
+        disk: &str,
+    ) -> (
+        Entity<EditorView>,
+        Rc<RefCell<EditorService>>,
+        std::path::PathBuf,
+    ) {
+        let (service, dir) = session_vault(tag, disk);
+        let note = service.borrow().open_note("nota.md").unwrap();
+        let svc = service.clone();
+        let view = cx.new(|cx| {
+            EditorView::new(
+                cx.focus_handle(),
+                note,
+                svc,
+                Theme::dark(),
+                "nota.md".to_string(),
+                "nota.md".to_string(),
+                false,
+                true,
+            )
+        });
+        (view, service, dir)
+    }
+
+    fn disk_text(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join("nota.md")).unwrap()
+    }
+
+    fn overwrite_disk(service: &Rc<RefCell<EditorService>>, text: &str) {
+        service.borrow_mut().vault().save("nota.md", text).unwrap();
+    }
+
+    #[gpui::test]
+    async fn resolve_conflict_three_choices_apply_outside_funnel(cx: &mut gpui::TestAppContext) {
+        for (tag, choice) in [
+            ("local", ResolutionChoice::Local),
+            ("external", ResolutionChoice::External),
+            ("merged", ResolutionChoice::Merged),
+        ] {
+            let (view, service, dir) = session_view(cx, tag, "base 🐴\n");
+            let resolved = view.update(cx, |v, _cx| {
+                v.seed_demo_dirty_text("minha linha\n");
+                v.buffer.set_cursor(&v.text, 3);
+                overwrite_disk(&service, "base 🐴\nexterna\n");
+                assert!(v.save_now().is_err(), "save divergente conflita");
+                assert!(
+                    v.banners().conflict,
+                    "sujo + divergência = banner de conflito"
+                );
+                v.resolve_conflict_choice(choice)
+                    .expect("conflito registrado")
+            });
+            view.read_with(cx, |v, _cx| {
+                assert_eq!(v.working_text(), resolved, "{tag}");
+                assert_eq!(
+                    v.saved_text.as_str(),
+                    resolved.as_str(),
+                    "{tag}: serviço gravou, base acompanha"
+                );
+                assert!(!v.is_dirty(), "{tag}");
+                assert!(!v.banners().conflict, "{tag}: banner sai após resolver");
+                assert_eq!(v.buffer.cursor(), 3, "{tag}: cursor preservado por byte");
+                assert!(
+                    v.undo_stack.is_empty() && v.redo_stack.is_empty(),
+                    "{tag}: resolução não finge undo"
+                );
+            });
+            assert_eq!(disk_text(&dir), resolved, "{tag}: disco = resolvido");
+            match choice {
+                ResolutionChoice::Local => {
+                    assert!(resolved.contains("minha linha") && !resolved.contains("externa"));
+                }
+                ResolutionChoice::External => {
+                    assert!(resolved.contains("externa") && !resolved.contains("minha linha"));
+                }
+                ResolutionChoice::Merged => {
+                    assert!(resolved.contains("minha linha") && resolved.contains("externa"));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[gpui::test]
+    async fn external_notice_keep_then_conflict_and_load_adopts_disk(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // Manter: limpo vira aviso externo; manter não muda a base, e a
+        // próxima edição/save cai no conflito (sem sobrescrever por baixo).
+        let (view, service, dir) = session_view(cx, "keep", "base\n");
+        view.update(cx, |v, _cx| {
+            overwrite_disk(&service, "base\nexterna\n");
+            assert!(v.save_now().is_err());
+            assert!(
+                v.banners().external && !v.banners().conflict,
+                "limpo + divergência = aviso externo"
+            );
+            v.keep_external_version();
+            assert!(!v.banners().external);
+            assert_eq!(&*v.saved_text, "base\n", "manter preserva a base antiga");
+            v.seed_demo_dirty_text("minha\n");
+            assert!(v.save_now().is_err());
+            assert!(v.banners().conflict, "próxima edição conflita");
+        });
+        assert_eq!(disk_text(&dir), "base\nexterna\n", "nada foi sobrescrito");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Carregar: adota o disco pelo serviço, limpo, sem banner.
+        let (view, service, dir) = session_view(cx, "load", "base\n");
+        view.update(cx, |v, _cx| {
+            overwrite_disk(&service, "base\nexterna\n");
+            assert!(v.save_now().is_err());
+            assert!(v.banners().external);
+            v.load_external_version().unwrap();
+            assert_eq!(v.working_text(), "base\nexterna\n");
+            assert_eq!(&*v.saved_text, "base\nexterna\n");
+            assert!(!v.is_dirty());
+            assert!(!v.banners().external && !v.banners().conflict);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn recovery_restore_is_dirty_without_saving_and_discard_clears_journal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, service, dir) = session_view(cx, "rec", "disco\n");
+        // Journal igual ao disco: obsoleto — descarta sem banner.
+        service
+            .borrow()
+            .write_recovery("nota.md", "disco\n")
+            .unwrap();
+        view.update(cx, |v, _cx| {
+            v.check_recovery_now();
+            assert!(v.banners().recovery.is_none());
+        });
+        assert_eq!(service.borrow().check_recovery("nota.md"), None);
+
+        service
+            .borrow()
+            .write_recovery("nota.md", "rascunho 🐴\n")
+            .unwrap();
+        view.update(cx, |v, _cx| {
+            v.check_recovery_now();
+            assert_eq!(v.banners().recovery.as_deref(), Some("rascunho 🐴\n"));
+            v.restore_recovery().unwrap();
+            assert_eq!(v.working_text(), "rascunho 🐴\n");
+            assert!(v.is_dirty(), "restaurado nasce sujo");
+            assert_eq!(&*v.saved_text, "disco\n", "base continua a do disco");
+            assert!(v.banners().recovery.is_none());
+        });
+        assert_eq!(disk_text(&dir), "disco\n", "restaurar NÃO salva sozinho");
+        assert_eq!(
+            service.borrow().check_recovery("nota.md").as_deref(),
+            Some("rascunho 🐴\n"),
+            "journal só sai no save confirmado ou no descarte"
+        );
+
+        // Descartar numa vista nova sobre o mesmo journal: journal some,
+        // texto de trabalho intacto.
+        let note = service.borrow().open_note("nota.md").unwrap();
+        let svc = service.clone();
+        let view2 = cx.new(|cx| {
+            EditorView::new(
+                cx.focus_handle(),
+                note,
+                svc,
+                Theme::dark(),
+                "nota.md".to_string(),
+                "nota.md".to_string(),
+                false,
+                true,
+            )
+        });
+        view2.update(cx, |v, _cx| {
+            v.check_recovery_now();
+            assert!(v.banners().recovery.is_some());
+            v.discard_recovery().unwrap();
+            assert!(v.banners().recovery.is_none());
+            assert_eq!(v.working_text(), "disco\n");
+            assert!(!v.is_dirty());
+        });
+        assert_eq!(service.borrow().check_recovery("nota.md"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn autosave_tick_submits_only_after_interval_and_flush_close_persists(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, _service, dir) = session_view(cx, "auto", "base\n");
+        let t0 = view.update(cx, |v, _cx| {
+            v.seed_demo_dirty_text("digitado\n");
+            v.last_change_at.unwrap()
+        });
+        assert_eq!(
+            view.update(cx, |v, _cx| v
+                .autosave_tick(t0 + Duration::from_millis(400), 900)),
+            Ok(AutosaveOutcome::Idle),
+            "dentro do intervalo não dispara"
+        );
+        assert_eq!(disk_text(&dir), "base\n");
+        assert_eq!(
+            view.update(cx, |v, _cx| v
+                .autosave_tick(t0 + Duration::from_millis(900), 900)),
+            Ok(AutosaveOutcome::Submitted),
+            "intervalo completo submete ao save_async"
+        );
+        assert_eq!(
+            view.update(cx, |v, _cx| v
+                .autosave_tick(t0 + Duration::from_millis(60_000), 900)),
+            Ok(AutosaveOutcome::Idle),
+            "em voo não duplica"
+        );
+        // Fechar a aba drena a gravação em vez de perdê-la.
+        view.update(cx, |v, _cx| v.flush_before_close().unwrap());
+        assert_eq!(disk_text(&dir), "base\ndigitado\n");
+        view.read_with(cx, |v, _cx| {
+            assert!(!v.is_dirty());
+            assert!(v.pending_save_text.is_none());
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn flush_before_close_conflict_keeps_disk_and_marks_banner(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, service, dir) = session_view(cx, "flushconf", "base\n");
+        let result = view.update(cx, |v, _cx| {
+            v.seed_demo_dirty_text("minha\n");
+            overwrite_disk(&service, "base\nexterna\n");
+            v.flush_before_close()
+        });
+        assert!(result.is_err(), "fechar com conflito não finge sucesso");
+        view.read_with(cx, |v, _cx| {
+            assert!(
+                v.banners().conflict,
+                "aba fica aberta com o banner de conflito"
+            );
+            assert_eq!(v.working_text(), "base\nminha\n");
+        });
+        assert_eq!(disk_text(&dir), "base\nexterna\n", "disco intocado");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn save_error_banner_retries_after_io_recovers(cx: &mut gpui::TestAppContext) {
+        let (view, _service, dir) = session_view(cx, "ioerr", "base\n");
+        view.update(cx, |v, _cx| {
+            v.seed_demo_dirty_text("digitado\n");
+        });
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        let result = view.update(cx, |v, _cx| v.save_now());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(result.is_err(), "save com IO negado falha");
+        view.read_with(cx, |v, _cx| {
+            assert!(
+                v.banners().save_error.is_some(),
+                "falha vira banner de erro com retry, nunca silenciosa"
+            );
+            assert!(matches!(v.save_state, SaveState::Error(_)));
+        });
+        view.update(cx, |v, _cx| v.retry_save().unwrap());
+        view.read_with(cx, |v, _cx| {
+            assert!(v.banners().save_error.is_none());
+            assert!(!v.is_dirty());
+        });
+        assert_eq!(disk_text(&dir), "base\ndigitado\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
