@@ -1,0 +1,598 @@
+   Compiling nexus v0.1.0 (/home/void/qa-g17-read/app/crates/nexus-ui)
+   Compiling nexus-gpui v0.1.0 (/home/void/qa-g17-read/app/crates/nexus-gpui)
+   Compiling nexus-storage v0.1.0 (/home/void/qa-g17-read/app/crates/nexus-storage)
+   Compiling nexus-service v0.1.0 (/home/void/qa-g17-read/app/crates/nexus-service)
+   Compiling nexus-core v0.1.0 (/home/void/qa-g17-read/app/crates/nexus-core)
+    Finished `test` profile [optimized + debuginfo] target(s) in 1m 39s
+     Running unittests src/lib.rs (target/debug/build/nexus/23bd270ab578dc58/out/nexus-23bd270ab578dc58)
+
+running 113 tests
+test app::tests::animation_frames_are_requested_while_work_is_pending ... ok
+test app::tests::autosave_through_worker_writes_to_disk_and_updates_saved_text ... ok
+test app::tests::check_recovery_loads_recovery_when_file_differs_from_saved ... ok
+test app::tests::autosave_writes_through_the_worker ... ok
+test app::tests::a_late_save_does_not_mark_newer_text_as_saved ... ok
+test app::tests::check_recovery_removes_file_when_empty_or_equal_to_saved ... ok
+test app::tests::close_tab_on_save_error_keeps_tab_open_and_shows_error ... ok
+test app::tests::create_note_creates_file_with_content_and_indexes_and_opens_it ... ok
+test app::tests::create_note_handles_collision_by_appending_number ... ok
+test app::tests::create_note_is_a_noop_when_no_vault_is_open ... ok
+test app::tests::create_note_from_template_expands_requested_title_even_with_collision ... ok
+test app::tests::create_note_strips_md_extension_from_name ... ok
+test app::tests::create_note_with_vanished_template_creates_nothing ... ok
+test app::tests::create_note_without_template_keeps_the_empty_file_flow ... ok
+test app::tests::close_tab_with_pending_save_flushes_via_worker_and_removes_tab ... ok
+test app::tests::create_vault_fails_when_directory_not_writable ... ok
+test app::tests::create_vault_cleans_probe_directory_even_on_failure ... ok
+test app::tests::create_vault_creates_directory_seeds_files_and_opens_it ... ok
+test app::tests::discard_recovery_clears_recovery_and_removes_file ... ok
+test app::tests::discovered_templates_lists_rels_with_labels_sorted ... ok
+test app::tests::dois_edits_rapidos_convergem_para_o_disco_sem_conflito_espurio ... ok
+test app::tests::filter_by_priority_project_and_due ... ok
+test app::tests::filter_sort_orders_priority_then_due_then_rel_line_with_done_last ... ok
+test app::tests::edit_frontmatter_property_edits_saves_and_rejects_invalid_input ... ok
+test app::tests::cancel_pending_saves_called_before_trash_and_rename ... ok
+test app::tests::keeps_active_index_after_removing_earlier_tabs ... ok
+test app::tests::create_vault_handles_collision_by_appending_number ... ok
+test app::tests::late_save_does_not_overwrite_newer_text ... ok
+test app::tests::modal_layers_block_workspace_shortcuts ... ok
+test app::tests::move_item_fails_on_invalid_source_or_dest ... ok
+test app::tests::move_item_handles_collision_by_appending_number ... ok
+test app::tests::move_item_moves_file_updates_tabs_index_favorites_recent_and_expanded ... ok
+test app::tests::open_daily_on_custom_folder_creates_there_with_builtin_content ... ok
+test app::tests::open_daily_on_never_rewrites_an_existing_daily ... ok
+test app::tests::open_daily_on_with_missing_template_creates_nothing ... ok
+test app::tests::flush_dirty_persists_all_pending_before_exit ... ok
+test app::tests::flush_dirty_persists_every_pending_note_before_exiting ... ok
+test app::tests::move_item_to_same_folder_is_a_no_op ... ok
+test app::tests::open_vault_fails_on_non_directory ... ok
+test app::tests::reader_cache_reuses_blocks_until_the_text_changes ... ok
+test app::tests::open_daily_on_with_template_expands_date_and_title_as_the_day_key ... ok
+test app::tests::pending_index_requests_repaint ... ok
+test app::tests::recovery_journal_written_for_dirty_tab_when_due_and_settled ... ok
+test app::tests::rename_item_fails_gracefully_on_invalid_path ... ok
+test app::tests::open_vault_loads_existing_vault_and_restores_workspace ... ok
+test app::tests::rename_item_requeues_dirty_tabs_after_renaming ... ok
+test app::tests::restore_recovery_restores_text_marks_changed_and_saves ... ok
+test app::tests::rename_item_updates_filesystem_tabs_index_favorites_and_recent ... ok
+test app::tests::same_path_sees_through_relative_segments ... ok
+test app::tests::shortcuts_are_blocked_while_a_dialog_or_palette_is_open ... ok
+test app::tests::show_done_false_hides_done_on_top_of_every_filter ... ok
+test app::tests::rename_item_updates_tabs_with_prefix_for_nested_notes ... ok
+test app::tests::start_index_opens_sqlite_backend_and_migrates_legacy_json ... ok
+test error::tests::maps_io_and_sqlite_errors ... ok
+test error::tests::maps_storage_errors_to_stable_user_messages ... ok
+test icons::tests::shapes_are_cached_per_icon_color_and_size ... ok
+test theme::tests::dark_theme_text_is_readable ... ok
+test theme::tests::dark_tokens_are_used_by_the_dark_palette ... ok
+test theme::tests::font_scale_applies_to_every_font_id ... ok
+test theme::tests::kde_globals_animation_duration_parsing ... ok
+test theme::tests::light_theme_text_is_readable ... ok
+test theme::tests::reduced_motion_env_override_parsing ... ok
+test theme::tests::spacing_tokens_are_multiples_of_four ... ok
+test ui::code_highlight::tests::aliases_map_to_canonical_languages ... ok
+test ui::code_highlight::tests::comment_marker_inside_string_stays_string ... ok
+test ui::code_highlight::tests::kotlin_keyword_string_comment_and_number ... ok
+test ui::code_highlight::tests::multiline_block_comment_is_one_comment ... ok
+test ui::code_highlight::tests::python_hash_comment_and_number ... ok
+test ui::code_highlight::tests::quote_inside_comment_stays_comment ... ok
+test ui::code_highlight::tests::rust_keyword_string_comment_and_number ... ok
+test ui::code_highlight::tests::sql_keywords_are_case_insensitive ... ok
+test ui::code_highlight::tests::tokens_cover_the_whole_text_contiguously ... ok
+test ui::code_highlight::tests::unknown_or_empty_language_is_all_plain ... ok
+test ui::editor::tests::char_ranges_count_characters_with_accents ... ok
+test app::tests::recovery_removed_after_successful_save ... ok
+test ui::editor::tests::disk_date_formats_dd_mm_yyyy ... ok
+test ui::editor::tests::disk_date_omits_pre_epoch_mtime ... ok
+test ui::editor::tests::find_matches_reports_character_ranges ... ok
+test ui::editor::tests::gutter_rows_skip_wrapped_continuations_and_number_trailing_empty_row ... ok
+test ui::editor::tests::line_indices_are_chars_not_bytes ... ok
+test ui::editor::tests::maps_lines_to_char_indices ... ok
+test ui::editor::tests::refuses_attachments_outside_the_vault ... ok
+test ui::editor::tests::refuses_symlinks_pointing_outside_the_vault ... ok
+test ui::editor::tests::replace_all_handles_accented_characters ... ok
+test ui::editor::tests::replace_all_handles_empty_matches ... ok
+test ui::editor::tests::replace_all_handles_empty_replacement ... ok
+test ui::editor::tests::replace_all_preserves_order_with_reversal ... ok
+test ui::editor::tests::replace_all_replaces_multiple_matches ... ok
+test ui::editor::tests::replace_range_handles_accented_characters ... ok
+test ui::editor::tests::replace_range_handles_empty_replacement ... ok
+test ui::editor::tests::replace_range_substitutes_correct_range ... ok
+test ui::editor::tests::sync_map_uses_character_offsets ... ok
+test ui::editor::tests::wrap_selection_counts_accented_characters_not_bytes ... ok
+test ui::editor::tests::resolves_attachments_inside_the_vault ... ok
+test ui::editor::tests::wrap_selection_preserves_a_multiline_selection ... ok
+test ui::editor::tests::wrap_selection_with_empty_cursor_selects_the_inserted_slot ... ok
+test ui::graph::tests::edge_pairs_are_direction_independent ... ok
+test ui::graph::tests::filters_combine_as_and ... ok
+test ui::palette::tests::command_rows_filter_on_precomputed_lower_label ... ok
+test ui::palette::tests::link_rows_cover_outgoing_and_backlinks_without_duplicates ... ok
+test ui::palette::tests::select_notes_uses_rel_as_a_stable_tie_breaker ... ok
+test ui::palette::tests::select_notes_caps_candidates_and_sorts_by_lower_title ... ok
+test ui::palette::tests::tabs_keep_only_their_own_kind_and_reset_indices ... ok
+test ui::sidebar::tests::flatten_only_expands_visible_directories ... ok
+test ui::sidebar::tests::revision_signatures_detect_rename_and_swapped_expansion ... ok
+test ui::sidebar::tests::truncate_heading_handles_multibyte_unicode_safely ... ok
+test ui::sidebar::tests::truncate_heading_keeps_short_text_unchanged ... ok
+test ui::sidebar::tests::truncate_heading_truncates_at_77_chars_plus_ellipsis ... ok
+test ui::widgets::tests::activation_reports_only_on_a_nonempty_list ... ok
+test ui::widgets::tests::arrows_wrap_at_both_ends ... ok
+test ui::widgets::tests::home_end_and_bounds_clamp ... ok
+test app::tests::save_tab_only_queues_when_not_flushed ... ok
+test app::tests::trash_cancels_a_pending_save_instead_of_resurrecting_the_note ... ok
+
+test result: ok. 113 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running unittests src/main.rs (target/debug/build/nexus/c9fe522c941512dd/out/nexus-c9fe522c941512dd)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/nexus-core/679c9c1f11541af8/out/nexus_core-679c9c1f11541af8)
+
+running 55 tests
+test clock::tests::applies_negative_offset_to_clock_and_day ... ok
+test clock::tests::formats_in_utc_when_offset_is_zero ... ok
+test clock::tests::applies_positive_offset_across_midnight ... ok
+test clock::tests::half_hour_offsets_are_supported ... ok
+test markdown::block_tests::code_block_copy_text_keeps_line_breaks ... ok
+test clock::tests::negative_local_time_still_uses_the_previous_day ... ok
+test markdown::block_tests::code_blocks_keep_their_content ... ok
+test markdown::block_tests::frontmatter_line_numbers_match_source ... ok
+test markdown::block_tests::joins_paragraph_lines_without_losing_ordinary_spaces ... ok
+test markdown::block_tests::paragraph_lines_keep_hard_break_markers ... ok
+test markdown::block_tests::quotes_group_consecutive_lines ... ok
+test markdown::block_tests::parses_blocks_from_a_full_note ... ok
+test markdown::block_tests::reads_table_alignment_from_separator_row ... ok
+test markdown::block_tests::unterminated_code_fence_ends_at_file_end ... ok
+test markdown::tests::expand_template_keeps_unknown_placeholders ... ok
+test markdown::tests::expand_template_replaces_all_placeholders_everywhere ... ok
+test markdown::tests::expand_template_without_placeholders_is_identity ... ok
+test markdown::tests::frontmatter_key_and_value_validation ... ok
+test markdown::tests::highlight_ranges_cover_text_contiguously_on_utf8_boundaries ... ok
+test markdown::tests::highlight_ranges_do_not_italicise_snake_case ... ok
+test markdown::tests::highlight_ranges_treat_fenced_code_as_opaque ... ok
+test markdown::tests::highlight_ranges_use_byte_offsets_with_accents ... ok
+test markdown::tests::inline_styles_are_parsed ... ok
+test markdown::tests::highlight_ranges_recognise_inline_markdown ... ok
+test markdown::tests::parse_task_metadata_clean_text_collapses_spaces_and_trims ... ok
+test markdown::tests::parse_task_metadata_due_dates_including_leap_years ... ok
+test markdown::tests::parse_task_metadata_invalid_priority_stays_in_text ... ok
+test markdown::tests::parse_task_metadata_plain_task_keeps_text_exactly ... ok
+test markdown::tests::parse_task_metadata_project_first_wins_and_keeps_case ... ok
+test markdown::tests::parse_task_metadata_reads_valid_priorities_case_insensitively ... ok
+test markdown::tests::parse_task_metadata_tokens_anywhere_and_duplicates_first_wins ... ok
+test markdown::tests::reads_frontmatter_tags_links_and_headings ... ok
+test markdown::tests::remove_frontmatter_property_removes_all_case_insensitive_duplicates ... ok
+test markdown::tests::replace_frontmatter_clearing_properties_removes_the_block ... ok
+test markdown::tests::replace_frontmatter_creates_a_block_when_there_is_none ... ok
+test markdown::tests::replace_frontmatter_edits_only_the_changed_line ... ok
+test markdown::tests::replace_frontmatter_handles_unterminated_frontmatter ... ok
+test markdown::tests::replace_frontmatter_keeps_blank_and_comment_lines_in_place ... ok
+test markdown::tests::replace_frontmatter_adds_and_removes_properties ... ok
+test markdown::tests::replace_frontmatter_keeps_comment_and_block_list_of_other_property ... ok
+test markdown::tests::replace_frontmatter_keeps_comment_between_properties ... ok
+test markdown::tests::replace_frontmatter_keeps_list_formatting_of_untouched_properties ... ok
+test markdown::tests::replace_frontmatter_keeps_stray_list_item_without_owner ... ok
+test markdown::tests::replace_frontmatter_preserves_crlf_documents ... ok
+test markdown::tests::set_frontmatter_property_creates_frontmatter_when_missing ... ok
+test markdown::tests::set_frontmatter_property_edits_first_duplicate_and_drops_the_rest ... ok
+test markdown::tests::set_frontmatter_property_empty_value_removes_the_property ... ok
+test markdown::tests::set_frontmatter_property_matches_keys_case_insensitively ... ok
+test markdown::tests::set_frontmatter_property_replaces_in_place_and_appends ... ok
+test markdown::tests::toggle_task_preserves_metadata_byte_for_byte ... ok
+test markdown::tests::set_frontmatter_property_rejects_invalid_keys_and_values ... ok
+test markdown::tests::underscores_inside_words_stay_literal ... ok
+test markdown::tests::word_count_ignores_punctuation_only_tokens ... ok
+test markdown::tests::toggle_task_preserves_crlf_and_trailing_newline_state ... ok
+test markdown::tests::toggles_a_task_line ... ok
+
+test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/main.rs (target/debug/build/nexus-gpui/8f9b8525a0916231/out/nexus_gpui-8f9b8525a0916231)
+
+running 219 tests
+test dialog::tests::link_dialog_suggests_target_editable_and_plans_create ... ok
+test dialog::tests::move_dialog_defaults_to_parent_and_blocks_descendants ... ok
+test dialog::tests::new_note_dialog_validates_name_and_plans ... ok
+test dialog::tests::parent_dir_and_empty_folder_name ... ok
+test dialog::tests::rename_dialog_starts_from_current_title ... ok
+test dialog::tests::trash_dialog_is_danger_and_only_plans_on_confirm ... ok
+test editor::buffer::tests::crlf_is_one_grapheme_step ... ok
+test editor::buffer::tests::emoji_zwj_is_not_split ... ok
+test editor::buffer::tests::spliced_replaces_range ... ok
+test editor::buffer::tests::word_at_selects_word ... ok
+test editor::buffer::tests::word_boundaries_skip_punctuation ... ok
+test editor::code_highlight::tests::aliases_map_to_canonical_languages ... ok
+test editor::code_highlight::tests::color_for_maps_kinds_onto_theme_fields ... ok
+test editor::code_highlight::tests::comment_marker_inside_string_stays_string ... ok
+test editor::code_highlight::tests::fence_block_detects_lang_and_content_from_core_spans ... ok
+test editor::code_highlight::tests::fence_block_ignores_inline_code_and_plain_lines ... ok
+test editor::code_highlight::tests::kotlin_keyword_string_comment_and_number ... ok
+test editor::code_highlight::tests::multiline_block_comment_is_one_comment ... ok
+test editor::code_highlight::tests::quote_inside_comment_stays_comment ... ok
+test editor::code_highlight::tests::python_hash_comment_and_number ... ok
+test editor::code_highlight::tests::rust_keyword_string_comment_and_number ... ok
+test editor::code_highlight::tests::unknown_or_empty_language_is_all_plain ... ok
+test editor::code_highlight::tests::sql_keywords_are_case_insensitive ... ok
+test editor::code_highlight::tests::tokens_cover_the_whole_text_contiguously ... ok
+test editor::code_highlight::tests::unclosed_fence_content_runs_to_span_end ... ok
+test editor::completion::tests::selection_clamps_at_edges ... ok
+test editor::find::tests::find_matches_reports_byte_ranges_with_accents ... ok
+test editor::find::tests::find_matches_is_non_overlapping_and_handles_empty_query ... ok
+test editor::find::tests::find_state_refreshes_only_when_key_changes ... ok
+test editor::find::tests::find_state_steps_wrap_and_labels_count ... ok
+test editor::find::tests::replace_all_handles_accented_characters ... ok
+test editor::find::tests::replace_all_handles_empty_matches_and_replacement ... ok
+test editor::find::tests::replace_all_is_one_undoable_edit ... ok
+test editor::find::tests::replace_all_replaces_multiple_matches ... ok
+test editor::find::tests::replace_range_handles_accented_bytes ... ok
+test editor::find::tests::replace_all_where_replacement_contains_the_query ... ok
+test editor::find::tests::replace_range_handles_empty_replacement_and_invalid_range ... ok
+test editor::find::tests::wrap_selection_counts_accented_bytes_not_chars ... ok
+test editor::find::tests::replace_range_substitutes_correct_range ... ok
+test editor::find::tests::wrap_selection_preserves_a_multiline_selection ... ok
+test editor::find::tests::wrap_selection_with_empty_cursor_selects_the_inserted_slot ... ok
+test editor::highlight::tests::clean_runs_keep_style_and_drop_hidden_syntax ... ok
+test editor::highlight::tests::fenced_code_line_is_coloured_per_token ... ok
+test editor::highlight::tests::runs_cover_line_and_split_at_spans ... ok
+test editor::highlight::tests::runs_offset_by_line_start ... ok
+test editor::highlight::tests::task_toggle_only_on_checkbox ... ok
+test editor::layout::tests::gutter_labels_skip_wrapped_continuations_and_number_trailing_empty_row ... ok
+test editor::highlight::tests::marked_range_gets_underline ... ok
+test editor::layout::tests::gutter_width_grows_with_digit_count ... ok
+test editor::layout::tests::lines_and_ranges ... ok
+test editor::layout::tests::splice_edit_matches_full_rebuild ... ok
+test editor::read_clean::tests::bold_and_italic_markers_disappear ... ok
+test editor::read_clean::tests::fence_delimiter_is_not_cleaned ... ok
+test editor::layout::tests::utf16_roundtrip_with_emoji_and_cjk ... ok
+test editor::read_clean::tests::heading_hashes_disappear ... ok
+test editor::read_clean::tests::hidden_ranges_are_source_relative_and_ordered ... ok
+test editor::read_clean::tests::image_block_display_and_disk_date ... ok
+test editor::read_clean::tests::inline_code_ticks_disappear_but_content_stays ... ok
+test editor::read_clean::tests::link_shows_only_its_text ... ok
+test editor::read_clean::tests::link_spans_alias_and_fragment_and_code_span_exclusion ... ok
+test editor::read_clean::tests::link_spans_finds_wiki_url_and_image_with_visible_ranges ... ok
+test editor::read_clean::tests::map_end_points_after_last_visible_byte ... ok
+test editor::read_clean::tests::map_roundtrips_visible_boundaries_with_accents ... ok
+test editor::read_clean::tests::plain_text_and_unclosed_markers_stay ... ok
+test editor::read_clean::tests::project_never_mutates_the_source ... ok
+test editor::read_clean::tests::quote_marker_disappears ... ok
+test editor::read_clean::tests::table_line_hides_pipes_and_cleans_cells ... ok
+test editor::read_clean::tests::task_checkbox_hit_test_only_on_marker ... ok
+test editor::read_clean::tests::task_checkbox_stays_visible ... ok
+test editor::read_clean::tests::wikilink_shows_only_the_name ... ok
+test editor::tests::editing_working_copy_never_mutates_saved_base ... ok
+test editor::tests::clean_read_projection_preserves_text_cursor_and_selection ... ok
+test editor::tests::line_height_scales_with_reading_size ... ok
+test editor::tests::read_line_block_classifies_table_and_image_by_line ... ok
+test editor::tests::sync_target_line_opens_read_at_cursor_with_context ... ok
+test editor::tests::text_pair_shares_one_allocation_at_open ... ok
+test graph_layout::tests::build_dedupes_undirected_edges_and_drops_self_and_unknown ... ok
+test graph_layout::tests::cache_preserves_positions_of_surviving_nodes_across_rebuilds ... ok
+test graph_layout::tests::cache_skips_relayout_on_same_signature_and_rebuilds_on_change ... ok
+test graph_layout::tests::filters_combine_as_and_folder_orphans_tags ... ok
+test graph_layout::tests::fit_covers_all_visible_nodes_inside_the_view ... ok
+test graph_layout::tests::group_by_folder_display_positions_move_nodes_toward_their_folder ... ok
+test graph_layout::tests::layout_is_deterministic_from_the_same_seed ... ok
+test graph_layout::tests::local_focus_dims_everything_except_selected_and_neighbours ... ok
+test graph_layout::tests::node_at_last_drawn_wins_overlap_and_misses_outside ... ok
+test graph_layout::tests::pan_moves_camera_against_the_drag_scaled_by_zoom ... ok
+test graph_layout::tests::screen_world_transforms_are_inverse ... ok
+test graph_layout::tests::suggestions_use_shared_tags_skip_connected_and_cap_at_250 ... ok
+test graph_layout::tests::tags_and_folders_are_listed_for_the_filters ... ok
+test graph_layout::tests::zoom_at_keeps_the_world_point_under_the_cursor_fixed ... ok
+test icons::tests::every_icon_has_inline_svg_data ... ok
+test icons::tests::filled_star_differs_from_outline_star ... ok
+test icons::tests::icon_names_mirror_the_egui_set ... ok
+test list_nav::tests::activation_reports_only_on_a_nonempty_list ... ok
+test list_nav::tests::active_handle_moves_selects_and_dismisses ... ok
+test list_nav::tests::arrows_wrap_at_both_ends ... ok
+test list_nav::tests::bindings_cover_the_six_list_keys ... ok
+test list_nav::tests::home_end_and_bounds_clamp ... ok
+test list_nav::tests::inactive_list_consumes_nothing_and_keeps_selection ... ok
+test list_nav::tests::select_reset_and_shrinking_list ... ok
+test editor::completion::tests::cache_rebuilds_when_index_revision_changes_after_save ... ok
+test list_nav::tests::shared_field_still_navigates_and_activates ... ok
+test palette::tests::command_rows_filter_on_lowercase_label ... ok
+test palette::tests::command_table_is_exactly_the_egui_17 ... ok
+test editor::completion::tests::cache_uses_real_titles_and_tags_from_service_index ... ok
+test palette::tests::empty_query_lists_recents_take_six_as_notes ... ok
+test palette::tests::empty_messages_and_count_label_mirror_the_egui ... ok
+test palette::tests::link_rows_cover_outgoing_and_backlinks_without_duplicates ... ok
+test palette::tests::open_resets_query_and_selection_but_keeps_tab ... ok
+test palette::tests::pending_set_is_explicit_by_name ... ok
+test palette::tests::select_notes_filters_by_title_and_by_rel ... ok
+test palette::tests::select_notes_uses_rel_as_a_stable_tie_breaker ... ok
+test palette::tests::select_notes_caps_candidates_and_sorts_by_lower_title ... ok
+test palette::tests::select_notes_first_60_candidates_bound_the_ranking ... ok
+test palette::tests::tabs_keep_only_their_own_kind_and_reset_indices ... ok
+test panels::tests::building_state_reports_loading_and_never_activates ... ok
+test graph_layout::tests::layout_positions_stay_finite_and_bounded_on_a_large_graph ... ok
+test panels::tests::connections_carry_create_link_backlink_and_orphan_actions ... ok
+test panels::tests::line_to_byte_handles_crlf_unicode_and_past_end ... ok
+test panels::tests::favorites_come_from_workspace_and_invalidate_reloads ... ok
+test panels::tests::connections_flatten_backlinks_outgoing_related ... ok
+test panels::tests::panel_kind_keys_round_trip_and_names ... ok
+test panels::tests::empty_and_no_active_states_are_honest ... ok
+test panels::tests::query_editing_and_cursor ... ok
+test panels::tests::nav_moves_per_panel_and_clamps_on_refresh ... ok
+test panels::tests::outline_comes_from_note_meta_with_lines ... ok
+test panels::tests::panel_toggle_persists_on_disk_and_reopens_done ... ok
+test panels::tests::revision_change_after_save_reloads_panels ... ok
+test panels::tests::search_refresh_finds_hits_on_real_index ... ok
+test panels::tests::task_jump_line_and_secondary_badges_match_the_egui_row ... ok
+test panels::tests::tag_click_turns_into_hash_search ... ok
+test panels::tests::tasks_filters_priority_project_due_and_show_done_reload ... ok
+test properties::tests::add_property_creates_block_when_note_has_none_and_preserves_body ... ok
+test properties::tests::add_property_rejects_duplicate_case_insensitively_without_editing ... ok
+test properties::tests::backlink_context_truncation_never_splits_codepoints ... ok
+test properties::tests::edit_property_empty_value_and_remove_take_the_key_out ... ok
+test panels::tests::tasks_default_view_hides_done_and_matches_service_order ... ok
+test properties::tests::edit_property_replaces_value_and_keeps_rest_byte_for_byte ... ok
+test properties::tests::find_link_line_locates_target_after_unicode_lines ... ok
+test properties::tests::invalid_key_empty_colon_or_newline_is_rejected ... ok
+test properties::tests::invalid_multiline_value_is_rejected_on_add_and_edit ... ok
+test properties::tests::properties_state_reset_on_tab_change_and_edit_lifecycle ... ok
+test properties::tests::property_edits_preserve_emoji_and_cjk_byte_for_byte ... ok
+test properties::tests::whole_document_edit_is_one_undoable_operation ... ok
+test settings::tests::clamps_and_steps_match_the_egui_drag_ranges ... ok
+test settings::tests::commit_all_valid_updates_both_and_clears_errors ... ok
+test settings::tests::commit_all_writes_only_valid_values_and_reverts_invalid_drafts ... ok
+test settings::tests::field_status_declares_autosave_and_daily_template_honestly ... ok
+test settings::tests::folder_segment_accepts_simple_names ... ok
+test settings::tests::folder_segment_rejects_separator_dotdot_and_empty ... ok
+test settings::tests::kde_globals_animation_duration_parsing ... ok
+test settings::tests::reduced_motion_env_override_parsing ... ok
+test settings::tests::resync_restores_drafts_from_committed_settings ... ok
+test settings::tests::settings_tabs_cycle_and_parse_dev_names ... ok
+test shell::tests::breadcrumb_parts_builds_vault_dirs_and_current_note ... ok
+test shell::tests::create_vault_at_rejects_bad_name_and_missing_parent ... ok
+test panels::tests::tasks_empty_messages_distinguish_vault_from_filter ... ok
+test shell::tests::ctx_action_mapping_is_explicit ... ok
+test panels::tests::today_panel_carries_recents_and_today_due_tasks ... ok
+test properties::tests::edit_property_persists_through_service_save_and_undo_restores ... ok
+test shell::tests::ctx_menu_items_mirror_egui_for_file_and_dir ... ok
+test shell::tests::ctx_initial_menu_opens_on_demo_note ... ok
+test shell::tests::ctx_duplicate_goes_through_service_and_numbers ... ok
+test shell::tests::dialog_empty_name_blocks_submit_without_side_effects ... ok
+test shell::tests::dialog_link_creates_beside_source_and_returns_rel_to_open ... ok
+test shell::tests::dialog_link_service_error_stays_open_without_side_effects ... ok
+test shell::tests::dialog_create_note_collision_and_template_expand ... ok
+test shell::tests::create_vault_at_seeds_and_numbers_collisions ... ok
+test shell::tests::filter_tree_rows_keeps_matches_and_ancestors ... ok
+test shell::tests::forget_recent_path_removes_only_the_exact_root ... ok
+test shell::tests::dialog_rename_and_move_go_through_service ... ok
+test shell::tests::graph_toggle_loads_snapshot_once_and_cache_skips_relayout ... ok
+test shell::tests::graph_hit_at_finds_node_at_its_fitted_screen_center ... ok
+test shell::tests::dialog_trash_only_deletes_on_confirm ... ok
+test shell::tests::palette_links_come_from_service_connections_without_duplicates ... ok
+test shell::tests::palette_blocked_by_dialog_and_close_clears_state ... ok
+test shell::tests::palette_initial_dev_open_keeps_tab_and_query ... ok
+test shell::tests::palette_graph_command_toggles_the_real_graph ... ok
+test shell::tests::removal_plan_closes_removed_tree_and_keeps_a_valid_active ... ok
+test shell::tests::retarget_rels_covers_exact_prefix_and_lookalikes ... ok
+test shell::tests::palette_wired_toggles_flip_real_shell_state ... ok
+test shell::tests::settings_blocked_by_dialog_and_initial_dev_open ... ok
+test shell::tests::palette_open_filters_and_new_note_dialog_creates_file ... ok
+test shell::tests::settings_invalid_folder_shows_error_and_writes_nothing ... ok
+test shell::tests::settings_palette_command_opens_screen_and_graph_is_wired ... ok
+test shell::tests::shorten_middle_keeps_head_and_tail ... ok
+test shell::tests::tab_history_back_forward_truncates_future_and_skips_repeats ... ok
+test shell::tests::tab_history_caps_at_80_like_the_egui ... ok
+test shell::tests::take_remap_consumes_first_match_only ... ok
+test shell::tests::palette_reindex_dispatch_rebuilds_the_index ... ok
+test shell::tests::settings_changes_persist_through_service_and_reload ... ok
+test shell::tests::tab_history_retarget_and_remove_under_follow_vault_changes ... ok
+test shell::tests::workspace_state_round_trips_through_collapsed_helpers ... ok
+test theme::tests::accent_index_out_of_range_falls_back_to_violet ... ok
+test theme::tests::dark_theme_text_is_readable ... ok
+test theme::tests::dark_tokens_are_used_by_the_dark_palette ... ok
+test theme::tests::font_scale_comes_from_font_size_over_fifteen ... ok
+test theme::tests::light_theme_text_is_readable ... ok
+test theme::tests::readable_text_darkens_accent_on_light_and_lightens_on_dark ... ok
+test tree_drag::tests::invalid_destination_is_a_descendant_of_the_folder ... ok
+test tree_drag::tests::invalid_destination_is_a_file ... ok
+test tree_drag::tests::invalid_destination_is_the_current_parent ... ok
+test tree_drag::tests::invalid_destination_is_the_item_itself ... ok
+test tree_drag::tests::machine_begin_hover_valid_then_drop_moves ... ok
+test tree_drag::tests::machine_begin_is_idempotent_mid_gesture_and_reset_after_cancel ... ok
+test tree_drag::tests::machine_drop_on_invalid_target_never_moves ... ok
+test tree_drag::tests::machine_drop_to_root_carries_empty_destination ... ok
+test tree_drag::tests::machine_drop_without_drag_is_ignored ... ok
+test tree_drag::tests::machine_escape_cancel_makes_the_drop_a_no_op ... ok
+test tree_drag::tests::parent_rel_walks_to_the_root ... ok
+test tree_drag::tests::valid_destination_is_a_folder ... ok
+test tree_drag::tests::valid_destination_is_the_vault_root ... ok
+test widgets::tests::button_colors_by_kind_and_state ... ok
+test widgets::tests::note_title_mirrors_the_egui_widget ... ok
+test widgets::tests::row_heights_match_the_egui_list_rows ... ok
+test widgets::tests::task_row_colors_mirror_done_and_overdue ... ok
+test shell::tests::tree_drop_decision_moves_through_service_and_numbers_collision ... ok
+test shell::tests::tree_drop_to_root_moves_back_through_service ... ok
+test shell::tests::vault_changed_refresh_replaces_tree_snapshot ... ok
+
+test result: ok. 219 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running unittests src/lib.rs (target/debug/build/nexus-service/9d7a9fcc6737d8bc/out/nexus_service-9d7a9fcc6737d8bc)
+
+running 63 tests
+test completion::tests::applies_completion_replacing_trigger ... ok
+test completion::tests::detects_tag_after_accented_text ... ok
+test completion::tests::cached_data_keeps_only_the_best_limit ... ok
+test completion::tests::detects_wiki_link_after_accented_text ... ok
+test completion::tests::detects_tag_trigger_at_word_boundary ... ok
+test completion::tests::detects_wiki_link_trigger ... ok
+test completion::tests::handles_wiki_alias_query ... ok
+test completion::tests::ignores_closed_wiki_link ... ok
+test completion::tests::ignores_tag_inside_word ... ok
+test conflict::tests::test_conflict_resolver_new ... ok
+test conflict::tests::test_prompt_user_creates_valid_prompt ... ok
+test conflict::tests::test_resolve_with_external ... ok
+test completion::tests::maps_char_offsets_to_bytes_with_multibyte_text ... ok
+test conflict::tests::test_merge_base_uses_recovery_text ... ok
+test conflict::tests::test_three_way_merge_empty_base ... ok
+test conflict::tests::test_resolve_with_local ... ok
+test conflict::tests::test_three_way_merge_keeps_local_only_lines_in_mixed_merge ... ok
+test conflict::tests::test_three_way_merge_no_conflict ... ok
+test editor_cache::tests::invalidates_spans_when_the_note_changes ... ok
+test conflict::tests::test_three_way_merge_same_sides ... ok
+test editor_cache::tests::task_spans_are_cached_separately_from_plain_spans ... ok
+test editor_cache::tests::reuses_spans_for_repeated_fragments ... ok
+test editor_sync::tests::test_capture_cursor ... ok
+test editor_sync::tests::test_clear_sync_state ... ok
+test editor_sync::tests::test_cursor_line_mapping ... ok
+test editor_sync::tests::test_editor_reader_sync_new ... ok
+test editor_sync::tests::test_has_cursor ... ok
+test editor_sync::tests::test_sync_position ... ok
+test editor_sync::tests::test_cursor_pos ... ok
+test editor_sync::tests::test_viewport_update ... ok
+test graph_service::tests::graph_signature_changes_after_edit_and_save ... ok
+test graph_service::tests::graph_snapshot_limit_truncates_and_drops_dangling_edges ... ok
+test graph_service::tests::graph_snapshot_has_nodes_edges_and_flags_orphans ... ok
+test graph_service::tests::connections_split_backlinks_outgoing_and_related ... ok
+test graph_service::tests::orphans_exclude_linked_notes ... ok
+test index_service::tests::index_is_ready_at_open_with_revision ... ok
+test index_service::tests::note_meta_has_headings_by_line_and_counts ... ok
+test index_service::tests::rebuild_emits_progress_and_finishes_ready ... ok
+test index_service::tests::search_finds_by_content_and_by_title ... ok
+test service::tests::apply_edit_produces_minimal_delta ... ok
+test service::tests::apply_edit_reports_invalidated_highlights ... ok
+test service::tests::detect_completion_returns_byte_replace_range ... ok
+test index_service::tests::search_respects_limit_and_tag_query ... ok
+test index_service::tests::tags_return_counts_sorted_by_frequency ... ok
+test service::tests::highlights_in_range_recomputes_only_the_window ... ok
+test service::tests::open_note_preserves_crlf_and_computes_full_highlights ... ok
+test service::tests::open_note_at_reads_absolute_path_for_spike ... ok
+test index_service::tests::tasks_filter_by_priority_project_due_and_done ... ok
+test service::tests::save_conflict_returns_disk_text_and_never_overwrites ... ok
+test service::tests::save_success_emits_save_finished_and_writes ... ok
+test service::tests::open_note_returns_typed_error_for_invalid_utf8 ... ok
+test vault_service::tests::create_vault_numbers_collisions_and_rejects_empty_name ... ok
+test vault_service::tests::create_note_expands_template_with_requested_title ... ok
+test vault_service::tests::create_link_note_creates_beside_source_and_resolve_link_finds_it ... ok
+test vault_service::tests::rename_returns_new_rel_emits_event_and_rewrites_workspace ... ok
+test vault_service::tests::open_daily_respects_folder_and_template_and_never_rewrites ... ok
+test vault_service::tests::create_note_and_folder_resolve_collisions_and_type_errors ... ok
+test vault_service::tests::duplicate_and_move_return_new_rels ... ok
+test vault_service::tests::templates_lists_configured_folder_as_rels_and_labels ... ok
+test vault_service::tests::trash_lifecycle_create_list_restore_purge ... ok
+test workspace_service::tests::favorites_and_recent_notes_persist_across_services ... ok
+test workspace_service::tests::settings_round_trip_uses_the_storage_format ... ok
+test workspace_service::tests::remember_workspace_round_trips_and_is_keyed_by_vault ... ok
+
+test result: ok. 63 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running unittests src/lib.rs (target/debug/build/nexus-storage/7b7716173777eb4f/out/nexus_storage-7b7716173777eb4f)
+
+running 82 tests
+test index::hybrid_index_tests::open_or_migrate_reads_legacy_json_and_creates_sqlite ... ok
+test index::hybrid_index_tests::queries_fall_back_to_memory_without_sqlite ... ok
+test index::hybrid_index_tests::queries_fall_back_to_memory_when_sqlite_tables_are_broken ... ok
+test index::hybrid_index_tests::mutations_update_both_backends ... ok
+test index::hybrid_index_tests::search_backlinks_and_outgoing_go_through_sqlite ... ok
+test index::integration_tests::backlink_resolution_with_folders ... ok
+test index::integration_tests::index_with_sqlite_backlinks_consistency ... ok
+test index::integration_tests::orphan_notes_detection ... ok
+test index::integration_tests::concurrent_save_and_index ... ok
+test index::persistence_tests::corrupt_file_is_discarded ... ok
+test index::persistence_tests::legacy_snapshot_without_tasks_is_backfilled ... ok
+test index::persistence_tests::save_and_load_roundtrip ... ok
+test index::hybrid_index_tests::rebuild_all_drops_stale_rows_and_reindexes ... ok
+test index::persistence_tests::wrong_version_is_discarded ... ok
+test index::tests::backlinks_are_sorted_by_title ... ok
+test index::tests::incremental_edit_replaces_content ... ok
+test index::tests::inverted_index_matches_linear_search ... ok
+test index::tests::inverted_index_updates_on_upsert_remove_rename ... ok
+test index::tests::legacy_snapshot_without_task_fields_backfills_none ... ok
+test index::tests::ranks_titles_above_body_matches ... ok
+test index::integration_tests::json_to_sqlite_migration_preserves_data ... ok
+test index::tests::requires_every_term ... ok
+test index::tests::reverse_links_follow_path_links_and_remove_prefix ... ok
+test index::tests::reverse_links_follow_upsert_remove_and_rename ... ok
+test index::tests::search_still_matches_substrings_through_inverted_index ... ok
+test index::tests::search_uses_inverted_index_for_terms ... ok
+test index::integration_tests::rename_syncs_with_sqlite ... ok
+test index::tests::searches_tags_and_aggregates_counts ... ok
+test index::tests::tasks_are_extracted_and_maintained ... ok
+test index::tests::tasks_carry_inline_metadata ... ok
+test index::tests::sync_picks_up_external_changes_and_removals ... ok
+test index::tests::trait_check_dyn_index_repo_send ... ok
+test index::tests::sync_skips_unchanged_notes_by_mtime ... ok
+test index::tests::trait_check_index_not_sync ... ok
+test index::tests::trait_check_index_send ... ok
+test save_queue::tests::coalesces_repeated_jobs_keeping_the_last_text ... ok
+test index::persistence_tests::spawn_save_index_writes_compact_snapshot_atomically ... ok
+test save_queue::tests::cancelled_jobs_are_dropped_without_touching_the_disk ... ok
+test save_queue::tests::leaves_no_temporary_files_behind ... ok
+test save_queue::tests::cancel_and_wait_returns_only_after_the_job_finished ... ok
+test save_queue::tests::trait_check_dyn_savequeue_repo_send ... ok
+test save_queue::tests::trait_check_savejob_send_sync ... ok
+test save_queue::tests::trait_check_saveoutcome_send_sync ... ok
+test save_queue::tests::trait_check_saveworker_not_sync ... ok
+test save_queue::tests::trait_check_saveworker_send ... ok
+test save_queue::tests::reports_errors_instead_of_panicking ... ok
+test settings::tests::invalid_folder_segment_falls_back_to_default ... ok
+test settings::tests::legacy_json_without_the_new_fields_loads_with_defaults ... ok
+test settings::tests::new_settings_default_to_diario_and_templates_folders ... ok
+test settings::tests::new_settings_use_the_light_theme ... ok
+test settings::tests::new_workspaces_start_with_both_panels_open ... ok
+test settings::tests::trait_check_dyn_settings_repo_send_sync ... ok
+test settings::tests::trait_check_settings_send_sync ... ok
+test settings::tests::trait_check_workspacestate_send_sync ... ok
+test settings::tests::valid_folder_segment_trims_and_accepts_simple_names ... ok
+test save_queue::tests::reports_conflict_when_disk_changed_since_expected_mtime ... ok
+test sqlite::tests::performance_10k_notes ... ignored, run with --ignored for performance benchmarking
+test save_queue::tests::writes_notes_and_reports_the_new_mtime ... ok
+test save_queue::tests::segundo_job_com_mtime_obsoleto_grava_quando_o_disco_e_escrita_nossa ... ok
+test sqlite::tests::search_anded_terms_and_exact_tags ... ok
+test sqlite::tests::acid_transaction_test ... ok
+test sqlite::tests::sqlite_index_creates_schema ... ok
+test vault::tests::collect_dirs_lists_root_and_nested_folders ... ok
+test vault::tests::create_note_with_content_writes_content_and_numbers_collisions ... ok
+test vault::tests::creates_unique_names ... ok
+test vault::tests::create_note_still_creates_an_empty_file ... ok
+test sqlite::tests::sqlite_index_upsert_and_search ... ok
+test vault::tests::rejects_path_traversal ... ok
+test vault::tests::legacy_trash_item_without_metadata_restores_to_vault_root ... ok
+test vault::tests::resolves_wiki_links_preferring_same_folder ... ok
+test vault::tests::purge_removes_files_folders_and_listing_entries ... ok
+test vault::tests::note_round_trip_and_rename ... ok
+test vault::tests::save_is_atomic_across_a_rename ... ok
+test vault::tests::restore_trash_never_overwrites_an_existing_file ... ok
+test vault::tests::save_quick_persists_without_leaving_temp_files ... ok
+test vault::tests::trait_check_dyn_vault_repo_send_sync ... ok
+test vault::tests::today_key_matches_the_local_date ... ok
+test vault::tests::trait_check_vault_send ... ok
+test vault::tests::trait_check_vault_sync ... ok
+test vault::tests::trash_api_rejects_traversal_names ... ok
+test vault::tests::trash_roundtrip_restores_folder_with_contents ... ok
+test vault::tests::trash_roundtrip_restores_note_to_original_folder ... ok
+
+test result: ok. 81 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+   Doc-tests nexus
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests nexus_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests nexus_service
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests nexus_storage
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
