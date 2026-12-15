@@ -48,16 +48,16 @@ fi
 
 if [ "$BUILD" -eq 1 ]; then
   echo "Compilando nexus $VERSION (release, --locked)..."
-  cargo build --release --locked -p nexus
+  cargo build --release --locked -p nexus-gpui
 fi
 
 # Respeita CARGO_TARGET_DIR (também permite testar o guard sem tocar o
 # target/ real, apontando para um diretório vazio temporário).
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-BIN="$TARGET_DIR/release/nexus"
+BIN="$TARGET_DIR/release/nexus-gpui"
 if [ ! -x "$BIN" ]; then
   echo "erro: binário não encontrado em $BIN." >&2
-  echo "Rode 'tools/package-linux.sh' (com build) ou 'cargo build --release -p nexus' antes de --no-build." >&2
+  echo "Rode 'tools/package-linux.sh' (com build) ou 'cargo build --release -p nexus-gpui' antes de --no-build." >&2
   exit 1
 fi
 
