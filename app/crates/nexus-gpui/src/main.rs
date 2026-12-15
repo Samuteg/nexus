@@ -27,6 +27,7 @@ mod list_nav;
 mod palette;
 mod panels;
 mod properties;
+mod session_ui;
 mod settings;
 mod shell;
 mod theme;
