@@ -20,7 +20,7 @@ justificadas abaixo (`.spec/`, do motor de especificação, e manuais em
 | Produto | [`docs/product/PRODUCT.md`](docs/product/PRODUCT.md) | Posicionamento, público e proposta de valor |
 | Requisitos | [`docs/product/PRD.md`](docs/product/PRD.md) | PRD: objetivos, princípios e visão futura |
 | Redesenho | [`docs/product/REDESIGN_PLAN.md`](docs/product/REDESIGN_PLAN.md) | Plano de redesenho da interface |
-| Decisões de arquitetura | [`docs/decisions/ADR-0001-modularizacao-workspace.md`](docs/decisions/ADR-0001-modularizacao-workspace.md), [`ADR-0002-quebra-circular-settings-theme.md`](docs/decisions/ADR-0002-quebra-circular-settings-theme.md), [`ADR-0003-frontend-gpui.md`](docs/decisions/ADR-0003-frontend-gpui.md) | Modularização em 3 crates, quebra do ciclo settings/theme e troca do frontend para GPUI |
+| Decisões de arquitetura | [`docs/decisions/ADR-0001-modularizacao-workspace.md`](docs/decisions/ADR-0001-modularizacao-workspace.md), [`ADR-0002-quebra-circular-settings-theme.md`](docs/decisions/ADR-0002-quebra-circular-settings-theme.md), [`ADR-0003-frontend-gpui.md`](docs/decisions/ADR-0003-frontend-gpui.md), [`ADR-0004-fechamento-f5-corte-egui.md`](docs/decisions/ADR-0004-fechamento-f5-corte-egui.md) | Modularização do workspace, quebra do ciclo settings/theme, troca do frontend para GPUI e fechamento do corte do egui (F5) |
 | Refatoração (encerrada) | [`docs/refactoring/ETAPA-3-relatorio-final.md`](docs/refactoring/ETAPA-3-relatorio-final.md) | Relatório final da modularização |
 | Histórico de etapas | [`docs/archive/README.md`](docs/archive/README.md) | Índice das auditorias ETAPA 5–9 e Fases B.11/B.12 (arquivo morto, não é fonte de verdade) |
 | Planos de agente | [`docs/superpowers/plans/2026-11-18-modularizacao.md`](docs/superpowers/plans/2026-11-18-modularizacao.md), [`docs/superpowers/sdd/modularizacao/progress.md`](docs/superpowers/sdd/modularizacao/progress.md), [`docs/superpowers/plans/2026-12-12-gpui/00-plano-mestre-gpui.md`](docs/superpowers/plans/2026-12-12-gpui/00-plano-mestre-gpui.md) | Plano de execução e progresso SDD da modularização; plano mestre + specs por agente da migração GPUI |
@@ -32,8 +32,9 @@ justificadas abaixo (`.spec/`, do motor de especificação, e manuais em
 | Board Miro | [NEXUS - Documentação Técnica e de Produto](https://miro.com/app/board/uXjVEDwOEBU=/) | Mesmos diagramas da arquitetura em versão navegável no Miro |
 
 > **Atual × futuro:** Tauri, React, canvas infinito, sincronização e IA em
-> `PRD.md`/`PRODUCT.md` são visão de longo prazo. O app entregue hoje é egui
-> puro, como descrito em [`docs/architecture.md`](docs/architecture.md).
+> `PRD.md`/`PRODUCT.md` são visão de longo prazo. O app entregue hoje é GPUI
+> puro (a troca egui → GPUI fechou na F5, ver ADR-0004), como descrito em
+> [`docs/architecture.md`](docs/architecture.md).
 
 ## Funcionalidades atuais
 
@@ -48,13 +49,14 @@ justificadas abaixo (`.spec/`, do motor de especificação, e manuais em
 
 ## Arquitetura em 30 segundos
 
-Workspace Cargo em `app/` com três crates e dependência só para dentro:
+Workspace Cargo em `app/` com quatro crates e dependência só para dentro:
 
 | Crate | Papel |
 |---|---|
-| `nexus-core` | Domínio puro (parser Markdown, relógio, tipos de tema); sem egui, sem SQLite |
+| `nexus-core` | Domínio puro (parser Markdown, relógio, tipos de tema); sem toolkit de UI, sem SQLite |
 | `nexus-storage` | Persistência (vault `.md`, índice, SQLite/FTS5, fila de salvamento, configurações) |
-| `nexus-ui` | Aplicação e interface egui/eframe; binário `nexus` |
+| `nexus-service` | Casos de uso sem toolkit (sessão de edição, conflitos, recovery, salvamento assíncrono) |
+| `nexus-gpui` | Interface GPUI (janela, editor, painéis); binário `nexus-gpui`, instalado como `nexus` |
 
 Detalhes, módulos e diagramas: [`docs/architecture.md`](docs/architecture.md).
 
@@ -65,16 +67,17 @@ Wayland em runtime (`libX11`, `libwayland-client`, `libxkbcommon`).
 
 ```sh
 cd app
-cargo run                 # abre o app (pede um vault na tela Welcome)
-cargo run --release       # build otimizado
-cargo test --workspace    # 279 testes (1 de benchmark ignorado)
+cargo run -p nexus-gpui               # abre o app (pede um vault na tela Welcome)
+cargo run --release -p nexus-gpui     # build otimizado
+cargo test --workspace --locked       # 440 testes (1 ignorado)
 ```
 
 Outras portas de entrada:
 
 ```sh
-nexus /caminho/do/vault               # abre direto num vault
-cargo run -- --screenshot /tmp/n.png  # smoke test: abre a janela e grava PNG
+nexus-gpui /caminho/do/vault                      # abre direto num vault
+nexus-gpui --shot /tmp/n.png --quit-after-ms=1500 # smoke test: abre, captura PNG e sai
+tools/package-linux.sh --install                  # instala em ~/.local/bin/nexus
 ```
 
 ### Sobre o link (`app/.cargo/config.toml`)
@@ -99,8 +102,9 @@ relocar (`symbol not found: rust_eh_personality`).
   lixeira). Pode ser apagado: é reconstruído a partir dos `.md`.
 - **Configuração e estado:** `$XDG_DATA_HOME/nexus/settings.json`
   (normalmente `~/.local/share/nexus/settings.json`).
-- **Vault de exemplo:** `$XDG_DATA_HOME/nexus/vault-de-exemplo`, criado
-  apenas quando o app é aberto com `--screenshot` sem vault configurado.
+- **Vault de demonstração:** as flags de dev/smoke (`--panels`, `--bench`,
+  `--demo-widgets`, `--session=...`) abrem vaults sintéticos determinísticos
+  em tempo de execução, sem tocar nos seus dados.
 
 ## Qualidade
 
@@ -138,7 +142,7 @@ nexus/
 │   └── verification/                 # provas do motor
 ├── .github/workflows/ci.yml          # CI (raiz: o Actions exige)
 └── app/                              # workspace Cargo
-    ├── crates/nexus-core · nexus-storage · nexus-ui
+    ├── crates/nexus-core · nexus-storage · nexus-service · nexus-gpui
     ├── packaging/ · assets/fonts/ · tools/
     └── docs/                         # manuais ao lado das tools
 ```

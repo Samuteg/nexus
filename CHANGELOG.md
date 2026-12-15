@@ -4,6 +4,29 @@ Registro factual das etapas de refatoração (SPEC-REFAC-001).
 Datas = commits Git reais. Nenhuma funcionalidade de produto é listada aqui;
 apenas estado da base de código.
 
+## [2026-12-15] Migração GPUI concluída — F2 a F5 (paridade e corte do egui)
+
+- **F2/F3 (spike e fundação):** editor GPUI sobre o sistema de texto do
+  framework validado; camada de casos de uso extraída para `nexus-service`
+  (sessão de edição, sync/conflitos, completion), sem tipos de toolkit.
+- **F4 (paridade, gates G7–G19):** shell, abas, leitura limpa, busca, tags,
+  grafo, palette, tarefas, configurações e sessão completa (conflito nas 3
+  escolhas, recovery com journal, autosave) reconstruídos em `nexus-gpui`.
+  Contrato de conflito/recovery no serviço (§3.5) julgado no G18.
+- **F5 (corte, G20 aprovado no loop 1):** removidos o crate `nexus-ui`
+  (egui/eframe, ~18,9 mil linhas) e 101 pacotes do `Cargo.lock`; workspace
+  com 4 crates; `package-linux.sh` empacota `nexus-gpui` (instalado como
+  `nexus`); CI sem as libs GL exclusivas do eframe. Decisão e consequências
+  em `docs/decisions/ADR-0004-fechamento-f5-corte-egui.md`.
+- **Estado:** 440 testes aprovados / 1 ignorado sobre o workspace (230 no
+  `nexus-gpui`, 74 no `nexus-service`, 55 no core, 81 no storage); gates
+  fmt/build/test/clippy verdes; smoke do pacote abre o GPUI empacotado.
+- **Riscos residuais (não bloqueantes, herdados do G20):** warnings de
+  workspace deps não usadas (`image`, `winit`); comentários históricos
+  citando egui/nexus-ui em ~20 arquivos do GPUI; runner real do GitHub
+  Actions e gestos físicos (clique, fechar janela, autosave em tempo real)
+  seguem PENDENTE-AMBIENTE nos passos da evidência do G19/G20.
+
 ## [2026-12-11] Documentação reorganizada e README como índice
 
 - `PRODUCT.md`, `PRD.md` e `REDESIGN_PLAN.md` movidos da raiz para

@@ -16,27 +16,33 @@ busca, backlinks e grafo; a fonte da verdade é sempre o `.md` no disco.
 
 | | |
 |---|---|
-| Stack atual | Rust estável, egui/eframe 0.29, winit 0.30 (X11/Wayland) |
-| Workspace | Cargo em `app/`, 3 crates, 28.236 linhas |
-| Testes | 279 aprovados, 1 ignorado (benchmark de escala) |
+| Stack atual | Rust estável, GPUI (pinado, pré-1.0), winit 0.30 (X11/Wayland) |
+| Workspace | Cargo em `app/`, 4 crates, ~40.600 linhas |
+| Testes | 440 aprovados, 1 ignorado (benchmark de escala) |
 | Plataforma | Linux primeiro; inicialização de janela preparada para Windows/macOS |
 
 Princípios: dados do usuário pertencem ao usuário; Markdown legível fora do
 app; funciona offline; performance é prioridade arquitetural; funcionalidade
 anunciada é funcionalidade implementada e testada.
 
-## 2. Arquitetura: três crates, fronteiras rígidas
+## 2. Arquitetura: quatro crates, fronteiras rígidas
 
 ```mermaid
 flowchart LR
-    subgraph UI["nexus-ui · app + interface"]
-        APP["NexusApp<br/>estado, abas, telas"]
-        APL["application<br/>editor, serviços, use cases"]
-        PAINEL["ui<br/>painéis egui"]
-        MAIN["main<br/>janela eframe"]
-        APP --> APL
-        APP --> PAINEL
-        MAIN --> APP
+    subgraph UI["nexus-gpui · interface GPUI"]
+        MAIN["main<br/>janela winit/GPUI"]
+        SHELL["shell<br/>estado, abas, telas"]
+        EDITOR["editor<br/>buffer, leitura limpa"]
+        PAINEL["painéis<br/>busca, grafo, palette"]
+        MAIN --> SHELL
+        SHELL --> EDITOR
+        SHELL --> PAINEL
+    end
+    subgraph SVC["nexus-service · casos de uso"]
+        SESS["sessão de edição"]
+        CONF["conflito + recovery"]
+        SAVE["save assíncrono"]
+        SESS --> CONF --> SAVE
     end
     subgraph ST["nexus-storage · persistência"]
         VAULT["vault<br/>notas .md"]
@@ -50,18 +56,20 @@ flowchart LR
         CLOCK["clock"]
         TT["theme_types"]
     end
-    UI -->|"persistência"| ST
+    UI --> SVC
+    SVC -->|"persistência"| ST
     ST -->|"parser puro"| CORE
     UI -.->|"tipos de tema"| CORE
 ```
 
-Dependência só anda para dentro (ADR-0001, ADR-0002):
+Dependência só anda para dentro (ADR-0001, ADR-0002, ADR-0004):
 
 | Crate | Responsabilidade | Módulos | Linhas |
 |---|---|---|---|
-| `nexus-core` | Domínio puro: sem egui, sem SQLite, sem disco | `markdown`, `clock`, `theme_types` | 2.578 |
-| `nexus-storage` | Persistência: vault, índice, SQLite/FTS5, fila de salvamento, configurações | `vault`, `index`, `sqlite`, `save_queue`, `settings`, `repository` (traits factories) | 6.641 |
-| `nexus-ui` | Aplicação e interface: estado, casos de uso, painéis, tema, ícones | `app`, `application` (editor/session/completion/sync, services, use_cases), `ui` (13 painéis), `theme`, `icons`, `error`, `main` | 19.017 |
+| `nexus-core` | Domínio puro: sem toolkit de UI, sem SQLite, sem disco | `markdown`, `clock`, `theme_types` | 2.578 |
+| `nexus-storage` | Persistência: vault, índice, SQLite/FTS5, fila de salvamento, configurações | `vault`, `index`, `sqlite`, `save_queue`, `settings`, `repository` (traits factories) | 6.379 |
+| `nexus-service` | Casos de uso sem toolkit: sessão de edição, conflito/recovery, completion, salvamento assíncrono | `session_service`, `service`, `events`, editor cache | 4.734 |
+| `nexus-gpui` | Interface: janela, shell, editor, painéis, tema, ícones | `main`, `shell`, `editor/`, `theme`, painéis (busca, grafo, palette, tarefas, configurações) | 26.909 |
 
 ## 3. Fluxo de dados: Markdown manda, índice serve
 
@@ -94,25 +102,26 @@ Pontos que importam:
   `$XDG_DATA_HOME/nexus/settings.json` (normalmente
   `~/.local/share/nexus/settings.json`). Lixeira de notas mora em
   `<vault>/.nexus/trash`.
-- **Vault de exemplo** (`vault-de-exemplo`) só é criado no modo
-  `--screenshot` sem vault configurado.
+- **Vaults de demonstração** das flags de dev/smoke (`--panels`, `--bench`,
+  `--demo-widgets`, `--session=...`) são sintéticos e determinísticos; sem
+  caminho posicional e sem flag de demo, o app abre na tela Welcome.
 
-## 4. Interface: eframe por fora, regras no meio
+## 4. Interface: GPUI por fora, serviço no meio
 
 ```mermaid
 flowchart TD
-    SHELL["main.rs · Shell<br/>eframe + winit"]
-    APP["NexusApp<br/>estado, abas, atalhos"]
-    APL["application<br/>sessão do editor, completion,<br/>sync, services, use cases"]
-    UI["ui · painéis"]
+    MAIN["main.rs<br/>winit + GPUI"]
+    SHELL["shell<br/>estado, abas, atalhos"]
+    SVC["nexus-service<br/>sessão, conflito/recovery,<br/>autosave, completion"]
+    UI["painéis GPUI"]
     P1["sidebar: arquivos, favoritos,<br/>tags, busca, tarefas, hoje"]
-    P2["editor: edição/leitura, abas,<br/>highlight, completion"]
+    P2["editor: edição/leitura limpa, abas,<br/>highlight, completion"]
     P3["direito: conexões, propriedades,<br/>tags, backlinks"]
     P4["grafo, palette, diálogos,<br/>configurações, widgets"]
     THEME["theme · icons · fontes"]
-    SHELL --> APP
-    APP -->|"regras"| APL
-    APP -->|"desenha"| UI
+    MAIN --> SHELL
+    SHELL -->|"regras"| SVC
+    SHELL -->|"desenha"| UI
     UI --> P1
     UI --> P2
     UI --> P3
@@ -124,11 +133,14 @@ flowchart TD
   Busca, Favoritos, Tags, Hoje (e painel de Tarefas).
 - Tarefas nascem de checkboxes `- [ ]` nas notas e são clicáveis na sidebar.
 - Templates são descobertos no vault e oferecidos na criação de nota.
+- Sessão: conflito externo oferece manter/disco/merge, recovery restaura
+  rascunho de journal e o autosave grava no intervalo configurado —
+  tudo via `nexus-service`, nada sobrescreve o texto em silêncio.
 - Janela: Wayland quando há compositor; X11 forçado sem `WAYLAND_DISPLAY`.
   `libX11`/`libwayland` carregam via `dlopen` em runtime (ver build).
-- `--screenshot <path>` é o smoke test automatizável: abre a janela e grava
-  PNG. Ele prova renderização, **não** fluxos clicáveis; editor, busca,
-  grafo e lixeira ainda pedem validação manual em ambiente gráfico.
+- `--shot <png>` é o smoke test automatizável: abre a janela, captura o
+  primeiro frame e sai. Ele prova renderização, **não** fluxos clicáveis;
+  gestos físicos seguem PENDENTE-AMBIENTE na evidência do G19.
 
 ## 5. Build, CI e empacotamento Linux
 
@@ -159,8 +171,8 @@ flowchart LR
 
 ## 6. Qualidade, governança e o que vem depois
 
-- **Testes:** 279 aprovados no workspace; o único `#[ignore]` é o benchmark
-  de escala do SQLite (`--ignored`).
+- **Testes:** 440 aprovados no workspace (gpui 230, service 74, core 55,
+  storage 81); o único `#[ignore]` é o benchmark de escala do SQLite.
 - **Spec ancorada:** o motor spec-driven lê `.spec/constituicao.md` nesse
   caminho exato (não mover), grava provas em `.spec/verification/` e specs de
   features em `.spec/features/`; os demais artefatos históricos ficam
@@ -168,11 +180,12 @@ flowchart LR
   `.spec/encerramento/`.
 - **Decisões:** ADRs em `docs/decisions/`; mapa de documentação em
   [docs/README.md](README.md); histórico de etapas em `docs/archive/`.
-- **Atual × visão:** hoje o app é egui puro. Canvas infinito, sync, IA,
-  plugins e Tauri/React constam de `docs/product/PRD.md` e
-  `docs/product/PRODUCT.md` como visão futura, não como entrega.
+- **Atual × visão:** hoje o app é GPUI puro (F5 fechada, ADR-0004). Canvas
+  infinito, sync, IA, plugins e Tauri/React constam de
+  `docs/product/PRD.md` e `docs/product/PRODUCT.md` como visão futura, não
+  como entrega.
 
 > Para contribuir sem furar o desenho: domínio novo em `nexus-core`,
-> persistência nova em `nexus-storage`, tela nova em `nexus-ui`. Se a
-> mudança precisar furar essa fronteira, ela precisa de um ADR novo antes
-> do código.
+> persistência nova em `nexus-storage`, caso de uso novo em
+> `nexus-service`, tela nova em `nexus-gpui`. Se a mudança precisar furar
+> essa fronteira, ela precisa de um ADR novo antes do código.

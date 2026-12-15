@@ -1,7 +1,7 @@
 # ADR-0003 — Troca do frontend egui por GPUI (Rust, GPU, sem WebView)
 
 **Data:** 2026-12-12
-**Status:** Aceito — condicionado ao spike do editor (`docs/superpowers/plans/2026-12-12-spike-gpui-editor.md`)
+**Status:** Executado — spike aprovado, paridade F4 fechada (G19) e egui removido na F5 (G20); ver ADR-0004
 **Etapa:** Decisão de stack de frontend
 
 ## Contexto
