@@ -26,7 +26,7 @@ use gpui::prelude::*;
 use gpui::{
     actions, div, fill, point, px, size, App, Bounds, ClipboardItem, Context, CursorStyle, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight,
-    GlobalElementId, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, LayoutId,
+    GlobalElementId, Hsla, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels,
     Point, Render, ScrollDelta, ScrollEvent, Style, TextAlign, TextRun, UTF16Selection, Window,
     WrappedLine,
@@ -105,6 +105,131 @@ fn line_height_for(body_px: f32) -> f32 {
     body_px * LINE_HEIGHT_PX / FONT_SIZE_PX
 }
 
+// ---------------------------------------------------------- leitura visual
+//
+// Fatia A do polimento visual (referências Obsidian/Joplin): coluna de
+// leitura limitada e centrada, hierarquia real de títulos e ritmo de
+// parágrafo — SEM tocar o modo Edição (grade uniforme de
+// `line_height_for` intacta lá). Decisões registradas:
+// - Altura VARIÁVEL por linha na leitura: `PaintedLine.top` já era o
+//   acúmulo em y; cada linha guarda sua `height_px` e paint/mouse usam
+//   a altura DA linha (não uma grade uniforme) — clique em link/task
+//   continua exato porque o topo é o mesmo número nos dois lados.
+// - Coluna: a origem x do texto é calculada UMA vez por prepaint
+//   (`read_text_origin`) e guardada em `PaintedInfo`/`PrepaintState`;
+//   mouse, IME, cursor e paint só leem o valor guardado.
+// - Serifada NÃO adotada: as referências (Obsidian/Joplin) usam sans
+//   por padrão e a casca inteira é Inter; a Source Serif 4 embarcada
+//   fica como candidata a preferência nas Settings, não como corpo fixo.
+// - Limitação: a normalização do scroll (roda do mouse) e o
+//   `ensure_cursor_visible` seguem aproximados na leitura (altura
+//   uniforme da primeira linha pintada); quem manda no clique é o
+//   `top` acumulado do prepaint, que é exato.
+
+/// Largura máxima da coluna de texto no modo leitura (px).
+const READ_COLUMN_MAX_PX: f32 = 760.0;
+/// Altura de linha do corpo na leitura: ~1.6× a fonte (ritmo de livro).
+const READ_LINE_HEIGHT_FACTOR: f32 = 1.6;
+/// Recuo do texto de citação na leitura (o filete mora à esquerda dele).
+const QUOTE_INDENT_PX: f32 = 14.0;
+
+fn read_body_line_px(body_px: f32) -> f32 {
+    body_px * READ_LINE_HEIGHT_FACTOR
+}
+
+/// Origem x do texto (offset desde a borda esquerda do elemento): no
+/// modo Edição é `PAD_X + gutter`; na leitura soma a sobra que centra
+/// a coluna de no máximo [`READ_COLUMN_MAX_PX`] na viewport.
+fn read_text_origin(viewport_w: f32, gutter_w: f32, read_mode: bool) -> f32 {
+    let base = PAD_X + gutter_w;
+    if !read_mode {
+        return base;
+    }
+    let avail = (viewport_w - 2.0 * PAD_X - gutter_w).max(0.0);
+    base + ((avail - READ_COLUMN_MAX_PX) / 2.0).max(0.0)
+}
+
+/// Largura útil do texto: desconta paddings/gutter e, na leitura,
+/// trava no teto da coluna.
+fn read_wrap_width(viewport_w: f32, gutter_w: f32, read_mode: bool) -> f32 {
+    let avail = viewport_w - 2.0 * PAD_X - gutter_w;
+    let capped = if read_mode {
+        avail.min(READ_COLUMN_MAX_PX)
+    } else {
+        avail
+    };
+    capped.max(10.0)
+}
+
+/// Escala tipográfica dos títulos na leitura, sobre a fonte do corpo.
+fn heading_font_scale(level: u8) -> f32 {
+    match level {
+        1 => 1.7,
+        2 => 1.4,
+        3 => 1.2,
+        _ => 1.08,
+    }
+}
+
+/// (fonte px, altura de linha px, respiro ANTES do título px) de um
+/// título de leitura sobre o corpo dado.
+fn read_heading_metrics(body_px: f32, level: u8) -> (f32, f32, f32) {
+    let font_px = body_px * heading_font_scale(level);
+    let (line_factor, gap_em) = match level {
+        1 => (1.2, 1.6),
+        2 => (1.25, 1.2),
+        3 => (1.3, 0.8),
+        _ => (1.4, 0.6),
+    };
+    (font_px, font_px * line_factor, body_px * gap_em)
+}
+
+/// Fim (byte no DISPLAY) do marcador de lista no início da linha
+/// projetada: recuo + `- `/`* `/`+ ` ou `N. `. `None` fora de lista.
+fn list_marker_end(display: &str) -> Option<usize> {
+    let indent = display.len() - display.trim_start().len();
+    let rest = &display[indent..];
+    if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
+        return Some(indent + 2);
+    }
+    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && rest[digits..].starts_with(". ") {
+        return Some(indent + digits + 2);
+    }
+    None
+}
+
+/// Pinta o marcador de lista na cor de acento (leitura): parte o run
+/// que cobre a fronteira marcador/texto, sem tocar mais nada.
+fn style_list_marker(runs: &mut Vec<TextRun>, display: &str, color: Hsla) {
+    let Some(end) = list_marker_end(display) else {
+        return;
+    };
+    let mut out: Vec<TextRun> = Vec::with_capacity(runs.len() + 1);
+    let mut off = 0usize;
+    for run in runs.drain(..) {
+        let start = off;
+        off += run.len;
+        if end <= start {
+            out.push(run);
+        } else if end >= off {
+            let mut marked = run;
+            marked.color = color;
+            out.push(marked);
+        } else {
+            // Fronteira dentro do run: marcador acentuado + resto intacto.
+            let mut marked = run.clone();
+            marked.len = end - start;
+            marked.color = color;
+            out.push(marked);
+            let mut rest = run;
+            rest.len -= end - start;
+            out.push(rest);
+        }
+    }
+    *runs = out;
+}
+
 /// Linha de topo do scroll ao ENTRAR no modo leitura (fatia 14, sync
 /// leitura↔edição do §2.6): a leitura abre mostrando a linha do cursor
 /// (com duas linhas de contexto acima, sem passar do fim). Ao voltar
@@ -134,6 +259,20 @@ struct PaintedLine {
     top: f32,
     wrapped: Arc<WrappedLine>,
     clean: Option<Arc<read_clean::CleanLine>>,
+    /// Altura de UMA linha visual desta linha lógica (px): uniforme no
+    /// modo Edição; na leitura varia por tipo (título maior, corpo com
+    /// ritmo 1.6). Paint e hit-test leem daqui, nunca da grade global.
+    height_px: f32,
+    /// Recuo horizontal do texto desta linha (citação na leitura).
+    indent_x: f32,
+    /// Largura disponível moldada (wrap − recuo), para os fundos de bloco.
+    width_px: f32,
+    /// Fundo contínuo da linha inteira (código/citação/tabela na leitura).
+    bg: Option<Hsla>,
+    /// Filete esquerdo de 3px (citação na leitura).
+    bar: Option<Hsla>,
+    /// Linha de regra horizontal (`---`): o paint desenha o filete fino.
+    rule: bool,
 }
 
 impl PaintedLine {
@@ -167,6 +306,9 @@ struct PaintedInfo {
     /// Largura da coluna do gutter no último prepaint (0 no modo leitura):
     /// todo offset x de texto (mouse, IME, cursor) soma PAD_X + isto.
     gutter_w: f32,
+    /// Origem x do texto no último prepaint (coluna centrada na leitura):
+    /// mouse/IME/cursor somam ISTO + o recuo da linha, nunca PAD_X solto.
+    text_x: f32,
     /// Altura de linha do último prepaint (fonte de leitura, fatia 10):
     /// width/height derivados vivem aqui para as funções livres de IME.
     line_height_px: f32,
@@ -486,6 +628,12 @@ impl EditorView {
                 state.scroll_sub_px = 0.0;
             }
         }
+        if read != was_read {
+            // A chave do WrapCache não guarda o tamanho da fonte (a
+            // moldagem da leitura usa tamanhos por tipo de linha); ao
+            // alternar, remolda tudo no tamanho do modo que entra.
+            self.layout.borrow_mut().wrap.clear();
+        }
         cx.notify();
     }
 
@@ -627,7 +775,12 @@ impl EditorView {
         };
         drop(state);
         let total_pad = 2.0 * PAD_X + gutter;
-        let w = if w > total_pad { w - total_pad } else { 800.0 };
+        let w = if w > total_pad {
+            // Mesma coluna do prepaint (teto de 760px na leitura).
+            read_wrap_width(w, gutter, self.read_mode)
+        } else {
+            800.0
+        };
         px(w.max(10.0))
     }
 
@@ -2557,19 +2710,18 @@ impl EditorView {
             return self.buffer.cursor();
         }
         let y_rel = f32::from(position.y) - f32::from(bounds.top());
-        let x_rel =
-            f32::from(position.x) - f32::from(bounds.left()) - PAD_X - state.painted.gutter_w;
+        let x_rel = f32::from(position.x) - f32::from(bounds.left()) - state.painted.text_x;
         let first = &state.painted.lines[0];
         if y_rel < first.top {
             return first.start_byte;
         }
         for line in &state.painted.lines {
-            let rows = visual_rows(&line.wrapped) as f32 * self.body_line_px();
+            let rows = visual_rows(&line.wrapped) as f32 * line.height_px;
             if y_rel < line.top + rows {
                 let local_y = (y_rel - line.top).max(0.0);
                 let idx = match line.wrapped.closest_index_for_position(
-                    point(px(x_rel), px(local_y)),
-                    px(self.body_line_px()),
+                    point(px(x_rel - line.indent_x), px(local_y)),
+                    px(line.height_px),
                 ) {
                     Ok(i) | Err(i) => i.min(line.shaped_len),
                 };
@@ -2700,20 +2852,30 @@ impl EditorView {
         };
         let mut state = self.layout.borrow_mut();
         let count = state.lines.line_count();
+        // Normalização aproximada na leitura (alturas variáveis): usa a
+        // altura da primeira linha pintada; o acúmulo exato é o do
+        // prepaint, e o scroll só escolhe por onde ele começa.
+        let line_h = state
+            .painted
+            .lines
+            .first()
+            .map(|l| l.height_px)
+            .filter(|h| *h > 0.0)
+            .unwrap_or_else(|| self.body_line_px());
         state.scroll_sub_px += delta_px;
-        while state.scroll_sub_px >= self.body_line_px() && state.scroll_line + 1 < count {
+        while state.scroll_sub_px >= line_h && state.scroll_line + 1 < count {
             state.scroll_line += 1;
-            state.scroll_sub_px -= self.body_line_px();
+            state.scroll_sub_px -= line_h;
         }
         while state.scroll_sub_px < 0.0 && state.scroll_line > 0 {
             state.scroll_line -= 1;
-            state.scroll_sub_px += self.body_line_px();
+            state.scroll_sub_px += line_h;
         }
         if state.scroll_sub_px < 0.0 {
             state.scroll_sub_px = 0.0;
         }
-        if state.scroll_sub_px >= self.body_line_px() {
-            state.scroll_sub_px = self.body_line_px() - 0.01;
+        if state.scroll_sub_px >= line_h {
+            state.scroll_sub_px = line_h - 0.01;
         }
         drop(state);
         cx.notify();
@@ -2768,11 +2930,9 @@ fn position_for_byte(painted: &PaintedInfo, byte: usize) -> Option<Point<Pixels>
     for line in &painted.lines {
         if byte >= line.start_byte && byte <= line.start_byte + line.source_len() {
             let local = line.source_to_display((byte - line.start_byte).min(line.source_len()));
-            let pos = line
-                .wrapped
-                .position_for_index(local, px(painted.line_height_px))?;
+            let pos = line.wrapped.position_for_index(local, px(line.height_px))?;
             return Some(point(
-                bounds.left() + px(PAD_X + painted.gutter_w) + pos.x,
+                bounds.left() + px(painted.text_x + line.indent_x) + pos.x,
                 bounds.top() + px(line.top) + pos.y,
             ));
         }
@@ -2801,7 +2961,8 @@ fn row_byte_range(
 enum ReadKind {
     Code,
     Quote,
-    Heading,
+    /// Título com o nível (`#`=1 … `######`=6) para a escala tipográfica.
+    Heading(u8),
     Frontmatter,
 }
 
@@ -2810,8 +2971,17 @@ enum ReadKind {
 /// tratamento próprio no shaping por linha lógica.
 #[derive(Clone, Debug, PartialEq)]
 enum LineBlock {
-    Table { header: bool, separator: bool },
-    Image { alt: String },
+    /// `row`: 0 = cabeçalho, 1 = separador, 2+ = linhas de dados.
+    Table {
+        header: bool,
+        separator: bool,
+        row: usize,
+    },
+    Image {
+        alt: String,
+    },
+    /// Régua horizontal (`---`): vira um filete fino no paint.
+    Rule,
 }
 
 fn read_line_block(blocks: &[(usize, MdBlock)], line_ix: usize) -> Option<LineBlock> {
@@ -2824,8 +2994,10 @@ fn read_line_block(blocks: &[(usize, MdBlock)], line_ix: usize) -> Option<LineBl
             MdBlock::Table { .. } => Some(LineBlock::Table {
                 header: line_ix == *start,
                 separator: line_ix == *start + 1,
+                row: line_ix - *start,
             }),
             MdBlock::Image { alt, .. } => Some(LineBlock::Image { alt: alt.clone() }),
+            MdBlock::Rule => Some(LineBlock::Rule),
             _ => None,
         };
     }
@@ -2839,13 +3011,26 @@ fn read_kind_for_line(blocks: &[(usize, MdBlock)], line_start: usize) -> Option<
             return match block {
                 MdBlock::Code { .. } => Some(ReadKind::Code),
                 MdBlock::Quote { .. } => Some(ReadKind::Quote),
-                MdBlock::Heading { .. } => Some(ReadKind::Heading),
+                MdBlock::Heading { level, .. } => Some(ReadKind::Heading(*level)),
                 MdBlock::Frontmatter(_) => Some(ReadKind::Frontmatter),
                 _ => None,
             };
         }
     }
     None
+}
+
+/// A linha cai num bloco de lista (bullet/ordenada)? É o que autoriza
+/// pintar o marcador em acento na leitura — código com `- ` no começo
+/// do conteúdo não é lista e fica intocado.
+fn read_is_list_line(blocks: &[(usize, MdBlock)], line_start: usize) -> bool {
+    for (i, (start, block)) in blocks.iter().enumerate() {
+        let end = blocks.get(i + 1).map(|(s, _)| *s).unwrap_or(usize::MAX);
+        if line_start >= *start && line_start < end {
+            return matches!(block, MdBlock::Bullet { .. } | MdBlock::Ordered { .. });
+        }
+    }
+    false
 }
 
 /// Estilo do modo leitura (F3) sobre os blocos do ReaderCache: codigo em
@@ -2872,9 +3057,11 @@ fn apply_read_block_style(
                 run.background_color = Some(theme.quote_bg);
             }
         }
-        Some(ReadKind::Heading) => {
+        Some(ReadKind::Heading(_)) => {
+            // O tamanho é do shaping (ver prepaint); aqui vão peso e tinta.
             for run in runs.iter_mut() {
                 run.font.weight = FontWeight::BOLD;
+                run.color = theme.strong;
             }
         }
         Some(ReadKind::Frontmatter) | None => {}
@@ -2894,6 +3081,8 @@ struct PrepaintState {
     gutter_w: f32,
     /// Altura de linha da fonte de leitura corrente (fatia 10).
     line_height_px: f32,
+    /// Origem x do texto deste prepaint (coluna da leitura centrada).
+    text_x: f32,
 }
 
 impl Element for EditorElement {
@@ -2940,7 +3129,9 @@ impl Element for EditorElement {
         } else {
             layout::gutter_width(state.lines.line_count())
         };
-        let wrap_w = (bounds.size.width - px(2.0 * PAD_X + gutter_w)).max(px(10.0));
+        let viewport_w_px = f32::from(bounds.size.width);
+        let text_x = read_text_origin(viewport_w_px, gutter_w, view.read_mode);
+        let wrap_w = px(read_wrap_width(viewport_w_px, gutter_w, view.read_mode));
         state.viewport_w = f32::from(bounds.size.width);
         state.viewport_h = f32::from(bounds.size.height);
         let count = state.lines.line_count();
@@ -2975,10 +3166,20 @@ impl Element for EditorElement {
                 None
             };
             let mut display_owned: Option<String> = None;
+            let read_kind = if view.read_mode {
+                read_kind_for_line(&view.read_blocks, range.start)
+            } else {
+                None
+            };
             let clean: Option<Arc<read_clean::CleanLine>> = if view.read_mode {
                 match &line_block {
                     Some(LineBlock::Image { alt }) => {
                         display_owned = Some(read_clean::image_block_display(alt));
+                        None
+                    }
+                    Some(LineBlock::Rule) => {
+                        // O filete é desenhado no paint; aqui um espaço.
+                        display_owned = Some(" ".to_string());
                         None
                     }
                     Some(LineBlock::Table {
@@ -2996,8 +3197,7 @@ impl Element for EditorElement {
                         }
                     }
                     None => {
-                        let kind = read_kind_for_line(&view.read_blocks, range.start);
-                        if matches!(kind, Some(ReadKind::Code | ReadKind::Frontmatter)) {
+                        if matches!(read_kind, Some(ReadKind::Code | ReadKind::Frontmatter)) {
                             None
                         } else {
                             let projected = read_clean::CleanLine::project(source_slice);
@@ -3073,17 +3273,76 @@ impl Element for EditorElement {
                 (None, Some(s)) => s.as_str(),
                 (None, None) => source_slice,
             };
+            // Leitura (Fatia A): métricas por tipo de linha — fonte e
+            // altura próprias do título, ritmo 1.6 no corpo, fundos de
+            // bloco e filete de citação. No modo Edição tudo continua
+            // exatamente como antes (fonte/altura uniformes, sem fundo).
+            let (font_px, line_h, gap_before, indent_x, bg, bar, rule) = if view.read_mode {
+                let (font_px, line_h, gap_before) = match read_kind {
+                    Some(ReadKind::Heading(level)) => {
+                        let (f, l, g) = read_heading_metrics(view.body_px, level);
+                        (f, l, g)
+                    }
+                    _ => (view.body_px, read_body_line_px(view.body_px), 0.0),
+                };
+                let indent_x = if matches!(read_kind, Some(ReadKind::Quote)) {
+                    QUOTE_INDENT_PX
+                } else {
+                    0.0
+                };
+                let (bg, bar, rule) = match read_kind {
+                    Some(ReadKind::Code) => (Some(view.theme.code_bg), None, false),
+                    Some(ReadKind::Quote) => {
+                        (Some(view.theme.quote_bg), Some(view.theme.accent), false)
+                    }
+                    Some(ReadKind::Heading(_)) | Some(ReadKind::Frontmatter) | None => {
+                        match &line_block {
+                            Some(LineBlock::Table { header: true, .. }) => {
+                                (Some(view.theme.accent_soft), None, false)
+                            }
+                            Some(LineBlock::Table {
+                                row,
+                                separator: false,
+                                ..
+                            }) if *row >= 3 && row % 2 == 1 => {
+                                (Some(view.theme.panel), None, false)
+                            }
+                            Some(LineBlock::Rule) => (None, None, true),
+                            _ => (None, None, false),
+                        }
+                    }
+                };
+                (font_px, line_h, gap_before, indent_x, bg, bar, rule)
+            } else {
+                (
+                    view.body_px,
+                    view.body_line_px(),
+                    0.0,
+                    0.0,
+                    None,
+                    None,
+                    false,
+                )
+            };
+            if view.read_mode && read_is_list_line(&view.read_blocks, range.start) {
+                style_list_marker(&mut runs, display_slice, view.theme.accent_text);
+            }
+            // Respiro antes de título (nunca na primeira linha do documento).
+            if line_ix > 0 {
+                y += gap_before;
+            }
+            let avail_w = (f32::from(wrap_w) - indent_x).max(10.0);
             let Some(wrapped) = state.wrap.get_or_shape(
                 line_ix,
                 display_slice,
                 &runs,
-                px(view.body_px),
-                wrap_w,
+                px(font_px),
+                px(avail_w),
                 &ts,
             ) else {
                 break;
             };
-            let rows = visual_rows(&wrapped) as f32 * view.body_line_px();
+            let rows_h = visual_rows(&wrapped) as f32 * line_h;
             painted_lines.push(PaintedLine {
                 line_ix,
                 start_byte: range.start,
@@ -3091,9 +3350,15 @@ impl Element for EditorElement {
                 top: y,
                 wrapped,
                 clean: clean.clone(),
+                height_px: line_h,
+                indent_x,
+                width_px: avail_w,
+                bg,
+                bar,
+                rule,
             });
-            y += rows;
-            if y >= state.viewport_h + view.body_line_px() {
+            y += rows_h;
+            if y >= state.viewport_h + line_h {
                 break;
             }
             line_ix += 1;
@@ -3168,12 +3433,13 @@ impl Element for EditorElement {
             let rows = visual_rows(&line.wrapped);
             for row in 0..rows {
                 let (row_start, row_end) =
-                    row_byte_range(&line.wrapped, row, line.shaped_len, view.body_line_px());
+                    row_byte_range(&line.wrapped, row, line.shaped_len, line.height_px);
                 // row_start/row_end são offsets do DISPLAY (leitura limpa);
                 // seleção/cursor vivem em offsets da FONTE: traduz na fronteira.
                 let abs_start = line.start_byte + line.display_to_source(row_start);
                 let abs_end = line.start_byte + line.display_to_source(row_end);
-                let row_top = bounds.top() + px(line.top + row as f32 * view.body_line_px());
+                let row_top = bounds.top() + px(line.top + row as f32 * line.height_px);
+                let line_x = text_x + line.indent_x;
                 if !selection_range.is_empty()
                     && abs_end > selection_range.start
                     && abs_start < selection_range.end
@@ -3184,7 +3450,7 @@ impl Element for EditorElement {
                         .wrapped
                         .position_for_index(
                             line.source_to_display(seg_start - line.start_byte),
-                            px(view.body_line_px()),
+                            px(line.height_px),
                         )
                         .map(|p| p.x)
                         .unwrap_or(px(0.0));
@@ -3192,14 +3458,14 @@ impl Element for EditorElement {
                         .wrapped
                         .position_for_index(
                             line.source_to_display(seg_end - line.start_byte),
-                            px(view.body_line_px()),
+                            px(line.height_px),
                         )
                         .map(|p| p.x)
                         .unwrap_or(px(0.0));
                     selection_quads.push(fill(
                         Bounds::new(
-                            point(bounds.left() + px(PAD_X + gutter_w) + x0, row_top),
-                            size((x1 - x0).max(px(1.0)), px(view.body_line_px())),
+                            point(bounds.left() + px(line_x) + x0, row_top),
+                            size((x1 - x0).max(px(1.0)), px(line.height_px)),
                         ),
                         view.theme.selection,
                     ));
@@ -3211,24 +3477,20 @@ impl Element for EditorElement {
                     {
                         let local = line
                             .source_to_display((cursor - line.start_byte).min(line.source_len()));
-                        if let Some(pos) = line
-                            .wrapped
-                            .position_for_index(local, px(view.body_line_px()))
+                        if let Some(pos) =
+                            line.wrapped.position_for_index(local, px(line.height_px))
                         {
                             // position_for_index já devolve y da fila visual.
-                            if (f32::from(pos.y) / view.body_line_px()) as usize == row {
-                                let x = bounds.left() + px(PAD_X + gutter_w) + pos.x;
+                            if (f32::from(pos.y) / line.height_px) as usize == row {
+                                let x = bounds.left() + px(line_x) + pos.x;
                                 let top = bounds.top() + px(line.top) + pos.y;
                                 cursor_quad = Some(fill(
-                                    Bounds::new(
-                                        point(x, top),
-                                        size(px(2.0), px(view.body_line_px())),
-                                    ),
+                                    Bounds::new(point(x, top), size(px(2.0), px(line.height_px))),
                                     view.theme.accent,
                                 ));
                                 cursor_bounds_local = Some(Bounds::new(
-                                    point(px(PAD_X + gutter_w) + pos.x, px(line.top) + pos.y),
-                                    size(px(2.0), px(view.body_line_px())),
+                                    point(px(line_x) + pos.x, px(line.top) + pos.y),
+                                    size(px(2.0), px(line.height_px)),
                                 ));
                             }
                         }
@@ -3241,6 +3503,7 @@ impl Element for EditorElement {
             lines: painted_lines.clone(),
             cursor_bounds: cursor_bounds_local,
             gutter_w,
+            text_x,
             line_height_px: view.body_line_px(),
         };
         let n_lines = painted_lines.len();
@@ -3257,6 +3520,7 @@ impl Element for EditorElement {
             gutter: gutter_lines,
             gutter_w,
             line_height_px: view.body_line_px(),
+            text_x,
         }
     }
 
@@ -3271,6 +3535,7 @@ impl Element for EditorElement {
         cx: &mut App,
     ) {
         let focus_handle = self.view.read(cx).focus_handle.clone();
+        let rule_color = self.view.read(cx).theme.faint;
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.view.clone()),
@@ -3282,7 +3547,7 @@ impl Element for EditorElement {
         // Gutter: números alinhados à direita, 8px antes da coluna do texto,
         // no topo da primeira fila visual da linha lógica (como no egui).
         for (top, label) in prepaint.gutter.drain(..) {
-            let right = bounds.left() + px(PAD_X + prepaint.gutter_w - 8.0);
+            let right = bounds.left() + px(prepaint.text_x - 8.0);
             let origin = point(right - label.width(), bounds.top() + px(top));
             let _ = label.paint(
                 origin,
@@ -3296,12 +3561,42 @@ impl Element for EditorElement {
         let lines = std::mem::take(&mut prepaint.lines);
         for line in &lines {
             let origin = point(
-                bounds.left() + px(PAD_X + prepaint.gutter_w),
+                bounds.left() + px(prepaint.text_x + line.indent_x),
                 bounds.top() + px(line.top),
             );
+            let block_h = px(line.height_px * visual_rows(&line.wrapped) as f32);
+            // Fundo contínuo do bloco (código/citação/tabela) e filetes:
+            // o shaping por linha não tem moldura arredondada por run,
+            // então o bloco é um quad por linha lógica, sob o texto.
+            if let Some(bg) = line.bg {
+                let pad = if line.bar.is_some() { 4.0 } else { 6.0 };
+                let bx = origin.x - px(line.indent_x + pad);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bx, origin.y),
+                        size(px(line.indent_x + line.width_px + 2.0 * pad), block_h),
+                    ),
+                    bg,
+                ));
+                if let Some(bar) = line.bar {
+                    window.paint_quad(fill(
+                        Bounds::new(point(bx, origin.y), size(px(3.0), block_h)),
+                        bar,
+                    ));
+                }
+            }
+            if line.rule {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(origin.x, origin.y + block_h / 2.0),
+                        size(px(line.width_px), px(1.0)),
+                    ),
+                    rule_color,
+                ));
+            }
             let _ = line.wrapped.paint_background(
                 origin,
-                px(prepaint.line_height_px),
+                px(line.height_px),
                 TextAlign::Left,
                 None,
                 window,
@@ -3309,7 +3604,7 @@ impl Element for EditorElement {
             );
             let _ = line.wrapped.paint(
                 origin,
-                px(prepaint.line_height_px),
+                px(line.height_px),
                 TextAlign::Left,
                 None,
                 window,
@@ -3751,8 +4046,7 @@ impl EntityInputHandler for EditorView {
         for line in &painted.lines {
             let rows = visual_rows(&line.wrapped);
             for row in 0..rows {
-                let (rs, re) =
-                    row_byte_range(&line.wrapped, row, line.shaped_len, painted.line_height_px);
+                let (rs, re) = row_byte_range(&line.wrapped, row, line.shaped_len, line.height_px);
                 let abs_start = line.start_byte + line.display_to_source(rs);
                 let abs_end = line.start_byte + line.display_to_source(re);
                 if abs_end <= range.start || abs_start >= range.end {
@@ -3764,7 +4058,7 @@ impl EntityInputHandler for EditorView {
                     .wrapped
                     .position_for_index(
                         line.source_to_display(seg_start - line.start_byte),
-                        px(self.body_line_px()),
+                        px(line.height_px),
                     )
                     .map(|p| p.x)
                     .unwrap_or(px(0.0));
@@ -3772,16 +4066,16 @@ impl EntityInputHandler for EditorView {
                     .wrapped
                     .position_for_index(
                         line.source_to_display(seg_end - line.start_byte),
-                        px(self.body_line_px()),
+                        px(line.height_px),
                     )
                     .map(|p| p.x)
                     .unwrap_or(px(0.0));
                 out.push(Bounds::new(
                     point(
-                        element_bounds.left() + px(PAD_X + painted.gutter_w) + x0,
-                        element_bounds.top() + px(line.top + row as f32 * self.body_line_px()),
+                        element_bounds.left() + px(painted.text_x + line.indent_x) + x0,
+                        element_bounds.top() + px(line.top + row as f32 * line.height_px),
                     ),
-                    size((x1 - x0).max(px(1.0)), px(self.body_line_px())),
+                    size((x1 - x0).max(px(1.0)), px(line.height_px)),
                 ));
             }
         }
@@ -3860,6 +4154,93 @@ mod tests {
     }
 
     #[test]
+    fn read_column_caps_at_760_and_centers_only_in_read_mode() {
+        // Fatia A: viewport larga centra a coluna de 760px; a edição
+        // continua ocupando tudo (origem = PAD_X + gutter, sem teto).
+        assert!(
+            (read_text_origin(1200.0, 0.0, true) - (16.0 + (1200.0 - 32.0 - 760.0) / 2.0)).abs()
+                < 0.001
+        );
+        assert!((read_wrap_width(1200.0, 0.0, true) - 760.0).abs() < 0.001);
+        assert!(
+            (read_text_origin(700.0, 0.0, true) - 16.0).abs() < 0.001,
+            "viewport menor que a coluna: sem sobra"
+        );
+        assert!((read_wrap_width(700.0, 0.0, true) - 668.0).abs() < 0.001);
+        assert!((read_text_origin(1200.0, 40.0, false) - 56.0).abs() < 0.001);
+        assert!((read_wrap_width(1200.0, 40.0, false) - 1128.0).abs() < 0.001);
+        assert!(
+            (read_wrap_width(0.0, 0.0, true) - 10.0).abs() < 0.001,
+            "viewport 0 não quebra"
+        );
+    }
+
+    #[test]
+    fn read_rhythm_and_heading_scale() {
+        // Corpo da leitura: 1.6× a fonte (15px -> 24px), sem tocar a
+        // grade da edição (22px, provado em line_height_scales_*).
+        assert!((read_body_line_px(15.0) - 24.0).abs() < 0.001);
+        assert!((read_body_line_px(20.0) - 32.0).abs() < 0.001);
+        let (h1_font, h1_line, h1_gap) = read_heading_metrics(15.0, 1);
+        let (h2_font, _h2_line, h2_gap) = read_heading_metrics(15.0, 2);
+        let (h3_font, _h3_line, h3_gap) = read_heading_metrics(15.0, 3);
+        let (h4_font, _h4_line, h4_gap) = read_heading_metrics(15.0, 4);
+        assert!(
+            (h1_font - 25.5).abs() < 0.001 && h1_line > h1_font && (h1_gap - 24.0).abs() < 0.001
+        );
+        assert!(
+            h1_font > h2_font && h2_font > h3_font && h3_font > h4_font,
+            "escala decrescente"
+        );
+        assert!(
+            h1_gap > h2_gap && h2_gap > h3_gap && h3_gap > h4_gap && h4_gap > 0.0,
+            "respiro antes do título decresce"
+        );
+        // H4–H6 dividem o mesmo degrau (§2.6 da fatia: ~1.05–1.1×).
+        assert_eq!(read_heading_metrics(15.0, 5).0, h4_font);
+        assert_eq!(read_heading_metrics(15.0, 6).0, h4_font);
+    }
+
+    #[test]
+    fn list_marker_bounds_and_accent_split() {
+        assert_eq!(list_marker_end("- item"), Some(2));
+        assert_eq!(list_marker_end("  * item"), Some(4));
+        assert_eq!(list_marker_end("12. item"), Some(4));
+        assert_eq!(list_marker_end("texto comum"), None);
+        assert_eq!(
+            list_marker_end("2024 foi um ano"),
+            None,
+            "número sem ponto não é marcador ordenado"
+        );
+        // O run único é partido na fronteira: só o marcador muda de cor.
+        let theme = Theme::dark();
+        let mut runs = vec![TextRun {
+            len: 9,
+            font: gpui::font(FONT_SANS),
+            color: theme.text,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        style_list_marker(&mut runs, "- **item**", theme.accent_text);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].len, 2);
+        assert_eq!(runs[0].color, theme.accent_text);
+        assert_eq!(runs[1].len, 7);
+        assert_eq!(runs[1].color, theme.text);
+    }
+
+    #[test]
+    fn read_line_block_classifies_rule() {
+        let blocks: Vec<(usize, MdBlock)> = vec![
+            (3, MdBlock::Rule),
+            (4, MdBlock::Paragraph(vec!["depois".into()])),
+        ];
+        assert_eq!(read_line_block(&blocks, 3), Some(LineBlock::Rule));
+        assert_eq!(read_line_block(&blocks, 4), None);
+    }
+
+    #[test]
     fn sync_target_line_opens_read_at_cursor_with_context() {
         // Fatia 14 (§2.6): entrar na leitura mostra a linha do cursor com
         // duas de contexto, sem passar do fim; nota de 1 linha não quebra.
@@ -3902,21 +4283,24 @@ mod tests {
             read_line_block(&blocks, 2),
             Some(LineBlock::Table {
                 header: true,
-                separator: false
+                separator: false,
+                row: 0
             })
         );
         assert_eq!(
             read_line_block(&blocks, 3),
             Some(LineBlock::Table {
                 header: false,
-                separator: true
+                separator: true,
+                row: 1
             })
         );
         assert_eq!(
             read_line_block(&blocks, 4),
             Some(LineBlock::Table {
                 header: false,
-                separator: false
+                separator: false,
+                row: 2
             }),
             "linha da única linha de dados"
         );
