@@ -1,0 +1,25 @@
+warning: unused workspace dependency `image`
+  --> Cargo.toml:12:1
+   |
+12 | image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+   | ^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `image`
+warning: unused workspace dependency `winit`
+  --> Cargo.toml:11:1
+   |
+11 | winit = { version = "0.30.13", default-features = false, features = ["x11", "wayland", "wayland-dlopen"] }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `winit`
+warning: workspace (manifest) generated 2 warnings
+   Compiling nexus-core v0.1.0 (/home/void/qa-g23-scratch/app/crates/nexus-core)
+    Finished `test` profile [optimized + debuginfo] target(s) in 4.62s
+     Running unittests src/lib.rs (/home/void/Projects/nexus/app/target/debug/build/nexus-core/b40cdb3a0f3531e0/out/nexus_core-b40cdb3a0f3531e0)
+
+running 1 test
+test markdown::tests::qa_g23_independent_probes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 59 filtered out; finished in 0.00s
+
