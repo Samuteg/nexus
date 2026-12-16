@@ -341,6 +341,9 @@ fn row_container_indented(
     height: f32,
     indent_px: f32,
 ) -> Div {
+    // Fatia B: linhas de painel como cards (`card` + `border_soft`),
+    // como os blocos de Conexões da referência; ativo mantém o fundo
+    // `active` e o focado pelo teclado mantém o anel de acento.
     let mut row = div()
         .h(px(height))
         .w_full()
@@ -351,11 +354,15 @@ fn row_container_indented(
         .pr(px(8.0))
         .rounded(px(6.0))
         .border_1()
-        .border_color(if focused { theme.accent } else { transparent() });
+        .border_color(if focused {
+            theme.accent
+        } else {
+            theme.border_soft
+        });
     if active {
         row = row.bg(theme.active);
     } else {
-        row = row.hover(|s| s.bg(theme.hover));
+        row = row.bg(theme.card).hover(|s| s.bg(theme.hover));
     }
     row
 }
