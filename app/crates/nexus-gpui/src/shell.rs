@@ -6445,10 +6445,25 @@ impl WorkspaceView {
     /// campo, draft preservado e nenhuma edição aplicada.
     fn properties_section(
         &mut self,
-        mut col: gpui::Div,
+        col: gpui::Div,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        // Fatia B: a seção inteira mora num card (`border_soft`/`card`),
+        // como o bloco de Propriedades da referência — o corpo da função
+        // continua empilhando em `col`, só muda o invólucro.
+        let parent = col;
+        let mut col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(theme.border_soft)
+            .bg(theme.card)
+            .px(px(10.0))
+            .py(px(8.0));
         col = col.child(widgets::section_label("Propriedades", theme));
         let text = self.active_tab_text(cx).unwrap_or_default();
         let props = crate::properties::properties_of(&text);
@@ -6611,7 +6626,7 @@ impl WorkspaceView {
                     .child(err),
             );
         }
-        col
+        parent.child(col)
     }
 
     /// Campo de texto de uma linha da seção Propriedades (mesmo desenho
@@ -8340,6 +8355,16 @@ impl Render for WorkspaceView {
             if is_drag_source {
                 row_div = row_div.text_color(theme.faint);
             }
+            // Filete esquerdo de acento no item ativo (Fatia B); o
+            // espaço existe sempre para o texto não pular de posição.
+            row_div = row_div.child(
+                div()
+                    .w(px(3.0))
+                    .h(px(16.0))
+                    .ml(px(2.0))
+                    .rounded(px(2.0))
+                    .bg(if is_active { theme.accent } else { theme.panel }),
+            );
             // DnD da árvore: o mouse-down só foca/seleciona (e limpa um
             // cancelamento anterior); ativar virou `on_click` para o arraste
             // do GPUI poder cancelar o clique ao passar do limiar. Carga,
@@ -8768,6 +8793,7 @@ impl Render for WorkspaceView {
             let confirm = tab.confirm_close && dirty;
             let title = tab.title.clone();
             let mut chip = div()
+                .relative()
                 .h(px(28.0))
                 .flex()
                 .items_center()
@@ -8812,6 +8838,19 @@ impl Render for WorkspaceView {
                         }),
                     ),
             );
+            // Aba ativa com sublinhado de acento (2px), como na ref. 1.
+            if is_active {
+                chip = chip.child(
+                    div()
+                        .absolute()
+                        .bottom(px(1.0))
+                        .left(px(8.0))
+                        .right(px(8.0))
+                        .h(px(2.0))
+                        .rounded(px(1.0))
+                        .bg(theme.accent),
+                );
+            }
             tabbar = tabbar.child(chip);
         }
         // Botão "+" de nova nota (§2.5): o mesmo diálogo Nova nota do egui.

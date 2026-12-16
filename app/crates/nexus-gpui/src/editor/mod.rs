@@ -2374,17 +2374,24 @@ impl EditorView {
                     .child(crate::widgets::tag_chip(tag, theme)),
             );
         }
-        let mut row = div()
+        // Card de Propriedades do cabeçalho da leitura (Fatia B): mesma
+        // origem da coluna de texto centrada, borda `border_soft`, fundo
+        // `card`, tags em pílula (tag_chip) e a data à direita no card.
+        let margin = read_text_origin(self.layout.borrow().viewport_w, 0.0, true);
+        let mut card = div()
             .flex()
             .items_center()
             .gap(px(8.0))
-            .px(px(PAD_X))
-            .pt(px(10.0))
-            .pb(px(2.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(theme.border_soft)
+            .bg(theme.card)
+            .px(px(12.0))
+            .py(px(8.0))
             .child(chips)
             .child(div().flex_1());
         if let Some(date) = date {
-            row = row.child(
+            card = card.child(
                 div()
                     .flex()
                     .items_center()
@@ -2398,7 +2405,7 @@ impl EditorView {
                     ),
             );
         }
-        Some(row)
+        Some(div().px(px(margin)).pt(px(10.0)).pb(px(2.0)).child(card))
     }
 
     fn render_find_bar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
