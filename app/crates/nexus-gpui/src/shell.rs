@@ -8897,70 +8897,128 @@ impl Render for WorkspaceView {
         );
         // Edição|Leitura vive no breadcrumb (§2.2), não mais aqui.
 
-        // Top bar (§2.2): marca + vault; ações rápidas de hoje/busca.
-        let topbar = div()
-            .h(px(40.0))
-            .w_full()
+        // Navbar superior única (aprovada no protótipo): 60px no topo de toda
+        // a casca — grade de 3 zonas espelhando o protótipo: marca à esquerda,
+        // busca central, perfil/vault à direita. Os botões antigos "Nota de
+        // hoje"/"Buscar" saíram da barra (a nota diária continua pela paleta
+        // e pelo painel Hoje; a busca é a própria barra central, que abre o
+        // painel Search existente). O restante do layout começa abaixo dela
+        // (ver montagem da raiz: a navbar é irmã da linha sidebar+miolo).
+        // Logo por tema, sem cor solta: escuro = bloco `accent` + "N" em
+        // `on_accent`; claro = tile `accent_soft` sólido + "N" em
+        // `accent_text` (já escurecido p/ AA sobre o tile no tema). O nome
+        // lê `strong` em qualquer tema. Geometria idêntica nos dois temas.
+        let (brand_tile, brand_glyph) = if theme.dark {
+            (theme.accent, theme.on_accent)
+        } else {
+            (theme.accent_soft, theme.accent_text)
+        };
+        let brand_zone = div()
+            .flex_1()
             .flex()
             .items_center()
             .gap(px(10.0))
-            .px(px(12.0))
-            .bg(theme.panel)
-            .border_b_1()
-            .border_color(theme.border)
             .child(
                 div()
-                    .text_size(tsz(&theme, 13.0))
-                    .text_color(theme.accent_text)
-                    .child("◆ NEXUS"),
+                    .size(px(32.0))
+                    .rounded(px(8.0))
+                    .bg(brand_tile)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(tsz(&theme, 15.0))
+                    .text_color(brand_glyph)
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("N"),
             )
             .child(
                 div()
-                    .text_size(tsz(&theme, 12.0))
-                    .text_color(theme.muted)
-                    .child(self.vault_name.clone()),
+                    .text_size(tsz(&theme, 16.0))
+                    .text_color(theme.strong)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Nexus"),
+            );
+        // Sem chips de atalho aqui: no GPUI, Ctrl+K já é paleta (sem foco no
+        // editor) / link (com foco), então anunciá-lo na busca seria mentir.
+        // Divergência declarada vs. protótipo web, onde Ctrl+K foca o campo.
+        let search_zone = div().flex().items_center().child(
+            div()
+                .w(px(560.0))
+                .h(px(38.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(14.0))
+                .rounded(px(999.0))
+                .bg(theme.card)
+                .border_1()
+                .border_color(theme.border)
+                .cursor(CursorStyle::PointingHand)
+                .child(Icon::Search.element(14.0, theme.muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(tsz(&theme, 13.0))
+                        .text_color(theme.faint)
+                        .child("Pesquisar no vault…"),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, window, cx| {
+                        this.show_panel_kind(PanelKind::Search, window, cx)
+                    }),
+                ),
+        );
+        // Direita: a casca GPUI é local (sem login de usuário), então o
+        // estado é sempre o offline do protótipo aprovado: ícone de vault +
+        // "Vault Local". O nome real do vault continua no breadcrumb.
+        let profile_zone = div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .size(px(32.0))
+                    .rounded(px(999.0))
+                    .bg(theme.hover)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::Home.element(16.0, theme.muted)),
             )
-            .child(div().flex_1())
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_size(tsz(&theme, 12.0))
-                    .cursor(CursorStyle::PointingHand)
-                    .child(Icon::Calendar.element(13.0, theme.muted))
-                    .child("Nota de hoje")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, window, cx| this.open_daily_note(window, cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_size(tsz(&theme, 12.0))
-                    .cursor(CursorStyle::PointingHand)
-                    .child(Icon::Search.element(13.0, theme.muted))
-                    .child("Buscar")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, window, cx| {
-                            this.show_panel_kind(PanelKind::Search, window, cx)
-                        }),
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(tsz(&theme, 13.0))
+                            .text_color(theme.strong)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Vault Local"),
+                    )
+                    .child(
+                        div()
+                            .text_size(tsz(&theme, 11.0))
+                            .text_color(theme.muted)
+                            .child("Offline · neste dispositivo"),
                     ),
             );
+        let topbar = div()
+            .h(px(60.0))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(16.0))
+            .px(px(16.0))
+            .bg(theme.panel)
+            .border_b_1()
+            .border_color(theme.border_soft)
+            .child(brand_zone)
+            .child(search_zone)
+            .child(profile_zone);
 
         // Breadcrumb (§2.2): trilha vault › pastas › nota + Edição|Leitura.
         let read_active = self.active_is_read(cx);
@@ -9045,12 +9103,13 @@ impl Render for WorkspaceView {
             .child(seg(!read_active, "Edição", false, cx))
             .child(seg(read_active, "Leitura", true, cx));
 
+        // A navbar mora na raiz (linha própria, largura total); o miolo
+        // (main_col) começa nas abas, já abaixo dela.
         let mut main_col = div()
             .flex_1()
             .h_full()
             .flex()
             .flex_col()
-            .child(topbar)
             .child(tabbar)
             .child(breadcrumb);
         if self.graph_open {
@@ -9135,10 +9194,26 @@ impl Render for WorkspaceView {
             .flex_col()
             .child(main_col)
             .child(statusbar);
-        let mut root = div()
+        // Raiz em coluna: navbar única no topo (60px, largura total, acima
+        // até da barra lateral); abaixo dela, a linha sidebar + miolo +
+        // painel direito + rail, como antes.
+        let mut inner = div().flex_1().w_full().flex().flex_row();
+        if self.left_open {
+            inner = inner.child(sidebar);
+        }
+        inner = inner.child(center_col);
+        // Painel direito depois do editor (§2.4/§2.9); o rail (§2.2) fecha
+        // a extrema direita, como o `far_rail` do egui.
+        if self.demo_widgets {
+            inner = inner.child(self.demo_panel(window, cx));
+        } else if self.panels.open {
+            inner = inner.child(self.right_panel(window, cx));
+        }
+        inner = inner.child(self.rail(window, cx));
+        let root = div()
             .id("nexus-gpui-workspace")
             .flex()
-            .flex_row()
+            .flex_col()
             .size_full()
             .bg(theme.bg)
             .text_color(theme.text)
@@ -9148,19 +9223,9 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_history_forward))
             .on_action(cx.listener(Self::on_open_palette))
             .on_action(cx.listener(Self::on_toggle_graph_action))
-            .on_action(cx.listener(Self::on_open_settings));
-        if self.left_open {
-            root = root.child(sidebar);
-        }
-        root = root.child(center_col);
-        // Painel direito depois do editor (§2.4/§2.9); o rail (§2.2) fecha
-        // a extrema direita, como o `far_rail` do egui.
-        if self.demo_widgets {
-            root = root.child(self.demo_panel(window, cx));
-        } else if self.panels.open {
-            root = root.child(self.right_panel(window, cx));
-        }
-        root = root.child(self.rail(window, cx));
+            .on_action(cx.listener(Self::on_open_settings))
+            .child(topbar)
+            .child(inner);
 
         // Toasts (§2.2): pilha sobre o canto inferior direito; clique fecha.
         // Pilha vazia não desenha nada; o retorno é sempre o mesmo tipo.
