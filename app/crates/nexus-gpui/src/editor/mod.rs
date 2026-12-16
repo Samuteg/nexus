@@ -303,15 +303,10 @@ struct PaintedInfo {
     bounds: Option<Bounds<Pixels>>,
     lines: Vec<PaintedLine>,
     cursor_bounds: Option<Bounds<Pixels>>,
-    /// Largura da coluna do gutter no último prepaint (0 no modo leitura):
-    /// todo offset x de texto (mouse, IME, cursor) soma PAD_X + isto.
-    gutter_w: f32,
     /// Origem x do texto no último prepaint (coluna centrada na leitura):
     /// mouse/IME/cursor somam ISTO + o recuo da linha, nunca PAD_X solto.
+    /// (A altura por linha mora em cada `PaintedLine.height_px`.)
     text_x: f32,
-    /// Altura de linha do último prepaint (fonte de leitura, fatia 10):
-    /// width/height derivados vivem aqui para as funções livres de IME.
-    line_height_px: f32,
 }
 
 #[derive(Default)]
@@ -3011,10 +3006,14 @@ fn read_line_block(blocks: &[(usize, MdBlock)], line_ix: usize) -> Option<LineBl
     None
 }
 
-fn read_kind_for_line(blocks: &[(usize, MdBlock)], line_start: usize) -> Option<ReadKind> {
+fn read_kind_for_line(blocks: &[(usize, MdBlock)], line_ix: usize) -> Option<ReadKind> {
+    // Os índices dos blocos são NÚMEROS DE LINHA (parse_blocks do core),
+    // não offsets em bytes — comparar com byte offset nunca casava
+    // além das primeiras linhas (defeito latente desde a F3, que a
+    // escala de títulos da Fatia A expôs).
     for (i, (start, block)) in blocks.iter().enumerate() {
         let end = blocks.get(i + 1).map(|(s, _)| *s).unwrap_or(usize::MAX);
-        if line_start >= *start && line_start < end {
+        if line_ix >= *start && line_ix < end {
             return match block {
                 MdBlock::Code { .. } => Some(ReadKind::Code),
                 MdBlock::Quote { .. } => Some(ReadKind::Quote),
@@ -3030,10 +3029,10 @@ fn read_kind_for_line(blocks: &[(usize, MdBlock)], line_start: usize) -> Option<
 /// A linha cai num bloco de lista (bullet/ordenada)? É o que autoriza
 /// pintar o marcador em acento na leitura — código com `- ` no começo
 /// do conteúdo não é lista e fica intocado.
-fn read_is_list_line(blocks: &[(usize, MdBlock)], line_start: usize) -> bool {
+fn read_is_list_line(blocks: &[(usize, MdBlock)], line_ix: usize) -> bool {
     for (i, (start, block)) in blocks.iter().enumerate() {
         let end = blocks.get(i + 1).map(|(s, _)| *s).unwrap_or(usize::MAX);
-        if line_start >= *start && line_start < end {
+        if line_ix >= *start && line_ix < end {
             return matches!(block, MdBlock::Bullet { .. } | MdBlock::Ordered { .. });
         }
     }
@@ -3046,10 +3045,10 @@ fn read_is_list_line(blocks: &[(usize, MdBlock)], line_start: usize) -> bool {
 fn apply_read_block_style(
     runs: &mut [TextRun],
     blocks: &[(usize, MdBlock)],
-    line_start: usize,
+    line_ix: usize,
     theme: &Theme,
 ) {
-    match read_kind_for_line(blocks, line_start) {
+    match read_kind_for_line(blocks, line_ix) {
         Some(ReadKind::Code) => {
             for run in runs.iter_mut() {
                 run.font.family = FONT_MONO.into();
@@ -3085,7 +3084,6 @@ struct PrepaintState {
     selection: Vec<PaintQuad>,
     /// Rótulos do gutter já moldados: (topo relativo px, linha do número).
     gutter: Vec<(f32, Arc<gpui::WrappedLine>)>,
-    gutter_w: f32,
     /// Altura de linha da fonte de leitura corrente (fatia 10).
     line_height_px: f32,
     /// Origem x do texto deste prepaint (coluna da leitura centrada).
@@ -3174,7 +3172,7 @@ impl Element for EditorElement {
             };
             let mut display_owned: Option<String> = None;
             let read_kind = if view.read_mode {
-                read_kind_for_line(&view.read_blocks, range.start)
+                read_kind_for_line(&view.read_blocks, line_ix)
             } else {
                 None
             };
@@ -3268,7 +3266,7 @@ impl Element for EditorElement {
                 )
             };
             if view.read_mode {
-                apply_read_block_style(&mut runs, &view.read_blocks, range.start, &view.theme);
+                apply_read_block_style(&mut runs, &view.read_blocks, line_ix, &view.theme);
             }
             if matches!(line_block, Some(LineBlock::Table { header: true, .. })) {
                 for run in runs.iter_mut() {
@@ -3311,7 +3309,7 @@ impl Element for EditorElement {
                                 row,
                                 separator: false,
                                 ..
-                            }) if *row >= 3 && row % 2 == 1 => {
+                            }) if *row >= 3 && row % 2 == 1 && !source_slice.trim().is_empty() => {
                                 (Some(view.theme.panel), None, false)
                             }
                             Some(LineBlock::Rule) => (None, None, true),
@@ -3331,7 +3329,7 @@ impl Element for EditorElement {
                     false,
                 )
             };
-            if view.read_mode && read_is_list_line(&view.read_blocks, range.start) {
+            if view.read_mode && read_is_list_line(&view.read_blocks, line_ix) {
                 style_list_marker(&mut runs, display_slice, view.theme.accent_text);
             }
             // Respiro antes de título (nunca na primeira linha do documento).
@@ -3509,9 +3507,7 @@ impl Element for EditorElement {
             bounds: Some(bounds),
             lines: painted_lines.clone(),
             cursor_bounds: cursor_bounds_local,
-            gutter_w,
             text_x,
-            line_height_px: view.body_line_px(),
         };
         let n_lines = painted_lines.len();
         drop(state);
@@ -3525,7 +3521,6 @@ impl Element for EditorElement {
             cursor: cursor_quad,
             selection: selection_quads,
             gutter: gutter_lines,
-            gutter_w,
             line_height_px: view.body_line_px(),
             text_x,
         }
@@ -4235,6 +4230,53 @@ mod tests {
         assert_eq!(runs[0].color, theme.accent_text);
         assert_eq!(runs[1].len, 7);
         assert_eq!(runs[1].color, theme.text);
+    }
+
+    #[test]
+    fn read_kind_matches_by_line_number_not_byte_offset() {
+        // Regressão da Fatia A: os blocos são indexados por linha; um
+        // título na linha 40 casava por byte nas linhas de baixo.
+        let blocks: Vec<(usize, MdBlock)> = vec![
+            (0, MdBlock::Frontmatter(vec![])),
+            (
+                3,
+                MdBlock::Heading {
+                    level: 1,
+                    text: "T".into(),
+                },
+            ),
+            (
+                4,
+                MdBlock::Code {
+                    lang: String::new(),
+                    lines: vec!["x".into()],
+                },
+            ),
+            (
+                6,
+                MdBlock::Quote {
+                    depth: 1,
+                    lines: vec!["citacao".into()],
+                },
+            ),
+        ];
+        assert_eq!(read_kind_for_line(&blocks, 0), Some(ReadKind::Frontmatter));
+        assert_eq!(read_kind_for_line(&blocks, 3), Some(ReadKind::Heading(1)));
+        assert_eq!(read_kind_for_line(&blocks, 5), Some(ReadKind::Code));
+        assert_eq!(read_kind_for_line(&blocks, 6), Some(ReadKind::Quote));
+        assert_eq!(read_kind_for_line(&blocks, 99), Some(ReadKind::Quote));
+        assert!(read_is_list_line(
+            &[(
+                2,
+                MdBlock::Bullet {
+                    indent: 0,
+                    text: "item".into(),
+                    task: None,
+                }
+            )],
+            2
+        ));
+        assert!(!read_is_list_line(&blocks, 4));
     }
 
     #[test]
