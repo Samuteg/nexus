@@ -519,6 +519,18 @@ fn main() {
                 cx.update(|cx| cx.quit());
             })
             .detach();
+        } else {
+            // Caminho normal (sem shot/bench/quit): ninguém aguardava
+            // `opening`, e sem ativação explícita o compositor
+            // (mango/Wayland) não mapeia a janela — o processo ficava
+            // vivo e invisível. Aguardar a abertura e ativar espelha
+            // os ramos de smoke acima, que mapeavam por aguardarem.
+            cx.spawn(async move |cx| {
+                if let Ok(window) = opening.await {
+                    let _ = window.update(cx, |_, window, _| window.activate_window());
+                }
+            })
+            .detach();
         }
     });
 }
