@@ -1,0 +1,44 @@
+warning: unused workspace dependency `image`
+  --> Cargo.toml:12:1
+   |
+12 | image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+   | ^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `image`
+warning: unused workspace dependency `winit`
+  --> Cargo.toml:11:1
+   |
+11 | winit = { version = "0.30.13", default-features = false, features = ["x11", "wayland", "wayland-dlopen"] }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `winit`
+warning: workspace (manifest) generated 2 warnings
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.229
+   Compiling serde v1.0.229
+   Compiling syn v3.0.10
+   Compiling serde_derive v1.0.229
+   Compiling nexus-core v0.1.0 (/home/void/qa-g22-scratch/app/crates/nexus-core)
+    Finished `test` profile [optimized + debuginfo] target(s) in 21.82s
+     Running unittests src/lib.rs (/home/void/qa-g21-target/debug/build/nexus-core/b40cdb3a0f3531e0/out/nexus_core-b40cdb3a0f3531e0)
+
+running 1 test
+QA-DRIFT-PROBE blocks=[(0, "Heading { level: 1, text: \"Titulo\" }"), (1, "Table { header: [\"a\", \"b\"], rows: [[\"1\", \"2\"]] }"), (5, "Heading { level: 2, text: \"Depois\" }"), (6, "Blank")]
+
+thread 'markdown::block_tests::qa_minimal_table_drift_probe' (4655) panicked at crates/nexus-core/src/markdown.rs:1786:9:
+assertion `left == right` failed: heading after table must keep source line 4
+  left: Some(5)
+ right: Some(4)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test markdown::block_tests::qa_minimal_table_drift_probe ... FAILED
+
+failures:
+
+failures:
+    markdown::block_tests::qa_minimal_table_drift_probe
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 55 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p nexus-core --lib`

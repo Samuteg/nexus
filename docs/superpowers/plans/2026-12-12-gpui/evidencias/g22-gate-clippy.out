@@ -1,0 +1,22 @@
+### CMD: cargo clippy --workspace --all-targets --locked -- -D warnings
+warning: unused workspace dependency `image`
+  --> Cargo.toml:12:1
+   |
+12 | image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+   | ^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `image`
+warning: unused workspace dependency `winit`
+  --> Cargo.toml:11:1
+   |
+11 | winit = { version = "0.30.13", default-features = false, features = ["x11", "wayland", "wayland-dlopen"] }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `winit`
+warning: workspace (manifest) generated 2 warnings
+    Checking nexus-core v0.1.0 (/home/void/qa-g22-reading-visual/app/crates/nexus-core)
+   Compiling nexus-gpui v0.1.0 (/home/void/qa-g22-reading-visual/app/crates/nexus-gpui)
+    Checking nexus-storage v0.1.0 (/home/void/qa-g22-reading-visual/app/crates/nexus-storage)
+    Checking nexus-service v0.1.0 (/home/void/qa-g22-reading-visual/app/crates/nexus-service)
+    Finished `dev` profile [optimized + debuginfo] target(s) in 10.09s
