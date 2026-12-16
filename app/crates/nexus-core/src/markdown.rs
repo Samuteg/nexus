@@ -1623,11 +1623,15 @@ pub fn parse_blocks(content: &str, frontmatter_end: usize) -> Vec<(usize, MdBloc
                         line += 1;
                         while i < lines.len() {
                             let row_line = lines[i].trim_end_matches('\r');
-                            line += 1;
                             match table_cells(row_line) {
                                 Some(row) => {
                                     rows.push(row);
                                     i += 1;
+                                    // Só a linha consumida como linha da tabela
+                                    // avança `line`; a linha que encerra a tabela
+                                    // fica para o próximo bloco com o número físico
+                                    // correto.
+                                    line += 1;
                                 }
                                 None => break,
                             }
@@ -1910,6 +1914,56 @@ mod block_tests {
     fn code_block_copy_text_keeps_line_breaks() {
         let lines = vec!["fn a()".to_string(), "fn b()".to_string()];
         assert_eq!(code_block_text(&lines), "fn a()\nfn b()");
+    }
+
+    #[test]
+    fn heading_after_table_keeps_physical_line() {
+        let note = "# Titulo\n| a | b |\n| --- | --- |\n| 1 | 2 |\n## Depois\n\n---\n- item\n";
+        let blocks = parse_blocks(note, 0);
+        let lines: Vec<usize> = blocks.iter().map(|(line, _)| *line).collect();
+        assert_eq!(lines, vec![0, 1, 4, 5, 6, 7, 8]);
+        assert!(matches!(
+            &blocks[2].1,
+            MdBlock::Heading { level: 2, text } if text == "Depois"
+        ));
+        assert!(matches!(blocks[4].1, MdBlock::Rule));
+        assert!(matches!(blocks[5].1, MdBlock::Bullet { .. }));
+    }
+
+    #[test]
+    fn blocks_after_two_tables_keep_physical_lines() {
+        let note = "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n| c |\n| --- |\n| 3 |\n## Fim\n\n";
+        let blocks = parse_blocks(note, 0);
+        let lines: Vec<usize> = blocks.iter().map(|(line, _)| *line).collect();
+        assert_eq!(lines, vec![0, 3, 4, 7, 8, 9]);
+        assert!(matches!(blocks[0].1, MdBlock::Table { .. }));
+        assert!(matches!(blocks[1].1, MdBlock::Blank));
+        assert!(matches!(blocks[2].1, MdBlock::Table { .. }));
+        assert!(matches!(&blocks[3].1, MdBlock::Heading { level: 2, text } if text == "Fim"));
+        assert!(matches!(blocks[4].1, MdBlock::Blank));
+    }
+
+    #[test]
+    fn heading_after_table_without_rows_keeps_physical_line() {
+        let note = "| a | b |\n| --- | --- |\n## Depois\n";
+        let blocks = parse_blocks(note, 0);
+        let lines: Vec<usize> = blocks.iter().map(|(line, _)| *line).collect();
+        assert_eq!(lines, vec![0, 2, 3]);
+        assert!(matches!(
+            &blocks[1].1,
+            MdBlock::Heading { level: 2, text } if text == "Depois"
+        ));
+        assert!(matches!(blocks[2].1, MdBlock::Blank));
+    }
+
+    #[test]
+    fn table_at_end_of_file_keeps_trailing_blank_line() {
+        let note = "| a |\n| --- |\n| 1 |\n";
+        let blocks = parse_blocks(note, 0);
+        let lines: Vec<usize> = blocks.iter().map(|(line, _)| *line).collect();
+        assert_eq!(lines, vec![0, 3]);
+        assert!(matches!(blocks[0].1, MdBlock::Table { .. }));
+        assert!(matches!(blocks[1].1, MdBlock::Blank));
     }
 }
 
