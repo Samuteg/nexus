@@ -704,9 +704,6 @@ pub struct WorkspaceView {
     ctx_menu: Option<CtxMenuState>,
     ctx_focus: Option<FocusHandle>,
     ctx_focus_pending: bool,
-    /// Semente dev (`--find-demo`, fatia 8): (query, replacement) para a
-    /// barra de find nascer aberta na captura --shot. Consumida uma vez.
-    find_demo: Option<(String, String)>,
     /// Histórico voltar/avançar entre abas (§2.5, espelho do egui).
     history: TabHistory,
     // Palette de comandos (§2.8, fatia 9): modelo puro em `palette.rs`; aqui
@@ -1108,7 +1105,6 @@ impl WorkspaceView {
             ctx_menu: None,
             ctx_focus: None,
             ctx_focus_pending: false,
-            find_demo: None,
             history: TabHistory::default(),
             palette: PaletteState::new(),
             palette_open: false,
@@ -2747,11 +2743,14 @@ impl WorkspaceView {
                 .text_color(theme.faint)
                 .child("Buscar ações…")
         } else {
-            div().text_size(tsz(&theme, 15.0)).child(format!(
-                "{}▍{}",
-                &self.palette.query[..cursor],
-                &self.palette.query[cursor..]
-            ))
+            div()
+                .text_size(tsz(&theme, 15.0))
+                .text_color(theme.text)
+                .child(format!(
+                    "{}▍{}",
+                    &self.palette.query[..cursor],
+                    &self.palette.query[cursor..]
+                ))
         };
         let header = div()
             .flex()
@@ -3114,11 +3113,10 @@ impl WorkspaceView {
                 .text_color(theme.faint)
                 .child("Pesquisar títulos, textos e #tags…")
         } else {
-            div().text_size(tsz(&theme, 15.0)).child(format!(
-                "{}▍{}",
-                &query[..cursor],
-                &query[cursor..]
-            ))
+            div()
+                .text_size(tsz(&theme, 15.0))
+                .text_color(theme.text)
+                .child(format!("{}▍{}", &query[..cursor], &query[cursor..]))
         };
         let mut header = div()
             .flex()
@@ -4212,25 +4210,6 @@ impl WorkspaceView {
         self.ctx_focus_pending = true;
     }
 
-    /// Dev para captura (`--find-demo`, fatia 8): a aba ativa nasce com a
-    /// barra de find aberta (query + replacement semeados, 1º match
-    /// selecionado). Aplicada uma vez, logo após a abertura inicial.
-    pub fn set_initial_find(&mut self, query: &str, replacement: &str) {
-        self.find_demo = Some((query.to_string(), replacement.to_string()));
-    }
-
-    fn apply_find_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((query, replacement)) = self.find_demo.take() else {
-            return;
-        };
-        if let Some(tab) = self.active_tab() {
-            let view = tab.view.clone();
-            view.update(cx, |editor, cx| {
-                editor.demo_open_find(&query, &replacement, window, cx);
-            });
-        }
-    }
-
     fn close_ctx_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ctx_menu.take().is_some() {
             self.ensure_sidebar_focus(window, cx);
@@ -4492,6 +4471,7 @@ impl WorkspaceView {
                             .border_1()
                             .border_color(theme.border)
                             .text_size(tsz(&theme, 13.0))
+                            .text_color(theme.text)
                             .child(field_text),
                     ),
             );
@@ -9316,10 +9296,12 @@ impl Render for WorkspaceView {
                     .cursor(CursorStyle::PointingHand)
                     .child(icon.element(15.0, color))
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_size(tsz(&theme, 12.0)).child(toast.text.clone())),
+                        div().flex().flex_col().child(
+                            div()
+                                .text_size(tsz(&theme, 12.0))
+                                .text_color(theme.text)
+                                .child(toast.text.clone()),
+                        ),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -9340,7 +9322,16 @@ impl Render for WorkspaceView {
                 }
                 stack = stack.child(card);
             }
-            let mut wrapper = div().relative().size_full().child(root).child(stack);
+            // Overlays/toasts são filhos DESTA divisória (irmãos da raiz,
+            // que já pinta `theme.text`): sem a cor aqui, o texto digitado
+            // neles (query da palette, campo do diálogo, título do toast)
+            // caía no preto padrão do GPUI no tema escuro.
+            let mut wrapper = div()
+                .relative()
+                .size_full()
+                .text_color(theme.text)
+                .child(root)
+                .child(stack);
             if let Some(overlay) = self.dialog_overlay(cx) {
                 wrapper = wrapper.child(overlay);
             }
@@ -9523,7 +9514,6 @@ impl RootView {
                 if daily {
                     ws.open_daily_note(window, cx);
                 }
-                ws.apply_find_demo(window, cx);
                 // Sessão §3.5 (fatia 15): relógio de autosave/journal e a
                 // semente dev dos banners, já com a aba inicial aberta.
                 ws.start_session_tick(window, cx);

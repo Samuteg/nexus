@@ -80,8 +80,7 @@ pub fn plan_remove_property(text: &str, key: &str) -> String {
 
 /// Troca do documento INTEIRO texto→`new_text` como UMA edição do funil:
 /// texto novo + o único `UndoRecord` que o desfazer aplica para voltar ao
-/// texto anterior (mesmo desenho do substituir-tudo do find, fatia 8).
-/// Um gesto de propriedade = um Ctrl+Z.
+/// texto anterior inteiro. Um gesto de propriedade = um Ctrl+Z.
 pub fn whole_document_edit(
     text: &str,
     new_text: &str,

@@ -88,7 +88,6 @@ struct Cli {
     tasks_project_seed: Option<String>,
     tasks_priority_seed: Option<String>,
     drag_demo: bool,
-    find_demo: bool,
     palette_tab: Option<palette::PaletteTab>,
     palette_query: Option<String>,
     settings_tab: Option<settings::SettingsTab>,
@@ -120,7 +119,6 @@ fn parse_cli() -> Cli {
     let mut tasks_project_seed: Option<String> = None;
     let mut tasks_priority_seed: Option<String> = None;
     let mut drag_demo = false;
-    let mut find_demo = false;
     let mut palette_tab: Option<palette::PaletteTab> = None;
     let mut palette_query: Option<String> = None;
     let mut settings_tab: Option<settings::SettingsTab> = None;
@@ -167,10 +165,6 @@ fn parse_cli() -> Cli {
             // Dev/smoke (DnD §2.3): árvore já com arraste em curso sobre alvo
             // válido, para a captura --shot mostrar o destaque sem gesto.
             drag_demo = true;
-        } else if arg == "--find-demo" {
-            // Dev/smoke (fatia 8): barra de find aberta sobre a nota demo
-            // dos painéis para a captura --shot (query "Bolo" → "Torta").
-            find_demo = true;
         } else if let Some(v) = arg.strip_prefix("--palette=") {
             // Dev/smoke (fatia 9): palette aberta na aba pedida para --shot.
             palette_tab = palette::PaletteTab::from_name(v);
@@ -243,7 +237,6 @@ fn parse_cli() -> Cli {
         tasks_project_seed,
         tasks_priority_seed,
         drag_demo,
-        find_demo,
         palette_tab,
         palette_query,
         settings_tab,
@@ -298,7 +291,6 @@ fn main() {
         None if args.bench
             || args.demo_widgets
             || args.panels
-            || args.find_demo
             || args.palette_tab.is_some()
             || args.search_modal_seed.is_some()
             || args.settings_tab.is_some()
@@ -308,7 +300,6 @@ fn main() {
             let file = if args.graph_large {
                 shell::graph_large_vault_dir().join("comeco.md")
             } else if (args.panels
-                || args.find_demo
                 || args.palette_tab.is_some()
                 || args.search_modal_seed.is_some()
                 || args.settings_tab.is_some()
@@ -340,7 +331,6 @@ fn main() {
                 ws_view.set_demo_widgets(true);
             }
             if args.panels
-                || args.find_demo
                 || args.palette_tab.is_some()
                 || args.search_modal_seed.is_some()
                 || args.settings_tab.is_some()
@@ -390,9 +380,6 @@ fn main() {
             }
             if args.ctx_menu_demo {
                 ws_view.set_initial_ctx_menu();
-            }
-            if args.find_demo {
-                ws_view.set_initial_find("Bolo", "Torta");
             }
             if let Some(tab) = args.palette_tab {
                 ws_view.set_initial_palette(tab, args.palette_query.as_deref().unwrap_or(""));

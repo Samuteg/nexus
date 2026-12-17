@@ -92,8 +92,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: PaletteCommand::Search,
         label: "Buscar em todo o vault",
-        // Sem atalho anunciado: Ctrl+F hoje é o find na nota; este comando
-        // abre o modal de busca (busca única, botão central da navbar).
+        // Sem atalho anunciado: não há find na nota; este comando abre o
+        // modal de busca (busca única, botão central da navbar).
         shortcut: "",
     },
     CommandSpec {
@@ -538,7 +538,7 @@ mod tests {
     fn command_table_is_exactly_the_egui_17() {
         // palette.rs:70-100 do egui: mesmo rótulo, mesmo atalho, mesma ordem.
         // Exceção deliberada (busca única): "Buscar em todo o vault" sem
-        // Ctrl+F — hoje Ctrl+F é o find na nota, e o comando abre o modal.
+        // atalho — não há find na nota; o comando abre o modal de busca.
         let expected: [(&str, &str); 17] = [
             ("Nova nota", "Ctrl+N"),
             ("Nova pasta", ""),
