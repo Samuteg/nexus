@@ -684,12 +684,9 @@ pub struct WorkspaceView {
     panel_focus: Option<FocusHandle>,
     panel_scroll: ScrollHandle,
     panel_shot_focus: bool,
-    // Sidebar de arquivos (§2.3, fatia 6): busca interna + ListNav da árvore.
-    // O teclado mora no div raiz da sidebar (track_focus), como no painel;
-    // `sidebar_search_mode` diz se as teclas editam a busca ou navegam.
-    sidebar_query: String,
-    sidebar_query_cursor: usize,
-    sidebar_search_mode: bool,
+    // Sidebar de arquivos (§2.3, fatia 6): ListNav da árvore. O teclado mora
+    // no div raiz da sidebar (track_focus), como no painel. A busca interna
+    // da sidebar saiu na busca única: pesquisar é só pelo modal da navbar.
     sidebar_focus: Option<FocusHandle>,
     tree_nav: ListNav,
     /// DnD da árvore (§2.3): máquina pura em `tree_drag.rs`; o gesto GPUI
@@ -718,6 +715,13 @@ pub struct WorkspaceView {
     palette: PaletteState,
     palette_open: bool,
     palette_focus_pending: bool,
+    // Modal de busca (busca única): a única porta de entrada de pesquisa no
+    // vault é o botão central da navbar abrindo este modal; query/hits/
+    // seleção moram no `panels` (reuso do antigo painel Search).
+    search_modal_open: bool,
+    search_modal_focus: Option<FocusHandle>,
+    search_modal_focus_pending: bool,
+    search_modal_scroll: ScrollHandle,
     // Settings (§2.10, fatia 10): modelo puro em `settings.rs`; aqui moram a
     // pintura (overlay) e o despacho. `settings_working` é o espelho vivo
     // aplicado pela tela (no vault demo ele anda sem gravar o perfil real,
@@ -873,35 +877,6 @@ fn flatten_tree(
             flatten_tree(&node.children, collapsed, depth + 1, out);
         }
     }
-}
-
-/// Filtro da busca da sidebar (§2.3, espelha `filter_tree_rows` do egui):
-/// mantém as linhas cujo nome casa (sem distinguir caixa) e todas as
-/// pastas ancestrais delas, para a árvore filtrada continuar navegável.
-/// Opera sobre as linhas visíveis (já achatadas); query vazia = tudo.
-fn filter_tree_rows(rows: &[TreeRow], query: &str) -> Vec<TreeRow> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return rows.to_vec();
-    }
-    let mut keep: HashSet<String> = HashSet::new();
-    for row in rows {
-        if row.name.to_lowercase().contains(&q) {
-            keep.insert(row.rel.clone());
-            let mut path = row.rel.as_str();
-            while let Some((parent, _)) = path.rsplit_once('/') {
-                if parent.is_empty() {
-                    break;
-                }
-                keep.insert(parent.to_string());
-                path = parent;
-            }
-        }
-    }
-    rows.iter()
-        .filter(|row| keep.contains(&row.rel))
-        .cloned()
-        .collect()
 }
 
 /// Fantasma que segue o cursor durante o DnD da árvore (§2.3): o GPUI pede
@@ -1087,7 +1062,7 @@ impl WorkspaceView {
         let restore_last = ws.last_note.filter(|rel| note_rels.contains(rel));
         let mut panels = PanelsState::default();
         panels.open = ws.right_open;
-        panels.active = PanelKind::from_key(&ws.sidebar).unwrap_or(PanelKind::Search);
+        panels.active = PanelKind::from_key(&ws.sidebar).unwrap_or(PanelKind::Tags);
         // Espelho das Settings para a tela (fatia 10), antes do `service`
         // se mover para o Self: tema/acento/escala vêm do tema APLICADO
         // (precedência flag/env da abertura), o resto do salvo.
@@ -1123,9 +1098,6 @@ impl WorkspaceView {
             panel_focus: None,
             panel_scroll: ScrollHandle::default(),
             panel_shot_focus: false,
-            sidebar_query: String::new(),
-            sidebar_query_cursor: 0,
-            sidebar_search_mode: false,
             sidebar_focus: None,
             tree_nav: ListNav::new(),
             tree_drag: TreeDragState::new(),
@@ -1141,6 +1113,10 @@ impl WorkspaceView {
             palette: PaletteState::new(),
             palette_open: false,
             palette_focus_pending: false,
+            search_modal_open: false,
+            search_modal_focus: None,
+            search_modal_focus_pending: false,
+            search_modal_scroll: ScrollHandle::default(),
             settings_ui: SettingsUiState::new(&settings_snapshot),
             settings_working: settings_snapshot,
             settings_open: false,
@@ -1573,11 +1549,11 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Linhas visíveis da árvore já filtradas pela busca da sidebar (§2.3).
+    /// Linhas visíveis da árvore (sem filtro: a busca mora no modal).
     fn filtered_tree_rows(&self) -> Vec<TreeRow> {
         let mut rows = Vec::new();
         flatten_tree(&self.tree, &self.collapsed, 0, &mut rows);
-        filter_tree_rows(&rows, &self.sidebar_query)
+        rows
     }
 
     fn ensure_sidebar_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1586,20 +1562,6 @@ impl WorkspaceView {
         }
         let fh = self.sidebar_focus.clone().unwrap();
         window.focus(&fh, cx);
-    }
-
-    /// Clique no campo de busca da sidebar: o teclado passa a editar a
-    /// query (as setas continuam movendo a seleção, como no painel Search).
-    fn on_sidebar_search_click(
-        &mut self,
-        _ev: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.sidebar_search_mode = true;
-        self.sidebar_query_cursor = self.sidebar_query.len();
-        self.ensure_sidebar_focus(window, cx);
-        cx.notify();
     }
 
     fn activate_tree_row(&mut self, row: &TreeRow, window: &mut Window, cx: &mut Context<Self>) {
@@ -1627,39 +1589,6 @@ impl WorkspaceView {
         }
         let rows = self.filtered_tree_rows();
         let n = rows.len();
-        if self.sidebar_search_mode {
-            match key {
-                "escape" => {
-                    self.sidebar_query.clear();
-                    self.sidebar_query_cursor = 0;
-                    self.tree_nav.reset();
-                    self.sidebar_search_mode = false;
-                }
-                "enter" => {
-                    if let Some(row) = rows.get(self.tree_nav.selected()).cloned() {
-                        self.activate_tree_row(&row, window, cx);
-                    }
-                }
-                "up" => {
-                    self.tree_nav.handle_key(n, ListNavKey::Up, true);
-                }
-                "down" => {
-                    self.tree_nav.handle_key(n, ListNavKey::Down, true);
-                }
-                "home" => {
-                    self.tree_nav.handle_key(n, ListNavKey::Home, true);
-                }
-                "end" => {
-                    self.tree_nav.handle_key(n, ListNavKey::End, true);
-                }
-                _ => {
-                    apply_text_key(&mut self.sidebar_query, &mut self.sidebar_query_cursor, ev);
-                    self.tree_nav.reset();
-                }
-            }
-            cx.notify();
-            return;
-        }
         match key {
             "up" => {
                 self.tree_nav.handle_key(n, ListNavKey::Up, true);
@@ -2050,7 +1979,11 @@ impl WorkspaceView {
     /// Algum modal já dono do teclado? (o `shortcuts_blocked` do egui,
     /// sem browser/settings, que o GPUI ainda não tem).
     fn palette_blocked(&self) -> bool {
-        self.dialog.is_some() || self.palette_open || self.ctx_menu.is_some() || self.settings_open
+        self.dialog.is_some()
+            || self.palette_open
+            || self.ctx_menu.is_some()
+            || self.settings_open
+            || self.search_modal_open
     }
 
     fn on_open_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
@@ -2063,12 +1996,15 @@ impl WorkspaceView {
     }
 
     /// Núcleo da abertura (sem janela, testável): zera query/seleção
-    /// guardando quem volta a receber o foco; a aba atual sobrevive.
+    /// guardando quem volta a receber o foco. Entra sempre em Ações: a
+    /// palette só lança comandos — buscar notas/links é só o modal da
+    /// navbar (busca única).
     fn try_open_palette(&mut self, return_focus: Option<FocusHandle>) -> bool {
         if self.palette_blocked() {
             return false;
         }
         self.palette.reset_for_open(return_focus);
+        self.palette.tab = PaletteTab::Commands;
         self.palette_open = true;
         self.palette_focus_pending = true;
         self.refresh_palette_caches();
@@ -2076,9 +2012,10 @@ impl WorkspaceView {
     }
 
     /// Dev para captura (`--palette=<aba>`, fatia 9): palette aberta já
-    /// na aba/query pedidas, sobre o vault de demonstração dos painéis.
-    pub fn set_initial_palette(&mut self, tab: PaletteTab, query: &str) {
-        self.palette.tab = tab;
+    /// com a query pedida, sobre o vault de demonstração. A aba pedida é
+    /// ignorada de propósito: palette é só comandos (busca única).
+    pub fn set_initial_palette(&mut self, _tab: PaletteTab, query: &str) {
+        self.palette.tab = PaletteTab::Commands;
         self.palette.query = query.to_string();
         self.palette.cursor = self.palette.query.len();
         self.palette.nav.reset();
@@ -2162,8 +2099,10 @@ impl WorkspaceView {
         }
     }
 
-    /// Linhas das três abas agora (como o `build_rows` do egui passava
-    /// pelo cache): comando/nota/link conforme a query vigente.
+    /// Linhas da palette agora: SÓ comandos. Notas/links não são mais
+    /// buscáveis aqui (busca única = modal da navbar); o cache de notas/
+    /// links continua alimentando o `build_rows` puro do modelo, mas a
+    /// casca filtra tudo que não for comando antes de pintar/escolher.
     fn palette_rows(&mut self) -> Vec<crate::palette::PaletteRow> {
         self.refresh_palette_caches();
         let query = self.palette.query.clone();
@@ -2174,6 +2113,9 @@ impl WorkspaceView {
             &recents,
             self.palette.links.as_ref().map(|(_, _, data)| data),
         )
+        .into_iter()
+        .filter(|row| row.kind == crate::palette::RowKind::Command)
+        .collect()
     }
 
     /// Enter na palette: a linha visível selecionada (presa ao tamanho),
@@ -2648,7 +2590,7 @@ impl WorkspaceView {
             PaletteOutcome::OpenRel(rel) => self.open_rel(&rel, window, cx),
             PaletteOutcome::OpenDialog(dialog) => self.open_dialog(dialog, cx),
             PaletteOutcome::OpenDaily => self.open_daily_note(window, cx),
-            PaletteOutcome::OpenSearchPanel => self.show_panel_kind(PanelKind::Search, window, cx),
+            PaletteOutcome::OpenSearchPanel => self.open_search_modal(window, cx),
             PaletteOutcome::SaveActive => {
                 // O erro (conflito/IO) fica no estado do editor e vira
                 // toast na drenagem do SaveFinished — sem toast duplicado.
@@ -2716,8 +2658,7 @@ impl WorkspaceView {
         match ks.key.as_str() {
             "escape" => self.close_palette(window, cx),
             "tab" => {
-                self.palette.cycle_tab(!ks.modifiers.shift);
-                cx.notify();
+                // Sem abas: a palette é só comandos (busca única no modal).
             }
             "up" | "down" | "home" | "end" => {
                 let len = {
@@ -2749,17 +2690,6 @@ impl WorkspaceView {
                 cx.notify();
             }
         }
-    }
-
-    fn on_palette_tab_click(
-        &mut self,
-        tab: PaletteTab,
-        _ev: &MouseDownEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.palette.set_tab(tab);
-        cx.notify();
     }
 
     fn on_palette_row_hover(
@@ -2815,7 +2745,7 @@ impl WorkspaceView {
             div()
                 .text_size(tsz(&theme, 15.0))
                 .text_color(theme.faint)
-                .child("Buscar notas, comandos e links…")
+                .child("Buscar ações…")
         } else {
             div().text_size(tsz(&theme, 15.0)).child(format!(
                 "{}▍{}",
@@ -2836,52 +2766,6 @@ impl WorkspaceView {
                     .child(count_label(visible.len())),
             )
             .child(widgets::kbd("ESC", &theme));
-
-        let mut tabs_row = div().flex().items_center().gap(px(8.0));
-        for (tab_kind, icon) in [
-            (PaletteTab::Notes, Icon::File),
-            (PaletteTab::Commands, Icon::Command),
-            (PaletteTab::Links, Icon::Link),
-        ] {
-            let active = tab == tab_kind;
-            tabs_row = tabs_row.child(
-                div()
-                    .id(ElementId::Name(format!("palette-tab-{tab_kind:?}").into()))
-                    .h(px(32.0))
-                    .px(px(12.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(if active { theme.border } else { theme.panel })
-                    .bg(if active {
-                        theme.accent_soft
-                    } else {
-                        theme.panel
-                    })
-                    .hover(|this| this.bg(theme.hover))
-                    .cursor(CursorStyle::PointingHand)
-                    .text_size(tsz(&theme, 12.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(if active { theme.strong } else { theme.muted })
-                    .child(icon.element(
-                        13.0,
-                        if active {
-                            theme.accent_text
-                        } else {
-                            theme.muted
-                        },
-                    ))
-                    .child(tab_kind.label())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev, window, cx| {
-                            this.on_palette_tab_click(tab_kind, ev, window, cx)
-                        }),
-                    ),
-            );
-        }
 
         let mut list_area = div().flex().flex_col().gap(px(6.0));
         if self.panels.is_building() {
@@ -3015,13 +2899,6 @@ impl WorkspaceView {
                     .text_color(theme.muted)
                     .child("navegar"),
             )
-            .child(widgets::kbd("Tab", &theme))
-            .child(
-                div()
-                    .text_size(tsz(&theme, 11.0))
-                    .text_color(theme.muted)
-                    .child("próximo grupo"),
-            )
             .child(div().flex_1())
             .child(
                 div()
@@ -3050,7 +2927,6 @@ impl WorkspaceView {
             )
             .child(header)
             .child(widgets::divider(&theme))
-            .child(tabs_row)
             .child(list_area)
             .child(widgets::divider(&theme))
             .child(footer);
@@ -3075,11 +2951,416 @@ impl WorkspaceView {
         )
     }
 
+    // ---------- Modal de busca (busca única)
+
+    /// Algum modal já dono do teclado para a busca não abrir por cima?
+    fn search_modal_blocked(&self) -> bool {
+        self.dialog.is_some()
+            || self.palette_open
+            || self.ctx_menu.is_some()
+            || self.settings_open
+            || self.search_modal_open
+    }
+
+    /// Núcleo da abertura (sem janela, testável): marca aberta e pede o
+    /// foco no próximo render (mesmo padrão da palette).
+    fn try_open_search_modal(&mut self) -> bool {
+        if self.search_modal_blocked() {
+            return false;
+        }
+        self.search_modal_open = true;
+        self.search_modal_focus_pending = true;
+        true
+    }
+
+    fn open_search_modal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.try_open_search_modal() {
+            cx.notify();
+        }
+    }
+
+    /// Fechamento sem janela (testável): devolve se estava aberto.
+    fn search_modal_close_state(&mut self) -> bool {
+        let was = self.search_modal_open;
+        self.search_modal_open = false;
+        was
+    }
+
+    fn close_search_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_modal_close_state() {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Dev para captura (`--search-modal=<query>`): modal aberto já com a
+    /// query semeada sobre o vault demo.
+    pub fn set_initial_search_modal(&mut self, query: &str) {
+        self.panels.set_query(query);
+        self.search_modal_open = true;
+        self.search_modal_focus_pending = true;
+    }
+
+    /// Teclado do modal (foco dele): ↑↓/Home/End na lista de hits, Enter
+    /// abre a nota selecionada, Esc fecha devolvendo o foco, o resto
+    /// edita a query (mesma edição do antigo painel Search, no `panels`).
+    fn on_search_modal_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.search_modal_open {
+            return;
+        }
+        let ks = &ev.keystroke;
+        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+            return;
+        }
+        match ks.key.as_str() {
+            "escape" => self.close_search_modal(window, cx),
+            "up" => {
+                self.panels.handle_search_nav_key(ListNavKey::Up);
+                cx.notify();
+            }
+            "down" => {
+                self.panels.handle_search_nav_key(ListNavKey::Down);
+                cx.notify();
+            }
+            "home" => {
+                self.panels.handle_search_nav_key(ListNavKey::Home);
+                cx.notify();
+            }
+            "end" => {
+                self.panels.handle_search_nav_key(ListNavKey::End);
+                cx.notify();
+            }
+            "enter" => {
+                if let Some(rel) = self.panels.selected_hit_rel() {
+                    self.search_modal_close_state();
+                    self.open_rel(&rel, window, cx);
+                }
+                cx.notify();
+            }
+            "backspace" => {
+                self.panels.backspace_query();
+                cx.notify();
+            }
+            "delete" => {
+                self.panels.delete_query();
+                cx.notify();
+            }
+            "left" => {
+                self.panels.query_cursor_left();
+                cx.notify();
+            }
+            "right" => {
+                self.panels.query_cursor_right();
+                cx.notify();
+            }
+            _ => {
+                // Mesma inserção do antigo painel Search (`insert_query`
+                // no `panels`, com reset da seleção).
+                if let Some(chars) = &ks.key_char {
+                    let text: String = chars.chars().filter(|c| !c.is_control()).collect();
+                    if !text.is_empty() {
+                        self.panels.insert_query(&text);
+                    }
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_search_modal_backdrop_click(
+        &mut self,
+        _ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_search_modal(window, cx);
+    }
+
+    /// Overlay modal da busca única: backdrop que fecha ao clicar fora,
+    /// cartão de 680px no topo (como a palette), campo com foco próprio e
+    /// hits do `panels` (serviço §3.1: títulos, textos e #tags). Vazio e
+    /// sem-resultados são mensagens explícitas dentro do cartão.
+    fn search_modal_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if !self.search_modal_open {
+            return None;
+        }
+        let theme = self.theme.clone();
+        let backdrop_color = {
+            let mut color = theme.bg;
+            color.a = 0.55;
+            color
+        };
+        let width = (window.viewport_size().width - px(48.0)).min(px(680.0));
+        let query = self.panels.query.clone();
+        let cursor = self.panels.query_cursor.min(query.len());
+        let hits_len = self.panels.hits.len();
+        self.panels.search_nav.clamp(hits_len);
+        let selected = self.panels.search_nav.selected();
+        let building = self.panels.building_status();
+        let active_rel = self.active_tab().map(|t| t.rel.clone());
+
+        let field = if query.is_empty() {
+            div()
+                .text_size(tsz(&theme, 15.0))
+                .text_color(theme.faint)
+                .child("Pesquisar títulos, textos e #tags…")
+        } else {
+            div().text_size(tsz(&theme, 15.0)).child(format!(
+                "{}▍{}",
+                &query[..cursor],
+                &query[cursor..]
+            ))
+        };
+        let mut header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(Icon::Search.element(14.0, theme.muted))
+            .child(div().flex_1().child(field));
+        if hits_len > 0 {
+            header = header.child(
+                div()
+                    .text_size(tsz(&theme, 11.0))
+                    .text_color(theme.muted)
+                    .child(count_label(hits_len)),
+            );
+        }
+        header = header.child(widgets::kbd("ESC", &theme));
+
+        let mut body = div().flex().flex_col().gap(px(6.0));
+        if building.is_some() {
+            body = body.child(
+                div()
+                    .py(px(10.0))
+                    .text_size(tsz(&theme, 13.0))
+                    .text_color(theme.muted)
+                    .child("Indexando o vault…"),
+            );
+        } else if query.trim().is_empty() {
+            body = body.child(
+                div()
+                    .py(px(10.0))
+                    .text_size(tsz(&theme, 13.0))
+                    .text_color(theme.muted)
+                    .child("Digite para pesquisar títulos, textos e #tags."),
+            );
+        } else if matches!(self.panels.search_status(), PanelStatus::Empty) {
+            body = body
+                .child(
+                    div()
+                        .py(px(10.0))
+                        .text_size(tsz(&theme, 13.0))
+                        .text_color(theme.strong)
+                        .child(format!("Nenhum resultado para “{query}”.")),
+                )
+                .child(
+                    div()
+                        .text_size(tsz(&theme, 12.0))
+                        .text_color(theme.muted)
+                        .child("Tente outra palavra ou busque por uma #tag."),
+                );
+        } else {
+            let mut list = div()
+                .id("nexus-gpui-search-modal-list")
+                .max_h(px(360.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.search_modal_scroll)
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            let hits = self.panels.hits.clone();
+            for (i, hit) in hits.iter().enumerate() {
+                let is_selected = i == selected;
+                let snippet = one_line_truncate(&hit.snippet, 90);
+                let subtitle = if snippet.is_empty() {
+                    hit.rel.clone()
+                } else {
+                    snippet
+                };
+                let rel = hit.rel.clone();
+                let is_active = active_rel.as_deref() == Some(hit.rel.as_str());
+                list = list.child(
+                    div()
+                        .id(ElementId::Name(format!("search-modal-row-{i}").into()))
+                        .h(px(46.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(if is_selected {
+                            theme.accent_soft
+                        } else {
+                            theme.card
+                        })
+                        .hover(|this| this.bg(theme.hover))
+                        .cursor(CursorStyle::PointingHand)
+                        .child(
+                            div()
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .flex_shrink(0.0)
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(if is_selected {
+                                    theme.accent
+                                } else {
+                                    theme.hover
+                                })
+                                .child(Icon::File.element(
+                                    13.0,
+                                    if is_selected {
+                                        theme.on_accent
+                                    } else {
+                                        theme.muted
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(tsz(&theme, 13.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if is_selected {
+                                            theme.accent_text
+                                        } else {
+                                            theme.text
+                                        })
+                                        .child(hit.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(tsz(&theme, 11.0))
+                                        .text_color(theme.muted)
+                                        .child(subtitle),
+                                ),
+                        )
+                        .child(if is_active {
+                            div()
+                                .text_size(tsz(&theme, 12.0))
+                                .text_color(theme.accent_text)
+                                .child("aberta")
+                        } else if is_selected {
+                            div()
+                                .text_size(tsz(&theme, 13.0))
+                                .text_color(theme.muted)
+                                .child("↩")
+                        } else {
+                            div()
+                        })
+                        .on_mouse_move(cx.listener(move |this, _ev, _window, cx| {
+                            if this.panels.search_nav.selected() != i {
+                                this.panels.search_nav.select(i);
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, window, cx| {
+                                this.panels.search_nav.select(i);
+                                this.search_modal_close_state();
+                                let rel = rel.clone();
+                                this.open_rel(&rel, window, cx);
+                            }),
+                        ),
+                );
+            }
+            body = body.child(list);
+        }
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(widgets::kbd("↑↓", &theme))
+            .child(
+                div()
+                    .text_size(tsz(&theme, 11.0))
+                    .text_color(theme.muted)
+                    .child("navegar"),
+            )
+            .child(widgets::kbd("Enter", &theme))
+            .child(
+                div()
+                    .text_size(tsz(&theme, 11.0))
+                    .text_color(theme.muted)
+                    .child("abrir"),
+            )
+            .child(widgets::kbd("Esc", &theme))
+            .child(
+                div()
+                    .text_size(tsz(&theme, 11.0))
+                    .text_color(theme.muted)
+                    .child("fechar"),
+            );
+
+        let mut card = div()
+            .id("nexus-gpui-search-modal")
+            .w(width)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(theme.card)
+            .border_1()
+            .border_color(theme.border)
+            .on_key_down(cx.listener(Self::on_search_modal_key))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(header)
+            .child(widgets::divider(&theme))
+            .child(body)
+            .child(widgets::divider(&theme))
+            .child(footer);
+        if let Some(handle) = &self.search_modal_focus {
+            let handle = handle.clone();
+            card = card.track_focus(&handle);
+        }
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(backdrop_color)
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(64.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(Self::on_search_modal_backdrop_click),
+                )
+                .child(card),
+        )
+    }
+
     // ---------- Settings (§2.10, fatia 10)
 
     /// Algum modal dono do teclado além das próprias Settings?
     fn settings_blocked(&self) -> bool {
-        self.dialog.is_some() || self.palette_open || self.ctx_menu.is_some()
+        self.dialog.is_some()
+            || self.palette_open
+            || self.ctx_menu.is_some()
+            || self.search_modal_open
     }
 
     /// Núcleo da abertura (sem janela, testável): ressincroniza o espelho e
@@ -3952,7 +4233,6 @@ impl WorkspaceView {
 
     fn close_ctx_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ctx_menu.take().is_some() {
-            self.sidebar_search_mode = false;
             self.ensure_sidebar_focus(window, cx);
             cx.notify();
         }
@@ -3984,13 +4264,11 @@ impl WorkspaceView {
                     self.refresh_tree();
                     self.push_toast(ToastKind::Success, "Nota duplicada", Some(new_rel));
                     self.persist_workspace(cx);
-                    self.sidebar_search_mode = false;
                     self.ensure_sidebar_focus(window, cx);
                     cx.notify();
                 }
                 Err(message) => {
                     self.push_toast(ToastKind::Error, "Não foi possível duplicar", Some(message));
-                    self.sidebar_search_mode = false;
                     self.ensure_sidebar_focus(window, cx);
                     cx.notify();
                 }
@@ -5377,15 +5655,10 @@ impl WorkspaceView {
             return;
         }
         match self.panels.active {
-            PanelKind::Search => {
-                if let Some(rel) = self.panels.selected_hit_rel() {
-                    self.open_rel(&rel, window, cx);
-                }
-            }
             PanelKind::Tags => {
                 if let Some(tag) = self.panels.selected_tag() {
                     self.panels.apply_tag(&tag);
-                    self.focus_panel(window, cx);
+                    self.open_search_modal(window, cx);
                 }
             }
             PanelKind::Outline => {
@@ -5512,32 +5785,9 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
-            "backspace" if self.panels.active == PanelKind::Search => {
-                self.panels.backspace_query();
-            }
-            "delete" if self.panels.active == PanelKind::Search => {
-                self.panels.delete_query();
-            }
-            "left" if self.panels.active == PanelKind::Search => {
-                self.panels.query_cursor_left();
-            }
-            "right" if self.panels.active == PanelKind::Search => {
-                self.panels.query_cursor_right();
-            }
-            _ => {
-                if self.panels.active == PanelKind::Search
-                    && !ks.modifiers.control
-                    && !ks.modifiers.alt
-                    && !ks.modifiers.platform
-                {
-                    if let Some(chars) = &ks.key_char {
-                        let text: String = chars.chars().filter(|c| !c.is_control()).collect();
-                        if !text.is_empty() {
-                            self.panels.insert_query(&text);
-                        }
-                    }
-                }
-            }
+            // A query de busca não se edita mais aqui: o único campo de
+            // busca é o do modal (`on_search_modal_key`).
+            _ => {}
         }
         cx.notify();
     }
@@ -5724,16 +5974,6 @@ impl WorkspaceView {
                     .gap(px(10.0))
                     .px(px(10.0))
                     .py(px(10.0))
-                    .child(widgets::ghost_button(
-                        "demo-search",
-                        "Buscar no vault… (exemplo)",
-                        &theme,
-                        false,
-                        cx.listener(|this, _ev, _window, cx| {
-                            this.demo_status = "busca de exemplo (sem índice ainda)".to_string();
-                            cx.notify();
-                        }),
-                    ))
                     .child(widgets::section_label("Favoritos", &theme))
                     .child(favorites_col)
                     .child(widgets::section_label("Tags", &theme))
@@ -5871,7 +6111,6 @@ impl WorkspaceView {
             for &kind in kinds {
                 row = row.child(widgets::ghost_button(
                     match kind {
-                        PanelKind::Search => "panel-sel-search",
                         PanelKind::Tags => "panel-sel-tags",
                         PanelKind::Outline => "panel-sel-outline",
                         PanelKind::Connections => "panel-sel-connections",
@@ -5894,10 +6133,12 @@ impl WorkspaceView {
             row
         };
         selector = selector
-            .child(add_kind_row(&[PanelKind::Search, PanelKind::Tags]))
-            .child(add_kind_row(&[PanelKind::Outline, PanelKind::Connections]))
-            .child(add_kind_row(&[PanelKind::Favorites, PanelKind::Today]))
-            .child(add_kind_row(&[PanelKind::Tasks]))
+            .child(add_kind_row(&[PanelKind::Tags, PanelKind::Outline]))
+            .child(add_kind_row(&[
+                PanelKind::Connections,
+                PanelKind::Favorites,
+            ]))
+            .child(add_kind_row(&[PanelKind::Today, PanelKind::Tasks]))
             .child(widgets::divider(&theme));
 
         // Conteúdo do painel ativo.
@@ -5914,14 +6155,6 @@ impl WorkspaceView {
             content = content.child(widgets::loading_state("Indexando o vault…", body, &theme));
         } else {
             match self.panels.active {
-                PanelKind::Search => {
-                    content = content.child(self.search_panel_content(
-                        &theme,
-                        panel_focused,
-                        &active_rel,
-                        cx,
-                    ));
-                }
                 PanelKind::Tags => {
                     content = self.tags_panel_content(content, &theme, panel_focused, cx);
                 }
@@ -6029,120 +6262,6 @@ impl WorkspaceView {
             panel = panel.track_focus(handle);
         }
         panel
-    }
-
-    fn search_panel_content(
-        &mut self,
-        theme: &Theme,
-        panel_focused: bool,
-        active_rel: &Option<String>,
-        cx: &mut Context<Self>,
-    ) -> impl gpui::IntoElement {
-        let theme = theme.clone();
-        let query = self.panels.query.clone();
-        let cursor = self.panels.query_cursor.min(query.len());
-        let field_text = if query.is_empty() {
-            None
-        } else {
-            Some(format!("{}▍{}", &query[..cursor], &query[cursor..]))
-        };
-        let field = div()
-            .id("panel-search-field")
-            .h(px(38.0))
-            .w_full()
-            .flex()
-            .items_center()
-            .px(px(12.0))
-            .rounded(px(8.0))
-            .bg(theme.bg)
-            .border_1()
-            .border_color(theme.border)
-            .text_size(tsz(&theme, 13.0))
-            .child(match field_text {
-                Some(text) => div().child(text),
-                None => div()
-                    .text_color(theme.faint)
-                    .child("Buscar títulos, textos e #tags…"),
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _ev, window, cx| {
-                    this.focus_panel(window, cx);
-                }),
-            );
-
-        let mut col = div().flex().flex_col().gap(px(8.0)).child(field);
-        match self.panels.search_status() {
-            PanelStatus::Building { .. } => {}
-            PanelStatus::Empty if query.trim().is_empty() => {
-                col = col
-                    .child(
-                        div()
-                            .text_size(tsz(&theme, 12.0))
-                            .text_color(theme.muted)
-                            .child("Digite para pesquisar em todo o vault."),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(widgets::kbd("Ctrl+F", &theme))
-                            .child(
-                                div()
-                                    .text_size(tsz(&theme, 11.0))
-                                    .text_color(theme.faint)
-                                    .child("abre a busca"),
-                            ),
-                    );
-            }
-            PanelStatus::Empty => {
-                col = col.child(widgets::empty_state(
-                    Icon::Search,
-                    "Nada encontrado",
-                    "Tente outra palavra ou busque por uma #tag.",
-                    &theme,
-                ));
-            }
-            PanelStatus::Ready => {
-                col = col.child(
-                    div()
-                        .text_size(tsz(&theme, 11.0))
-                        .text_color(theme.faint)
-                        .child(format!(
-                            "{} resultado(s) para “{}”",
-                            self.panels.hits.len(),
-                            query
-                        )),
-                );
-                let hits = self.panels.hits.clone();
-                let selected = self.panels.search_nav.selected();
-                for (i, hit) in hits.iter().enumerate() {
-                    let snippet = one_line_truncate(&hit.snippet, 90);
-                    let subtitle = if snippet.is_empty() {
-                        hit.rel.clone()
-                    } else {
-                        snippet
-                    };
-                    let rel = hit.rel.clone();
-                    col = col.child(widgets::list_row_dyn(
-                        ElementId::Name(format!("panel-search-{i}").into()),
-                        &hit.title,
-                        Some(&subtitle),
-                        active_rel.as_deref() == Some(hit.rel.as_str()),
-                        panel_focused && i == selected,
-                        0.0,
-                        &theme,
-                        cx.listener(move |this, _ev, window, cx| {
-                            this.panels.search_nav.select(i);
-                            let rel = rel.clone();
-                            this.open_rel(&rel, window, cx);
-                        }),
-                    ));
-                }
-            }
-        }
-        col
     }
 
     fn tags_panel_content(
@@ -7092,8 +7211,7 @@ impl WorkspaceView {
                 )),
         );
         rail = rail.child(div().w(px(24.0)).h(px(1.0)).bg(theme.border_soft));
-        let kinds: [(&'static str, Icon, PanelKind); 7] = [
-            ("rail-search", Icon::Search, PanelKind::Search),
+        let kinds: [(&'static str, Icon, PanelKind); 6] = [
             ("rail-tags", Icon::Tag, PanelKind::Tags),
             ("rail-outline", Icon::ListTree, PanelKind::Outline),
             ("rail-connections", Icon::Network, PanelKind::Connections),
@@ -8242,6 +8360,19 @@ impl Render for WorkspaceView {
                 }
             }
         }
+        // Foco do modal de busca recém-aberto: mesmo padrão (nasce no
+        // render, quando o cartão já está rastreado).
+        if self.search_modal_focus_pending {
+            self.search_modal_focus_pending = false;
+            if self.search_modal_open && self.search_modal_focus.is_none() {
+                self.search_modal_focus = Some(cx.focus_handle());
+            }
+            if self.search_modal_open {
+                if let Some(handle) = self.search_modal_focus.clone() {
+                    window.focus(&handle, cx);
+                }
+            }
+        }
         // Foco do canvas do grafo recém-aberto (mesmo padrão): o handle
         // nasce aqui, quando o canvas já está rastreado.
         if self.graph_focus_pending {
@@ -8278,11 +8409,10 @@ impl Render for WorkspaceView {
         let filtered_len = rows.len();
         self.tree_nav.clamp(filtered_len);
         let tree_selected = self.tree_nav.selected();
-        let tree_keyboard_active = !self.sidebar_search_mode
-            && self
-                .sidebar_focus
-                .as_ref()
-                .is_some_and(|h| h.is_focused(window));
+        let tree_keyboard_active = self
+            .sidebar_focus
+            .as_ref()
+            .is_some_and(|h| h.is_focused(window));
         let active_rel = self.active_tab().map(|t| t.rel.clone());
         let mut tree_div = div()
             .id("nexus-tree-scroll")
@@ -8389,7 +8519,6 @@ impl Render for WorkspaceView {
                     MouseButton::Left,
                     cx.listener(move |this, _ev, window, cx| {
                         this.tree_nav.select(row_idx);
-                        this.sidebar_search_mode = false;
                         this.tree_drag.reset_if_cancelled();
                         this.ensure_sidebar_focus(window, cx);
                         cx.notify();
@@ -8397,7 +8526,6 @@ impl Render for WorkspaceView {
                 )
                 .on_click(cx.listener(move |this, _ev, window, cx| {
                     this.tree_nav.select(row_idx);
-                    this.sidebar_search_mode = false;
                     this.ensure_sidebar_focus(window, cx);
                     if is_dir {
                         this.toggle_dir(&rel_click, cx);
@@ -8548,96 +8676,34 @@ impl Render for WorkspaceView {
                 }));
             tree_div = tree_div.child(strip);
         }
-        if filtered_len == 0 {
-            if !self.sidebar_query.trim().is_empty() {
-                tree_div = tree_div.child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(16.0))
-                        .text_size(tsz(&theme, 12.0))
-                        .text_color(theme.muted)
-                        .child("Nenhuma nota correspondente"),
-                );
-            } else if all_rows_len == 0 {
-                tree_div = tree_div.child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(16.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(tsz(&theme, 13.0))
-                                .text_color(theme.strong)
-                                .child("Vazio"),
-                        )
-                        .child(
-                            div()
-                                .text_size(tsz(&theme, 12.0))
-                                .text_color(theme.muted)
-                                .child("Crie sua primeira nota para começar"),
-                        )
-                        .child(widgets::primary_button(
-                            "sidebar-empty-new-note",
-                            "Nova nota",
-                            &theme,
-                            cx.listener(Self::on_new_note_action),
-                        )),
-                );
-            }
+        if filtered_len == 0 && all_rows_len == 0 {
+            tree_div = tree_div.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(tsz(&theme, 13.0))
+                            .text_color(theme.strong)
+                            .child("Vazio"),
+                    )
+                    .child(
+                        div()
+                            .text_size(tsz(&theme, 12.0))
+                            .text_color(theme.muted)
+                            .child("Crie sua primeira nota para começar"),
+                    )
+                    .child(widgets::primary_button(
+                        "sidebar-empty-new-note",
+                        "Nova nota",
+                        &theme,
+                        cx.listener(Self::on_new_note_action),
+                    )),
+            );
         }
-
-        // Campo de busca da sidebar (§2.3): clique foca e o teclado edita a
-        // query no handler da raiz (modo busca); vazio mostra o hint do egui.
-        let query_cursor = self.sidebar_query_cursor.min(self.sidebar_query.len());
-        let (query_text, query_color) = if self.sidebar_query.is_empty() {
-            (
-                if self.sidebar_search_mode {
-                    "▍".to_string()
-                } else {
-                    "Buscar notas".to_string()
-                },
-                theme.faint,
-            )
-        } else if self.sidebar_search_mode {
-            (
-                format!(
-                    "{}▍{}",
-                    &self.sidebar_query[..query_cursor],
-                    &self.sidebar_query[query_cursor..]
-                ),
-                theme.text,
-            )
-        } else {
-            (self.sidebar_query.clone(), theme.text)
-        };
-        let search_block = div().px(px(12.0)).pt(px(10.0)).pb(px(6.0)).child(
-            div()
-                .id("sidebar-search")
-                .h(px(32.0))
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(10.0))
-                .rounded(px(8.0))
-                .bg(theme.bg)
-                .border_1()
-                .border_color(theme.border_soft)
-                .child(Icon::Search.element(14.0, theme.muted))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(tsz(&theme, 13.0))
-                        .text_color(query_color)
-                        .child(query_text),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(Self::on_sidebar_search_click),
-                ),
-        );
 
         let mut sidebar = div()
             .id("nexus-gpui-sidebar")
@@ -8661,7 +8727,6 @@ impl Render for WorkspaceView {
                     .text_size(tsz(&theme, 13.0))
                     .child(self.vault_name.clone()),
             )
-            .child(search_block)
             .child({
                 let action_chip = |id: &'static str,
                                    icon: Icon,
@@ -8734,11 +8799,7 @@ impl Render for WorkspaceView {
                     .border_color(theme.border)
                     .text_size(tsz(&theme, 11.0))
                     .text_color(theme.faint)
-                    .child(if self.sidebar_query.trim().is_empty() {
-                        format!("{} notas · Armazenamento local", self.notes_count)
-                    } else {
-                        format!("{} itens · Armazenamento local", filtered_len)
-                    }),
+                    .child(format!("{} notas · Armazenamento local", self.notes_count)),
             );
         sidebar = sidebar.on_key_down(cx.listener(Self::on_sidebar_key));
         if let Some(handle) = &self.sidebar_focus {
@@ -8901,8 +8962,8 @@ impl Render for WorkspaceView {
         // a casca — grade de 3 zonas espelhando o protótipo: marca à esquerda,
         // busca central, perfil/vault à direita. Os botões antigos "Nota de
         // hoje"/"Buscar" saíram da barra (a nota diária continua pela paleta
-        // e pelo painel Hoje; a busca é a própria barra central, que abre o
-        // painel Search existente). O restante do layout começa abaixo dela
+        // e pelo painel Hoje; a busca é a própria barra central, única porta
+        // de entrada, que abre o modal de busca). O restante do layout começa abaixo dela
         // (ver montagem da raiz: a navbar é irmã da linha sidebar+miolo).
         // Logo por tema, sem cor solta: escuro = bloco `accent` + "N" em
         // `on_accent`; claro = tile `accent_soft` sólido + "N" em
@@ -8964,9 +9025,7 @@ impl Render for WorkspaceView {
                 )
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _ev, window, cx| {
-                        this.show_panel_kind(PanelKind::Search, window, cx)
-                    }),
+                    cx.listener(|this, _ev, window, cx| this.open_search_modal(window, cx)),
                 ),
         );
         // Direita: a casca GPUI é local (sem login de usuário), então o
@@ -9293,6 +9352,9 @@ impl Render for WorkspaceView {
             }
             if let Some(settings) = self.settings_overlay(window, cx) {
                 wrapper = wrapper.child(settings);
+            }
+            if let Some(search) = self.search_modal_overlay(window, cx) {
+                wrapper = wrapper.child(search);
             }
             wrapper
         }
@@ -9920,42 +9982,6 @@ mod tests {
         }
     }
 
-    fn tree_row(rel: &str, name: &str, is_dir: bool, depth: usize) -> TreeRow {
-        TreeRow {
-            rel: rel.to_string(),
-            name: name.to_string(),
-            is_dir,
-            depth,
-        }
-    }
-
-    #[test]
-    fn filter_tree_rows_keeps_matches_and_ancestors() {
-        let rows = vec![
-            tree_row("receitas", "receitas", true, 0),
-            tree_row("receitas/bolo.md", "bolo.md", false, 1),
-            tree_row("receitas/sopa.md", "sopa.md", false, 1),
-            tree_row("viagem.md", "viagem.md", false, 0),
-        ];
-        // Query vazia (ou só espaços): tudo, na ordem.
-        assert_eq!(filter_tree_rows(&rows, "").len(), 4);
-        assert_eq!(filter_tree_rows(&rows, "   ").len(), 4);
-        // Match na nota: mantém a nota e a pasta ancestral, cai o resto.
-        let kept = filter_tree_rows(&rows, "BOLO");
-        let rels: Vec<&str> = kept.iter().map(|r| r.rel.as_str()).collect();
-        assert_eq!(rels, vec!["receitas", "receitas/bolo.md"]);
-        // Match na raiz: só ela.
-        let kept = filter_tree_rows(&rows, "viagem");
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].rel, "viagem.md");
-        // Match só na pasta: a pasta fica, os filhos não vêm de brinde.
-        let kept = filter_tree_rows(&rows, "receitas");
-        let rels: Vec<&str> = kept.iter().map(|r| r.rel.as_str()).collect();
-        assert_eq!(rels, vec!["receitas"]);
-        // Sem match: vazio (a tela mostra "Nenhuma nota correspondente").
-        assert!(filter_tree_rows(&rows, "xyz").is_empty());
-    }
-
     #[test]
     fn create_vault_at_seeds_and_numbers_collisions() {
         let parent = temp_parent("create");
@@ -10524,21 +10550,28 @@ mod tests {
         assert!(!ws.try_open_palette(None));
         assert!(ws.palette_open);
 
-        // Aba Notas com query: título/rel em lowercase pelo índice.
+        // Busca única: a palette abre em Ações e só lista comandos — nada
+        // de notas/links por aqui (isso é o modal de busca da navbar).
+        assert_eq!(ws.palette.tab, PaletteTab::Commands);
         ws.palette.query = "rece".to_string();
         ws.palette.cursor = 4;
         let rows = ws.palette_rows();
-        let visible = rows_for_tab(&rows, PaletteTab::Notes);
-        assert_eq!(visible.len(), 1);
-        // O título do índice é o stem do rel (title_from_rel no serviço).
-        assert_eq!(rows[visible[0]].label, "receitas");
-        assert_eq!(
-            rows[visible[0]].action,
-            PaletteAction::Open("receitas.md".to_string())
+        assert!(
+            rows.iter()
+                .all(|r| r.kind == crate::palette::RowKind::Command),
+            "palette_rows só devolve comandos"
+        );
+        assert!(
+            rows_for_tab(&rows, PaletteTab::Notes).is_empty(),
+            "aba Notas não lista mais nada"
+        );
+        assert!(
+            rows_for_tab(&rows, PaletteTab::Links).is_empty(),
+            "aba Links não lista mais nada"
         );
 
         // Aba Ações filtrada: Enter escolhe "Nova nota" e fecha.
-        ws.palette.set_tab(PaletteTab::Commands);
+        ws.palette.tab = PaletteTab::Commands;
         ws.palette.query = "nova".to_string();
         ws.palette.nav.reset();
         let (action, _) = ws.pick_palette_action().expect("há comando para nova");
@@ -10762,9 +10795,32 @@ mod tests {
         let (mut ws, _dir) = seeded_ws("pal-initial");
         ws.set_initial_palette(PaletteTab::Links, "via");
         assert!(ws.palette_open);
-        assert_eq!(ws.palette.tab, PaletteTab::Links);
+        // A aba pedida é ignorada: dev abre em Ações (só comandos).
+        assert_eq!(ws.palette.tab, PaletteTab::Commands);
         assert_eq!(ws.palette.query, "via");
         assert!(ws.palette_focus_pending);
+    }
+
+    #[test]
+    fn search_modal_opens_once_blocks_palette_and_closes() {
+        let (mut ws, _dir) = seeded_ws("search-modal");
+        assert!(ws.try_open_search_modal());
+        assert!(ws.search_modal_open);
+        assert!(ws.search_modal_focus_pending);
+        assert!(!ws.try_open_search_modal(), "já aberto não reabre");
+        assert!(
+            !ws.try_open_palette(None),
+            "modal aberto bloqueia a palette"
+        );
+        assert!(ws.search_modal_close_state());
+        assert!(!ws.search_modal_open);
+        assert!(!ws.search_modal_close_state(), "fechar 2x é no-op");
+        // Com a palette aberta, o modal também não abre por cima.
+        assert!(ws.try_open_palette(None));
+        assert!(
+            !ws.try_open_search_modal(),
+            "palette aberta bloqueia o modal"
+        );
     }
 
     // ---------- Settings (§2.10, fatia 10) ----------

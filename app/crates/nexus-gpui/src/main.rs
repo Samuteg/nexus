@@ -3,7 +3,7 @@
 //! F2: spike do editor. F3: casca P0 mínima (Welcome + workspace com
 //! sidebar/abas/estado, modo leitura).
 //!
-//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=search|tags|outline|connections|favorites|today|tasks] [--search=<query>] [--tasks-done] [--tasks-project=<nome>] [--tasks-priority=<all|high|medium|low|none>] [--palette=<notes|actions|links>] [--palette-query=<texto>] [--settings=<appearance|editor|general>] [--settings-accent=<0-3>] [--graph] [--graph-large] [--graph-orphans] [--session=conflict|external|recovery|save-error]`
+//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=tags|outline|connections|favorites|today|tasks] [--search=<query>] [--search-modal=<query>] [--tasks-done] [--tasks-project=<nome>] [--tasks-priority=<all|high|medium|low|none>] [--palette=<notes|actions|links>] [--palette-query=<texto>] [--settings=<appearance|editor|general>] [--settings-accent=<0-3>] [--graph] [--graph-large] [--graph-orphans] [--session=conflict|external|recovery|save-error]`
 //! - Sem caminho, abre o Welcome (ou a demo, com `--bench`).
 //! - Caminho para pasta abre o vault; para arquivo `.md`, o vault da pasta
 //!   pai com a nota aberta em aba (igual ao `nexus <vault>` do egui).
@@ -81,6 +81,7 @@ struct Cli {
     panels: bool,
     panel_kind: Option<panels::PanelKind>,
     search_seed: Option<String>,
+    search_modal_seed: Option<String>,
     dialog_kind: Option<String>,
     ctx_menu_demo: bool,
     tasks_show_done: bool,
@@ -112,6 +113,7 @@ fn parse_cli() -> Cli {
     let mut panels_flag = false;
     let mut panel_kind: Option<panels::PanelKind> = None;
     let mut search_seed: Option<String> = None;
+    let mut search_modal_seed: Option<String> = None;
     let mut dialog_kind: Option<String> = None;
     let mut ctx_menu_demo = false;
     let mut tasks_show_done = false;
@@ -145,6 +147,10 @@ fn parse_cli() -> Cli {
             panels_flag = true;
         } else if let Some(v) = arg.strip_prefix("--panel=") {
             panel_kind = panels::PanelKind::from_name(v);
+        } else if let Some(v) = arg.strip_prefix("--search-modal=") {
+            // Dev/smoke: modal de busca (busca única) aberto com a query
+            // semeada (vazia = estado inicial) para a captura --shot.
+            search_modal_seed = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--search=") {
             search_seed = Some(v.to_string());
         } else if arg == "--tasks-done" {
@@ -230,6 +236,7 @@ fn parse_cli() -> Cli {
         panels: panels_flag,
         panel_kind,
         search_seed,
+        search_modal_seed,
         dialog_kind,
         ctx_menu_demo,
         tasks_show_done,
@@ -293,6 +300,7 @@ fn main() {
             || args.panels
             || args.find_demo
             || args.palette_tab.is_some()
+            || args.search_modal_seed.is_some()
             || args.settings_tab.is_some()
             || args.session_demo.is_some()
             || args.graph_demo =>
@@ -302,6 +310,7 @@ fn main() {
             } else if (args.panels
                 || args.find_demo
                 || args.palette_tab.is_some()
+                || args.search_modal_seed.is_some()
                 || args.settings_tab.is_some()
                 || args.session_demo.is_some()
                 || args.graph_demo)
@@ -333,6 +342,7 @@ fn main() {
             if args.panels
                 || args.find_demo
                 || args.palette_tab.is_some()
+                || args.search_modal_seed.is_some()
                 || args.settings_tab.is_some()
             {
                 ws_view.set_panels_enabled(true);
@@ -386,6 +396,9 @@ fn main() {
             }
             if let Some(tab) = args.palette_tab {
                 ws_view.set_initial_palette(tab, args.palette_query.as_deref().unwrap_or(""));
+            }
+            if let Some(query) = &args.search_modal_seed {
+                ws_view.set_initial_search_modal(query);
             }
             if let Some(tab) = args.settings_tab {
                 ws_view.set_initial_settings(tab);

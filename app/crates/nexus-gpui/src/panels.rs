@@ -24,11 +24,12 @@ pub const SEARCH_LIMIT: usize = 50;
 /// Teto de título de heading no Outline (espelha `truncate_heading` do egui).
 pub const HEADING_MAX_CHARS: usize = 80;
 
-/// Qual painel está visível no painel direito.
+/// Qual painel está visível no painel direito. A busca não é mais um
+/// painel com dock: vive só no modal da navbar (busca única), e o estado
+/// dela (query/hits/seleção) continua aqui, reusado pelo modal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PanelKind {
     #[default]
-    Search,
     Tags,
     Outline,
     Connections,
@@ -44,7 +45,6 @@ pub enum PanelKind {
 impl PanelKind {
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
-            "search" | "busca" => Some(Self::Search),
             "tags" => Some(Self::Tags),
             "outline" | "estrutura" => Some(Self::Outline),
             "connections" | "conexoes" | "conexões" => Some(Self::Connections),
@@ -57,7 +57,6 @@ impl PanelKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Search => "Buscar",
             Self::Tags => "Tags",
             Self::Outline => "Estrutura",
             Self::Connections => "Conexões",
@@ -70,7 +69,6 @@ impl PanelKind {
     /// Chave persistida no `WorkspaceState.sidebar` (mesmas do `Sidebar` do egui).
     pub fn key(self) -> &'static str {
         match self {
-            Self::Search => "search",
             Self::Tags => "tags",
             Self::Outline => "outline",
             Self::Connections => "connections",
@@ -88,7 +86,6 @@ impl PanelKind {
 
     /// Todos os painéis, na ordem do seletor da casca.
     pub const ALL: &'static [PanelKind] = &[
-        PanelKind::Search,
         PanelKind::Tags,
         PanelKind::Outline,
         PanelKind::Connections,
@@ -434,7 +431,7 @@ pub struct PanelsState {
 impl Default for PanelsState {
     fn default() -> Self {
         Self {
-            active: PanelKind::Search,
+            active: PanelKind::Tags,
             open: true,
             query: String::new(),
             query_cursor: 0,
@@ -765,9 +762,9 @@ impl PanelsState {
         self.message.clear();
     }
 
-    /// Clique/Enter numa tag: abre a busca com `#tag` (como no egui).
+    /// Clique/Enter numa tag: prepara a query `#tag` (como no egui); quem
+    /// abre a busca é o shell, no modal da navbar — não há mais dock Search.
     pub fn apply_tag(&mut self, tag: &str) {
-        self.active = PanelKind::Search;
         self.set_query(format!("#{}", tag.trim_start_matches('#')));
     }
 
@@ -845,7 +842,6 @@ impl PanelsState {
     /// Nº de linhas do painel ativo (para o ListNav).
     pub fn active_count(&self) -> usize {
         match self.active {
-            PanelKind::Search => self.hits.len(),
             PanelKind::Tags => self.tags.len(),
             PanelKind::Outline => self.headings.len(),
             PanelKind::Connections => self.conn_rows.len(),
@@ -860,7 +856,6 @@ impl PanelsState {
     pub fn handle_nav_key(&mut self, key: ListNavKey) -> ListNavOutcome {
         let count = self.active_count();
         match self.active {
-            PanelKind::Search => self.search_nav.handle_key(count, key, true),
             PanelKind::Tags => self.tags_nav.handle_key(count, key, true),
             PanelKind::Outline => self.outline_nav.handle_key(count, key, true),
             PanelKind::Connections => self.conn_nav.handle_key(count, key, true),
@@ -868,6 +863,13 @@ impl PanelsState {
             PanelKind::Today => self.today_nav.handle_key(count, key, true),
             PanelKind::Tasks => self.tasks_nav.handle_key(count, key, true),
         }
+    }
+
+    /// Um passo de teclado na lista de hits do modal de busca (a busca não
+    /// é mais o painel ativo; a seleção dela mora em `search_nav`).
+    pub fn handle_search_nav_key(&mut self, key: ListNavKey) -> ListNavOutcome {
+        let count = self.hits.len();
+        self.search_nav.handle_key(count, key, true)
     }
 
     pub fn selected_hit_rel(&self) -> Option<String> {
@@ -976,7 +978,6 @@ mod tests {
         assert_eq!(tag_count_label(2), "2 notas");
 
         panels.apply_tag("viagem");
-        assert_eq!(panels.active, PanelKind::Search);
         assert_eq!(panels.query, "#viagem");
         panels.refresh(&mut service, Some("receitas.md"));
         let rels: Vec<&str> = panels.hits.iter().map(|h| h.rel.as_str()).collect();
@@ -1163,7 +1164,8 @@ mod tests {
         panels.refresh(&mut service, None);
         assert_eq!(panels.search_status(), PanelStatus::Empty, "sem hits");
         assert!(panels.selected_hit_rel().is_none());
-        let out = panels.handle_nav_key(ListNavKey::Activate);
+        // Sem hits, a navegação do modal também não ativa nada.
+        let out = panels.handle_search_nav_key(ListNavKey::Activate);
         assert!(!out.activate, "Enter sem hit não ativa nada");
     }
 
@@ -1202,9 +1204,10 @@ mod tests {
         panels.refresh(&mut service, Some("receitas.md"));
         let count = panels.hits.len();
         assert!(count > 1);
-        panels.handle_nav_key(ListNavKey::End);
+        // Hits não são mais painel ativo: quem navega neles é o modal.
+        panels.handle_search_nav_key(ListNavKey::End);
         assert_eq!(panels.search_nav.selected(), count - 1);
-        panels.handle_nav_key(ListNavKey::Down);
+        panels.handle_search_nav_key(ListNavKey::Down);
         assert_eq!(panels.search_nav.selected(), 0, "↓ envolve na ponta");
         // Troca de painel usa a própria seleção, sem mexer nas outras.
         panels.active = PanelKind::Tags;

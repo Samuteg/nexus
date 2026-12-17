@@ -92,7 +92,9 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: PaletteCommand::Search,
         label: "Buscar em todo o vault",
-        shortcut: "Ctrl+F",
+        // Sem atalho anunciado: Ctrl+F hoje é o find na nota; este comando
+        // abre o modal de busca (busca única, botão central da navbar).
+        shortcut: "",
     },
     CommandSpec {
         command: PaletteCommand::Save,
@@ -403,35 +405,11 @@ pub enum PaletteTab {
 }
 
 impl PaletteTab {
-    pub fn next(self) -> Self {
-        match self {
-            PaletteTab::Notes => PaletteTab::Commands,
-            PaletteTab::Commands => PaletteTab::Links,
-            PaletteTab::Links => PaletteTab::Notes,
-        }
-    }
-
-    pub fn prev(self) -> Self {
-        match self {
-            PaletteTab::Notes => PaletteTab::Links,
-            PaletteTab::Commands => PaletteTab::Notes,
-            PaletteTab::Links => PaletteTab::Commands,
-        }
-    }
-
     pub fn kind(self) -> RowKind {
         match self {
             PaletteTab::Notes => RowKind::Note,
             PaletteTab::Commands => RowKind::Command,
             PaletteTab::Links => RowKind::Link,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            PaletteTab::Notes => "Notas",
-            PaletteTab::Commands => "Ações",
-            PaletteTab::Links => "Links",
         }
     }
 
@@ -546,23 +524,6 @@ impl PaletteState {
         self.nav.reset();
         self.return_focus.take()
     }
-
-    /// Tab/Shift+Tab cicla a aba e zera a seleção (o `sel = 0` do egui).
-    pub fn cycle_tab(&mut self, forward: bool) {
-        self.tab = if forward {
-            self.tab.next()
-        } else {
-            self.tab.prev()
-        };
-        self.nav.reset();
-    }
-
-    pub fn set_tab(&mut self, tab: PaletteTab) {
-        if self.tab != tab {
-            self.tab = tab;
-            self.nav.reset();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -576,11 +537,13 @@ mod tests {
     #[test]
     fn command_table_is_exactly_the_egui_17() {
         // palette.rs:70-100 do egui: mesmo rótulo, mesmo atalho, mesma ordem.
+        // Exceção deliberada (busca única): "Buscar em todo o vault" sem
+        // Ctrl+F — hoje Ctrl+F é o find na nota, e o comando abre o modal.
         let expected: [(&str, &str); 17] = [
             ("Nova nota", "Ctrl+N"),
             ("Nova pasta", ""),
             ("Nota de hoje", "Ctrl+Shift+D"),
-            ("Buscar em todo o vault", "Ctrl+F"),
+            ("Buscar em todo o vault", ""),
             ("Salvar nota ativa", "Ctrl+S"),
             ("Alternar leitura/edição", "Ctrl+E"),
             ("Alternar tema claro/escuro", ""),
@@ -796,19 +759,6 @@ mod tests {
         assert_eq!(rows_for_tab(&rows, PaletteTab::Notes), vec![0, 3]);
         assert_eq!(rows_for_tab(&rows, PaletteTab::Commands), vec![1]);
         assert_eq!(rows_for_tab(&rows, PaletteTab::Links), vec![2]);
-
-        // Ciclar (Tab/Shift+Tab) zera a seleção do ListNav.
-        let mut state = PaletteState::new();
-        state.nav.select(3);
-        state.cycle_tab(true);
-        assert_eq!(state.tab, PaletteTab::Commands);
-        assert_eq!(state.nav.selected(), 0);
-        state.cycle_tab(true);
-        assert_eq!(state.tab, PaletteTab::Links);
-        state.cycle_tab(true);
-        assert_eq!(state.tab, PaletteTab::Notes, "cicla nas três");
-        state.cycle_tab(false);
-        assert_eq!(state.tab, PaletteTab::Links, "Shift+Tab volta");
     }
 
     #[test]
