@@ -9267,6 +9267,15 @@ impl Render for WorkspaceView {
                 .gap(px(4.0))
                 .pl(px(8.0 + row.depth as f32 * 14.0))
                 .child(marker)
+                // Ícone do tipo (inspetor v3): pasta para diretórios
+                // (o chevron ao lado mostra aberta/fechada), nota para
+                // arquivos — mesma geometria nas duas linhas, cores do
+                // tema (pasta no acento, nota no tom apagado).
+                .child(if row.is_dir {
+                    Icon::Folder.element(14.0, theme.accent_text)
+                } else {
+                    Icon::File.element(13.0, theme.muted)
+                })
                 .child(div().child(name))
                 .on_mouse_down(
                     MouseButton::Left,
