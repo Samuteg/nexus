@@ -86,6 +86,17 @@ const COPY: &str = svg_data!(
 const FOLDER: &str = svg_data!(
     "<path d='M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.6 3.9A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'/>"
 );
+// Pasta com + (inspetor de arquivos v3: botão "Nova pasta" do cabeçalho).
+const FOLDER_PLUS: &str = svg_data!(
+    "<path d='M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.6 3.9A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'/><path d='M12 10v6M9 13h6'/>"
+);
+// Três pontos na vertical (inspetor v3: botão de opções do cabeçalho).
+const DOTS_VERTICAL: &str = svg_data!(
+    "<circle cx='12' cy='5' r='1.6' fill='currentColor' stroke='none'/><circle cx='12' cy='12' r='1.6' fill='currentColor' stroke='none'/><circle cx='12' cy='19' r='1.6' fill='currentColor' stroke='none'/>"
+);
+// Restaurar (lucide "rotate-ccw"): desfazer/excluir da lixeira e afins.
+const RESTORE: &str =
+    svg_data!("<path d='M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8'/><path d='M3 3v5h5'/>");
 
 /// Mesmos nomes do `Icon` do egui (subconjunto da fatia 2; cresce com as telas).
 #[allow(dead_code)]
@@ -127,6 +138,12 @@ pub enum Icon {
     Copy,
     /// Pasta (nova pasta / árvore, §2.3).
     Folder,
+    /// Pasta com + (inspetor v3: "Nova pasta" do cabeçalho).
+    FolderPlus,
+    /// Três pontos na vertical (inspetor v3: opções do cabeçalho).
+    DotsVertical,
+    /// Restaurar (lixeira do inspetor v3).
+    Restore,
 }
 
 impl Icon {
@@ -163,6 +180,9 @@ impl Icon {
         Icon::Settings,
         Icon::Copy,
         Icon::Folder,
+        Icon::FolderPlus,
+        Icon::DotsVertical,
+        Icon::Restore,
     ];
 
     /// Os bytes SVG inline deste ícone.
@@ -199,6 +219,9 @@ impl Icon {
             Icon::Settings => SETTINGS,
             Icon::Copy => COPY,
             Icon::Folder => FOLDER,
+            Icon::FolderPlus => FOLDER_PLUS,
+            Icon::DotsVertical => DOTS_VERTICAL,
+            Icon::Restore => RESTORE,
         }
     }
 

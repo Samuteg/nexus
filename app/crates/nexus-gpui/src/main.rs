@@ -3,7 +3,7 @@
 //! F2: spike do editor. F3: casca P0 mínima (Welcome + workspace com
 //! sidebar/abas/estado, modo leitura).
 //!
-//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=tags|outline|connections|favorites|today|tasks] [--search=<query>] [--search-modal=<query>] [--tasks-done] [--tasks-project=<nome>] [--tasks-priority=<all|high|medium|low|none>] [--palette=<notes|actions|links>] [--palette-query=<texto>] [--settings=<appearance|editor|general>] [--settings-accent=<0-3>] [--graph] [--graph-large] [--graph-orphans] [--session=conflict|external|recovery|save-error]`
+//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=tags|outline|connections|favorites|today|tasks] [--search=<query>] [--search-modal=<query>] [--trash-modal] [--inspector-menu] [--tasks-done] [--tasks-project=<nome>] [--tasks-priority=<all|high|medium|low|none>] [--palette=<notes|actions|links>] [--palette-query=<texto>] [--settings=<appearance|editor|general>] [--settings-accent=<0-3>] [--graph] [--graph-large] [--graph-orphans] [--session=conflict|external|recovery|save-error]`
 //! - Sem caminho, abre o Welcome (ou a demo, com `--bench`).
 //! - Caminho para pasta abre o vault; para arquivo `.md`, o vault da pasta
 //!   pai com a nota aberta em aba (igual ao `nexus <vault>` do egui).
@@ -96,6 +96,8 @@ struct Cli {
     graph_large: bool,
     graph_orphans: bool,
     session_demo: Option<shell::SessionDemoKind>,
+    trash_modal_demo: bool,
+    inspector_menu_demo: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -127,6 +129,8 @@ fn parse_cli() -> Cli {
     let mut graph_large = false;
     let mut graph_orphans = false;
     let mut session_demo: Option<shell::SessionDemoKind> = None;
+    let mut trash_modal_demo = false;
+    let mut inspector_menu_demo = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -145,6 +149,14 @@ fn parse_cli() -> Cli {
             panels_flag = true;
         } else if let Some(v) = arg.strip_prefix("--panel=") {
             panel_kind = panels::PanelKind::from_name(v);
+        } else if arg == "--trash-modal" {
+            // Dev/smoke (inspetor v3): modal da lixeira aberto com itens
+            // semeados no vault demo, para a captura --shot.
+            trash_modal_demo = true;
+        } else if arg == "--inspector-menu" {
+            // Dev/smoke (inspetor v3): menu de opções do cabeçalho do
+            // inspetor aberto sobre o vault demo, para a captura --shot.
+            inspector_menu_demo = true;
         } else if let Some(v) = arg.strip_prefix("--search-modal=") {
             // Dev/smoke: modal de busca (busca única) aberto com a query
             // semeada (vazia = estado inicial) para a captura --shot.
@@ -245,6 +257,8 @@ fn parse_cli() -> Cli {
         graph_large,
         graph_orphans,
         session_demo,
+        trash_modal_demo,
+        inspector_menu_demo,
     }
 }
 
@@ -295,6 +309,8 @@ fn main() {
             || args.search_modal_seed.is_some()
             || args.settings_tab.is_some()
             || args.session_demo.is_some()
+            || args.trash_modal_demo
+            || args.inspector_menu_demo
             || args.graph_demo =>
         {
             let file = if args.graph_large {
@@ -304,6 +320,8 @@ fn main() {
                 || args.search_modal_seed.is_some()
                 || args.settings_tab.is_some()
                 || args.session_demo.is_some()
+                || args.trash_modal_demo
+                || args.inspector_menu_demo
                 || args.graph_demo)
                 && !args.bench
                 && !args.demo_widgets
@@ -395,6 +413,12 @@ fn main() {
             }
             if let Some(kind) = args.session_demo {
                 ws_view.set_initial_session(kind);
+            }
+            if args.trash_modal_demo {
+                ws_view.set_initial_trash_modal();
+            }
+            if args.inspector_menu_demo {
+                ws_view.set_initial_insp_menu();
             }
             let title = ws_view.vault_name().to_string();
             (Some(ws_view), pending, title)

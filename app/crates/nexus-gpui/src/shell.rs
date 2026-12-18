@@ -45,7 +45,7 @@ use nexus_service::index_service::{TaskDueFilter, TaskPriorityFilter};
 use nexus_service::service::{EditorService, ServiceError};
 use nexus_service::workspace_service::load_settings;
 use nexus_storage::settings::{Settings, ThemeMode, WorkspaceState};
-use nexus_storage::vault::{TreeNode, Vault};
+use nexus_storage::vault::{TrashEntry, TreeNode, Vault};
 use std::any::Any;
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -53,7 +53,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub enum ScreenKind {
     Welcome,
@@ -719,6 +719,22 @@ pub struct WorkspaceView {
     search_modal_focus: Option<FocusHandle>,
     search_modal_focus_pending: bool,
     search_modal_scroll: ScrollHandle,
+    // Inspetor de arquivos v3: ordenação da árvore, "só favoritos", menu
+    // de opções do cabeçalho e o mapa de modificações que alimenta a
+    // ordenação por data. Tudo em memória da sessão (sem persistência).
+    tree_sort: TreeSort,
+    favs_only: bool,
+    insp_menu_open: bool,
+    insp_menu_focus: Option<FocusHandle>,
+    insp_menu_focus_pending: bool,
+    mtimes: HashMap<String, SystemTime>,
+    // Modal da lixeira (inspetor v3): lista as notas apagadas do vault
+    // (serviço `.nexus/trash`); restaurar/excluir agem pelo serviço.
+    trash_modal_open: bool,
+    trash_focus: Option<FocusHandle>,
+    trash_focus_pending: bool,
+    trash_scroll: ScrollHandle,
+    trash_entries: Vec<TrashEntry>,
     // Settings (§2.10, fatia 10): modelo puro em `settings.rs`; aqui moram a
     // pintura (overlay) e o despacho. `settings_working` é o espelho vivo
     // aplicado pela tela (no vault demo ele anda sem gravar o perfil real,
@@ -874,6 +890,123 @@ fn flatten_tree(
             flatten_tree(&node.children, collapsed, depth + 1, out);
         }
     }
+}
+
+/// Ordenação do inspetor de arquivos (menu de opções do cabeçalho v3):
+/// pastas sempre antes dos arquivos em cada nível (como no protótipo
+/// aprovado); dentro do grupo vale o modo escolhido.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TreeSort {
+    #[default]
+    NameAsc,
+    NameDesc,
+    Recent,
+    Oldest,
+}
+
+/// Ordena a árvore em todos os níveis pelo modo do inspetor. Pura:
+/// `mtimes` é o mapa rel→modificado colhido do disco em `refresh_tree`
+/// (sem registro vale a época Unix — cai no fim das recentes e no
+/// começo das antigas, sem quebrar a árvore).
+fn sort_tree_nodes(nodes: &mut [TreeNode], sort: TreeSort, mtimes: &HashMap<String, SystemTime>) {
+    let mtime = |rel: &str| mtimes.get(rel).copied().unwrap_or(UNIX_EPOCH);
+    nodes.sort_by(|a, b| {
+        if a.is_dir != b.is_dir {
+            return b.is_dir.cmp(&a.is_dir);
+        }
+        match sort {
+            TreeSort::NameAsc => a
+                .name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.rel.cmp(&b.rel)),
+            TreeSort::NameDesc => b
+                .name
+                .to_lowercase()
+                .cmp(&a.name.to_lowercase())
+                .then_with(|| a.rel.cmp(&b.rel)),
+            TreeSort::Recent => mtime(&b.rel)
+                .cmp(&mtime(&a.rel))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            TreeSort::Oldest => mtime(&a.rel)
+                .cmp(&mtime(&b.rel))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+        }
+    });
+    for node in nodes.iter_mut() {
+        if node.is_dir {
+            sort_tree_nodes(&mut node.children, sort, mtimes);
+        }
+    }
+}
+
+/// rel→modificado de cada item da árvore, lido do disco (a fonte que o
+/// índice espelha): é o que alimenta "Mais recentes/antigas" do menu.
+fn collect_mtimes(root: &Path, nodes: &[TreeNode], out: &mut HashMap<String, SystemTime>) {
+    for node in nodes {
+        if let Ok(meta) = std::fs::metadata(root.join(&node.rel)) {
+            if let Ok(modified) = meta.modified() {
+                out.insert(node.rel.clone(), modified);
+            }
+        }
+        if node.is_dir {
+            collect_mtimes(root, &node.children, out);
+        }
+    }
+}
+
+/// "Apagada há …" da lixeira: hoje/ontem/contagem de dias, meses e anos.
+/// Pura sobre dois instantes (o teste fixa os dois).
+fn trashed_ago_label(trashed_at: Option<SystemTime>, now: SystemTime) -> String {
+    let Some(at) = trashed_at else {
+        return "apagada recentemente".to_string();
+    };
+    let secs = now.duration_since(at).map(|d| d.as_secs()).unwrap_or(0);
+    let days = secs / 86_400;
+    if days == 0 {
+        "apagada hoje".to_string()
+    } else if days == 1 {
+        "apagada ontem".to_string()
+    } else if days < 30 {
+        format!("apagada há {days} dias")
+    } else if days < 365 {
+        let months = (days / 30).max(1);
+        if months == 1 {
+            "apagada há 1 mês".to_string()
+        } else {
+            format!("apagada há {months} meses")
+        }
+    } else {
+        let years = days / 365;
+        if years == 1 {
+            "apagada há 1 ano".to_string()
+        } else {
+            format!("apagada há {years} anos")
+        }
+    }
+}
+
+/// Nome e subtítulo de uma linha da lixeira: o nome sai do caminho de
+/// origem quando o índice lateral o conhece (sem a extensão, como na
+/// árvore); o subtítulo junta a pasta de origem (se houver) e o tempo.
+fn trash_row_texts(entry: &TrashEntry, now: SystemTime) -> (String, String) {
+    let origin = entry.original_rel.clone().unwrap_or_default();
+    let (folder, file) = match origin.rsplit_once('/') {
+        Some((dir, name)) => (dir.to_string(), name.to_string()),
+        None => (String::new(), origin.clone()),
+    };
+    let name = if file.is_empty() {
+        entry.trash_name.clone()
+    } else {
+        file.strip_suffix(".md").unwrap_or(&file).to_string()
+    };
+    let ago = trashed_ago_label(entry.trashed_at, now);
+    let subtitle = if folder.is_empty() {
+        ago
+    } else {
+        format!("{folder} · {ago}")
+    };
+    (name, subtitle)
 }
 
 /// Fantasma que segue o cursor durante o DnD da árvore (§2.3): o GPUI pede
@@ -1056,6 +1189,8 @@ impl WorkspaceView {
             service.borrow().workspace_state(&vault_root)
         };
         let collapsed = collapsed_from_workspace(&tree, &ws.expanded);
+        let mut mtimes: HashMap<String, SystemTime> = HashMap::new();
+        collect_mtimes(&vault_root, &tree, &mut mtimes);
         let restore_last = ws.last_note.filter(|rel| note_rels.contains(rel));
         let mut panels = PanelsState::default();
         panels.open = ws.right_open;
@@ -1113,6 +1248,17 @@ impl WorkspaceView {
             search_modal_focus: None,
             search_modal_focus_pending: false,
             search_modal_scroll: ScrollHandle::default(),
+            tree_sort: TreeSort::NameAsc,
+            favs_only: false,
+            insp_menu_open: false,
+            insp_menu_focus: None,
+            insp_menu_focus_pending: false,
+            mtimes,
+            trash_modal_open: false,
+            trash_focus: None,
+            trash_focus_pending: false,
+            trash_scroll: ScrollHandle::default(),
+            trash_entries: Vec::new(),
             settings_ui: SettingsUiState::new(&settings_snapshot),
             settings_working: settings_snapshot,
             settings_open: false,
@@ -1546,9 +1692,18 @@ impl WorkspaceView {
     }
 
     /// Linhas visíveis da árvore (sem filtro: a busca mora no modal).
+    /// A ordenação do inspetor v3 (menu de opções) é aplicada aqui, sobre
+    /// uma cópia ordenada — a árvore do serviço fica intocada; com
+    /// "só favoritos" ligado, arquivos não favoritos somem da lista
+    /// (pastas ficam, como no protótipo).
     fn filtered_tree_rows(&self) -> Vec<TreeRow> {
+        let mut sorted = self.tree.clone();
+        sort_tree_nodes(&mut sorted, self.tree_sort, &self.mtimes);
         let mut rows = Vec::new();
-        flatten_tree(&self.tree, &self.collapsed, 0, &mut rows);
+        flatten_tree(&sorted, &self.collapsed, 0, &mut rows);
+        if self.favs_only {
+            rows.retain(|row| row.is_dir || self.is_favorite_rel(&row.rel));
+        }
         rows
     }
 
@@ -1581,6 +1736,10 @@ impl WorkspaceView {
             self.tree_drag.cancel();
             cx.stop_active_drag(window);
             cx.notify();
+            return;
+        }
+        if key == "escape" && self.insp_menu_open {
+            self.close_insp_menu(window, cx);
             return;
         }
         let rows = self.filtered_tree_rows();
@@ -1732,15 +1891,6 @@ impl WorkspaceView {
     ) {
         let parent = self.new_item_parent();
         self.open_dialog(DialogState::new_folder(&parent), cx);
-    }
-
-    fn on_today_action(
-        &mut self,
-        _ev: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_daily_note(window, cx);
     }
 
     /// Abertura dev para captura (`--dialog=<kind>`, cfg. de `--shot`):
@@ -2959,6 +3109,7 @@ impl WorkspaceView {
             || self.ctx_menu.is_some()
             || self.settings_open
             || self.search_modal_open
+            || self.trash_modal_open
     }
 
     /// Núcleo da abertura (sem janela, testável): marca aberta e pede o
@@ -3351,6 +3502,596 @@ impl WorkspaceView {
         )
     }
 
+    // ---------- Inspetor de arquivos v3: menu de opções + lixeira
+
+    /// Fecha o menu de opções do cabeçalho do inspetor (estado puro).
+    fn insp_menu_close_state(&mut self) -> bool {
+        let was = self.insp_menu_open;
+        self.insp_menu_open = false;
+        was
+    }
+
+    fn close_insp_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.insp_menu_close_state() {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Botão ⋮ do cabeçalho: alterna o menu (o clique não borbulha para o
+    /// wrapper, que fecharia o menu recém-aberto).
+    fn on_insp_menu_toggle(
+        &mut self,
+        _ev: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        if self.insp_menu_open {
+            self.insp_menu_open = false;
+        } else {
+            self.insp_menu_open = true;
+            self.insp_menu_focus_pending = true;
+        }
+        cx.notify();
+    }
+
+    /// Clique fora do menu (qualquer outro lugar da janela): o wrapper o
+    /// recebe por borbulhamento e fecha o menu se estiver aberto.
+    fn on_insp_outside_click(
+        &mut self,
+        _ev: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.insp_menu_open {
+            self.insp_menu_open = false;
+            cx.notify();
+        }
+    }
+
+    /// Teclado do painel do menu: Esc fecha devolvendo o foco.
+    fn on_insp_menu_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.key == "escape" && self.insp_menu_open {
+            self.close_insp_menu(window, cx);
+        }
+    }
+
+    /// Aplica um modo de ordenação da árvore (menu de opções) e fecha o menu.
+    fn apply_tree_sort(&mut self, sort: TreeSort, cx: &mut Context<Self>) {
+        self.tree_sort = sort;
+        self.insp_menu_close_state();
+        cx.notify();
+    }
+
+    /// Expandir tudo: nenhuma pasta colapsada (persistido como no toggle).
+    fn expand_all_dirs(&mut self, cx: &mut Context<Self>) {
+        self.collapsed.clear();
+        self.insp_menu_close_state();
+        self.persist_workspace(cx);
+        cx.notify();
+    }
+
+    /// Recolher tudo: só as linhas da raiz ficam visíveis.
+    fn collapse_all_dirs(&mut self, cx: &mut Context<Self>) {
+        let mut dirs = Vec::new();
+        collect_dir_rels(&self.tree, &mut dirs);
+        self.collapsed = dirs.into_iter().collect();
+        self.insp_menu_close_state();
+        self.persist_workspace(cx);
+        cx.notify();
+    }
+
+    /// Alterna "só favoritos" (menu de opções) e fecha o menu.
+    fn toggle_favs_only(&mut self, cx: &mut Context<Self>) {
+        self.favs_only = !self.favs_only;
+        self.insp_menu_close_state();
+        cx.notify();
+    }
+
+    /// Painel do menu de opções do inspetor (⋮ do cabeçalho): ordenar por
+    /// nome/data, expandir/recolher tudo e "só favoritos", com ✓ no item
+    /// ativo. Absoluto sob a linha de ações (ancorado nela, não na janela).
+    fn insp_options_menu(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let theme = self.theme.clone();
+        let item = |label: &'static str, checked: bool, kind: u8, cx: &mut Context<Self>| {
+            let mut check = div().w(px(14.0)).flex().justify_center();
+            if checked {
+                check = check.child(Icon::Check.element(12.0, theme.accent_text));
+            }
+            div()
+                .id(ElementId::Name(format!("insp-menu-item-{kind}").into()))
+                .h(px(30.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .cursor(CursorStyle::PointingHand)
+                .hover(|s| s.bg(theme.hover))
+                .text_size(tsz(&theme, 12.5))
+                .text_color(theme.text)
+                .child(check)
+                .child(label)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _window, cx| match kind {
+                        0 => this.apply_tree_sort(TreeSort::NameAsc, cx),
+                        1 => this.apply_tree_sort(TreeSort::NameDesc, cx),
+                        2 => this.apply_tree_sort(TreeSort::Recent, cx),
+                        3 => this.apply_tree_sort(TreeSort::Oldest, cx),
+                        4 => this.expand_all_dirs(cx),
+                        5 => this.collapse_all_dirs(cx),
+                        _ => this.toggle_favs_only(cx),
+                    }),
+                )
+        };
+        let section = |label: &'static str| {
+            div()
+                .px(px(8.0))
+                .pt(px(5.0))
+                .pb(px(3.0))
+                .text_size(tsz(&theme, 10.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.faint)
+                .child(label)
+        };
+        let mut menu = div()
+            .id("inspector-options-menu")
+            .absolute()
+            // Âncora na sidebar (último filho dela, para pintar sobre a
+            // árvore): 110px ≈ altura do cabeçalho (12+14+4+19+11+32+11+1)
+            // + 6 de respiro; à direita, alinhado ao botão ⋮ (padding 14).
+            .top(px(110.0))
+            .right(px(14.0))
+            .w(px(218.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .p(px(6.0))
+            .rounded(px(10.0))
+            .bg(theme.card)
+            .border_1()
+            .border_color(theme.border)
+            .on_key_down(cx.listener(Self::on_insp_menu_key))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(section("ORDENAR POR"))
+            .child(item(
+                "Nome (A–Z)",
+                self.tree_sort == TreeSort::NameAsc,
+                0,
+                cx,
+            ))
+            .child(item(
+                "Nome (Z–A)",
+                self.tree_sort == TreeSort::NameDesc,
+                1,
+                cx,
+            ))
+            .child(item(
+                "Mais recentes",
+                self.tree_sort == TreeSort::Recent,
+                2,
+                cx,
+            ))
+            .child(item(
+                "Mais antigas",
+                self.tree_sort == TreeSort::Oldest,
+                3,
+                cx,
+            ))
+            .child(widgets::divider(&theme))
+            .child(item("Expandir tudo", false, 4, cx))
+            .child(item("Recolher tudo", false, 5, cx))
+            .child(widgets::divider(&theme))
+            .child(item("Só favoritos", self.favs_only, 6, cx));
+        if let Some(handle) = &self.insp_menu_focus {
+            let handle = handle.clone();
+            menu = menu.track_focus(&handle);
+        }
+        menu
+    }
+
+    /// Algum modal já dono do teclado para a lixeira não abrir por cima?
+    fn trash_blocked(&self) -> bool {
+        self.dialog.is_some()
+            || self.palette_open
+            || self.ctx_menu.is_some()
+            || self.settings_open
+            || self.search_modal_open
+            || self.trash_modal_open
+    }
+
+    /// Núcleo da abertura (sem janela, testável): recarrega a lixeira do
+    /// serviço e pede o foco no próximo render (padrão do modal de busca).
+    fn try_open_trash_modal(&mut self) -> bool {
+        if self.trash_blocked() {
+            return false;
+        }
+        self.trash_entries = self.service.borrow().trash_entries().unwrap_or_default();
+        self.trash_modal_open = true;
+        self.trash_focus_pending = true;
+        true
+    }
+
+    fn open_trash_modal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.insp_menu_close_state();
+        if self.try_open_trash_modal() {
+            cx.notify();
+        }
+    }
+
+    /// Fechamento sem janela (testável): devolve se estava aberto.
+    fn trash_close_state(&mut self) -> bool {
+        let was = self.trash_modal_open;
+        self.trash_modal_open = false;
+        was
+    }
+
+    fn close_trash_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.trash_close_state() {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Restaura um item da lixeira pelo serviço (volta à pasta de origem).
+    pub fn service_restore_trash(&mut self, trash_name: &str) -> Result<String, String> {
+        let rel = self
+            .service
+            .borrow_mut()
+            .restore_trash(trash_name)
+            .map_err(|err| service_error_message(&err))?;
+        self.refresh_tree();
+        self.panels.invalidate();
+        self.trash_entries = self.service.borrow().trash_entries().unwrap_or_default();
+        Ok(rel)
+    }
+
+    /// Exclui um item da lixeira para sempre pelo serviço.
+    pub fn service_purge_trash(&mut self, trash_name: &str) -> Result<(), String> {
+        self.service
+            .borrow_mut()
+            .purge_trash(trash_name)
+            .map_err(|err| service_error_message(&err))?;
+        self.trash_entries = self.service.borrow().trash_entries().unwrap_or_default();
+        Ok(())
+    }
+
+    fn on_trash_restore(&mut self, trash_name: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        match self.service_restore_trash(trash_name) {
+            Ok(rel) => self.push_toast(
+                ToastKind::Success,
+                "Item restaurado",
+                Some(format!("{rel} voltou para o vault")),
+            ),
+            Err(message) => {
+                self.push_toast(ToastKind::Error, "Não consegui restaurar", Some(message))
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_trash_purge(&mut self, trash_name: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        match self.service_purge_trash(trash_name) {
+            Ok(()) => self.push_toast(
+                ToastKind::Success,
+                "Excluído para sempre",
+                Some("A exclusão definitiva não pode ser desfeita".to_string()),
+            ),
+            Err(message) => {
+                self.push_toast(ToastKind::Error, "Não consegui excluir", Some(message))
+            }
+        }
+        cx.notify();
+    }
+
+    /// Teclado do modal da lixeira (foco dele): Esc fecha devolvendo o foco.
+    fn on_trash_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.key == "escape" && self.trash_modal_open {
+            self.close_trash_modal(window, cx);
+        }
+    }
+
+    fn on_trash_backdrop_click(
+        &mut self,
+        _ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_trash_modal(window, cx);
+    }
+
+    /// Overlay modal da lixeira (inspetor v3): notas apagadas com tempo e
+    /// pasta de origem, Restaurar / Excluir para sempre por linha, rodapé
+    /// de aviso e estado vazio explícito. Textos nos tokens do tema.
+    fn trash_modal_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if !self.trash_modal_open {
+            return None;
+        }
+        let theme = self.theme.clone();
+        let backdrop_color = {
+            let mut color = theme.bg;
+            color.a = 0.55;
+            color
+        };
+        let width = (window.viewport_size().width - px(48.0)).min(px(540.0));
+        let now = SystemTime::now();
+        let entries = self.trash_entries.clone();
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .child(Icon::Trash.element(17.0, theme.danger))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(tsz(&theme, 15.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.strong)
+                            .child("Lixeira"),
+                    )
+                    .child(
+                        div()
+                            .text_size(tsz(&theme, 12.0))
+                            .text_color(theme.muted)
+                            .child("Notas apagadas deste vault"),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("trash-close-btn")
+                    .size(px(30.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(theme.hover))
+                    .child(Icon::Close.element(14.0, theme.muted))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, window, cx| {
+                            this.close_trash_modal(window, cx);
+                        }),
+                    ),
+            );
+
+        let mut body = div().flex().flex_col();
+        if entries.is_empty() {
+            body = body.child(
+                div()
+                    .py(px(26.0))
+                    .px(px(12.0))
+                    .text_size(tsz(&theme, 13.0))
+                    .text_color(theme.muted)
+                    .child("A lixeira está vazia. Nenhuma nota apagada por aqui."),
+            );
+        } else {
+            let mut list = div()
+                .id("nexus-gpui-trash-list")
+                .max_h(px(360.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.trash_scroll)
+                .flex()
+                .flex_col();
+            for (i, entry) in entries.iter().enumerate() {
+                let (name, subtitle) = trash_row_texts(entry, now);
+                let trash_name_restore = entry.trash_name.clone();
+                let trash_name_purge = entry.trash_name.clone();
+                let icon = if entry.is_dir {
+                    Icon::Folder
+                } else {
+                    Icon::File
+                };
+                if i > 0 {
+                    list = list.child(widgets::divider(&theme));
+                }
+                list = list.child(
+                    div()
+                        .id(ElementId::Name(format!("trash-row-{i}").into()))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .py(px(10.0))
+                        .child(icon.element(16.0, theme.muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(tsz(&theme, 13.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(tsz(&theme, 11.5))
+                                        .text_color(theme.muted)
+                                        .child(subtitle),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(format!("trash-restore-{i}").into()))
+                                        .h(px(28.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(10.0))
+                                        .rounded(px(7.0))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.hover)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(|s| {
+                                            s.bg(theme.accent_soft).border_color(theme.accent_text)
+                                        })
+                                        .text_size(tsz(&theme, 12.0))
+                                        .text_color(theme.text)
+                                        .child(Icon::Restore.element(13.0, theme.muted))
+                                        .child("Restaurar")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, window, cx| {
+                                                this.on_trash_restore(
+                                                    &trash_name_restore,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(format!("trash-purge-{i}").into()))
+                                        .h(px(28.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(10.0))
+                                        .rounded(px(7.0))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.hover)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(|s| {
+                                            s.text_color(theme.danger).border_color(theme.danger)
+                                        })
+                                        .text_size(tsz(&theme, 12.0))
+                                        .text_color(theme.muted)
+                                        .child(Icon::Trash.element(13.0, theme.muted))
+                                        .child("Excluir para sempre")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, window, cx| {
+                                                this.on_trash_purge(&trash_name_purge, window, cx);
+                                            }),
+                                        ),
+                                ),
+                        ),
+                );
+            }
+            body = body.child(list);
+        }
+
+        let footer = div()
+            .pt(px(10.0))
+            .text_size(tsz(&theme, 11.5))
+            .text_color(theme.muted)
+            .child("Restaurar devolve a nota ao lugar de origem. Excluir para sempre não pode ser desfeito.");
+
+        let mut card = div()
+            .id("nexus-gpui-trash-modal")
+            .w(width)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(16.0))
+            .rounded(px(14.0))
+            .bg(theme.card)
+            .border_1()
+            .border_color(theme.border)
+            .on_key_down(cx.listener(Self::on_trash_key))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(header)
+            .child(widgets::divider(&theme))
+            .child(body)
+            .child(footer);
+        if let Some(handle) = &self.trash_focus {
+            let handle = handle.clone();
+            card = card.track_focus(&handle);
+        }
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(backdrop_color)
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(72.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(Self::on_trash_backdrop_click),
+                )
+                .child(card),
+        )
+    }
+
+    /// Dev para captura (`--trash-modal`): semeia três itens na lixeira do
+    /// vault demo (nomes/tempos do protótipo) e abre o modal.
+    pub fn set_initial_trash_modal(&mut self) {
+        let trash_dir = self.vault_root.join(".nexus").join("trash");
+        let _ = std::fs::remove_dir_all(&trash_dir);
+        let _ = std::fs::create_dir_all(&trash_dir);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let seed: [(&str, &str, u64); 3] = [
+            ("receita-antiga.md", "receita-antiga.md", 2 * 86_400),
+            ("rascunho-viagem.md", "rascunho-viagem.md", 5 * 86_400),
+            (
+                "mercado/lista-mercado-2024.md",
+                "lista-mercado-2024.md",
+                12 * 86_400,
+            ),
+        ];
+        let mut index = String::from("{\n");
+        let mut first = true;
+        for (original, base, ago_secs) in seed {
+            let stamp = now.saturating_sub(ago_secs);
+            let trash_name = format!("{stamp}-{base}");
+            let _ = std::fs::write(trash_dir.join(&trash_name), "# Nota apagada (demo)\n");
+            if !first {
+                index.push_str(",\n");
+            }
+            first = false;
+            index.push_str(&format!(
+                "  \"{trash_name}\": {{\"original_rel\": \"{original}\", \"trashed_at\": {stamp}}}"
+            ));
+        }
+        index.push_str("\n}\n");
+        let _ = std::fs::write(trash_dir.join("index.json"), index);
+        self.trash_modal_open = true;
+        self.trash_focus_pending = true;
+        self.trash_entries = self.service.borrow().trash_entries().unwrap_or_default();
+    }
+
+    /// Dev para captura (`--inspector-menu`): menu de opções aberto sobre
+    /// o vault demo, para a captura mostrar ordenação e toggles.
+    pub fn set_initial_insp_menu(&mut self) {
+        self.insp_menu_open = true;
+        self.insp_menu_focus_pending = true;
+    }
+
     // ---------- Settings (§2.10, fatia 10)
 
     /// Algum modal dono do teclado além das próprias Settings?
@@ -3359,6 +4100,7 @@ impl WorkspaceView {
             || self.palette_open
             || self.ctx_menu.is_some()
             || self.search_modal_open
+            || self.trash_modal_open
     }
 
     /// Núcleo da abertura (sem janela, testável): ressincroniza o espelho e
@@ -4785,9 +5527,11 @@ impl WorkspaceView {
                 }
                 ReadClickAction::Url(url) => self.open_external(&url),
                 ReadClickAction::Tag(tag) => {
+                    // BUG-G27-01: clique na tag inline abre o modal de busca
+                    // com a #tag, igual ao Enter do painel (era focus_panel,
+                    // que só gravava a query sem abrir nada).
                     self.panels.apply_tag(&tag);
-                    self.panels.open = true;
-                    self.focus_panel(window, cx);
+                    self.open_search_modal(window, cx);
                     self.persist_workspace(cx);
                 }
             }
@@ -5351,6 +6095,9 @@ impl WorkspaceView {
         let service = self.service.borrow();
         self.tree = service.vault().tree.clone();
         self.notes_count = service.vault().notes.len();
+        drop(service);
+        self.mtimes.clear();
+        collect_mtimes(&self.vault_root, &self.tree, &mut self.mtimes);
     }
 
     /// Alterna o favorito no serviço (§3.6, persistido) e invalida os
@@ -6283,7 +7030,9 @@ impl WorkspaceView {
                 cx.listener(move |this, _ev, window, cx| {
                     this.panels.tags_nav.select(i);
                     this.panels.apply_tag(&tag_owned);
-                    this.focus_panel(window, cx);
+                    // BUG-G27-01: clique na linha do painel Tags abre o
+                    // modal com a #tag, igual ao Enter (era focus_panel).
+                    this.open_search_modal(window, cx);
                     cx.notify();
                 }),
             ));
@@ -8375,6 +9124,30 @@ impl Render for WorkspaceView {
                 window.focus(&handle, cx);
             }
         }
+        // Foco do menu de opções do inspetor recém-aberto: mesmo padrão.
+        if self.insp_menu_focus_pending {
+            self.insp_menu_focus_pending = false;
+            if self.insp_menu_open && self.insp_menu_focus.is_none() {
+                self.insp_menu_focus = Some(cx.focus_handle());
+            }
+            if self.insp_menu_open {
+                if let Some(handle) = self.insp_menu_focus.clone() {
+                    window.focus(&handle, cx);
+                }
+            }
+        }
+        // Foco do modal da lixeira recém-aberto: mesmo padrão.
+        if self.trash_focus_pending {
+            self.trash_focus_pending = false;
+            if self.trash_modal_open && self.trash_focus.is_none() {
+                self.trash_focus = Some(cx.focus_handle());
+            }
+            if self.trash_modal_open {
+                if let Some(handle) = self.trash_focus.clone() {
+                    window.focus(&handle, cx);
+                }
+            }
+        }
         self.poll_service(window, cx);
         self.prune_toasts();
         let theme = self.theme.clone();
@@ -8684,9 +9457,37 @@ impl Render for WorkspaceView {
                     )),
             );
         }
+        if filtered_len == 0 && all_rows_len > 0 && self.favs_only {
+            tree_div = tree_div.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(tsz(&theme, 13.0))
+                            .text_color(theme.strong)
+                            .child("Nenhuma nota favorita"),
+                    )
+                    .child(
+                        div()
+                            .text_size(tsz(&theme, 12.0))
+                            .text_color(theme.muted)
+                            .child("Favorite uma nota com a estrela — ou desligue “Só favoritos” nas opções (⋮)."),
+                    ),
+            );
+        }
 
+        let folders_count = {
+            let mut dirs = Vec::new();
+            collect_dir_rels(&self.tree, &mut dirs);
+            dirs.len()
+        };
         let mut sidebar = div()
             .id("nexus-gpui-sidebar")
+            .relative()
             .w(px(260.0))
             .flex_shrink(0.0)
             .h_full()
@@ -8695,19 +9496,11 @@ impl Render for WorkspaceView {
             .bg(theme.panel)
             .border_r_1()
             .border_color(theme.border)
-            .child(
-                div()
-                    .h(px(38.0))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .px(px(12.0))
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .text_size(tsz(&theme, 13.0))
-                    .child(self.vault_name.clone()),
-            )
             .child({
+                // Cabeçalho do inspetor v3 (protótipo aprovado): nome do
+                // vault, Nova nota/Nova pasta, lixeira (modal) e o menu de
+                // opções (⋮). O chip "Hoje" saiu daqui — a nota diária
+                // segue na palette (Ctrl+Shift+D) e no painel Hoje.
                 let action_chip = |id: &'static str,
                                    icon: Icon,
                                    label: &'static str,
@@ -8721,27 +9514,27 @@ impl Render for WorkspaceView {
                     div()
                         .id(id)
                         .flex_1()
-                        .h(px(28.0))
+                        .h(px(32.0))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .gap(px(4.0))
-                        .rounded(px(6.0))
+                        .gap(px(5.0))
+                        .rounded(px(8.0))
                         .border_1()
                         .border_color(theme.border_soft)
                         .cursor(CursorStyle::PointingHand)
-                        .hover(|s| s.bg(theme.hover))
-                        .text_size(tsz(&theme, 11.0))
+                        .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                        .text_size(tsz(&theme, 12.0))
                         .text_color(theme.muted)
-                        .child(icon.element(13.0, theme.muted))
+                        .child(icon.element(14.0, theme.muted))
                         .child(label)
                         .on_mouse_down(MouseButton::Left, cx.listener(handler))
                 };
-                div()
-                    .px(px(12.0))
-                    .pb(px(6.0))
+                let actions_row = div()
+                    .mt(px(11.0))
                     .flex()
-                    .gap(px(6.0))
+                    .items_center()
+                    .gap(px(7.0))
                     .child(action_chip(
                         "sidebar-new-note",
                         Icon::Plus,
@@ -8751,25 +9544,92 @@ impl Render for WorkspaceView {
                     ))
                     .child(action_chip(
                         "sidebar-new-folder",
-                        Icon::Folder,
+                        Icon::FolderPlus,
                         "Nova pasta",
                         Self::on_new_folder_action,
                         cx,
                     ))
-                    .child(action_chip(
-                        "sidebar-today",
-                        Icon::Clock,
-                        "Hoje",
-                        Self::on_today_action,
-                        cx,
-                    ))
-            })
-            .child(
+                    .child(
+                        div()
+                            .id("inspector-trash-btn")
+                            .size(px(32.0))
+                            .flex_shrink(0.0)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border_soft)
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(|s| {
+                                s.bg(theme.hover)
+                                    .border_color(theme.danger)
+                                    .text_color(theme.danger)
+                            })
+                            .child(Icon::Trash.element(15.0, theme.muted))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, window, cx| {
+                                    this.open_trash_modal(window, cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("inspector-options-btn")
+                            .size(px(32.0))
+                            .flex_shrink(0.0)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border_soft)
+                            .bg(if self.insp_menu_open {
+                                theme.accent_soft
+                            } else {
+                                theme.panel
+                            })
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(theme.hover))
+                            .child(Icon::DotsVertical.element(15.0, theme.muted))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(Self::on_insp_menu_toggle),
+                            ),
+                    );
                 div()
-                    .px(px(12.0))
-                    .pb(px(4.0))
-                    .child(widgets::section_label("ARQUIVOS", &theme)),
-            )
+                    .px(px(14.0))
+                    .pt(px(12.0))
+                    .pb(px(11.0))
+                    .border_b_1()
+                    .border_color(theme.border_soft)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(Icon::Files.element(13.0, theme.faint))
+                            .child(
+                                div()
+                                    .text_size(tsz(&theme, 10.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.faint)
+                                    .child("INSPETOR DE ARQUIVOS"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.0))
+                            .text_size(tsz(&theme, 16.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.strong)
+                            .child(self.vault_name.clone()),
+                    )
+                    .child(actions_row)
+            })
             .child(tree_div)
             .child(
                 div()
@@ -8777,10 +9637,33 @@ impl Render for WorkspaceView {
                     .py(px(8.0))
                     .border_t_1()
                     .border_color(theme.border)
+                    .flex()
+                    .items_center()
                     .text_size(tsz(&theme, 11.0))
                     .text_color(theme.faint)
-                    .child(format!("{} notas · Armazenamento local", self.notes_count)),
+                    .child(format!(
+                        "{} {} · {} {}",
+                        self.notes_count,
+                        if self.notes_count == 1 {
+                            "nota"
+                        } else {
+                            "notas"
+                        },
+                        folders_count,
+                        if folders_count == 1 {
+                            "pasta"
+                        } else {
+                            "pastas"
+                        },
+                    ))
+                    .child(div().flex_1())
+                    .child("Armazenamento local"),
             );
+        if self.insp_menu_open {
+            // Último filho da sidebar: pinta sobre a árvore (irmãos
+            // anteriores), com a âncora absoluta calculada no painel.
+            sidebar = sidebar.child(self.insp_options_menu(cx));
+        }
         sidebar = sidebar.on_key_down(cx.listener(Self::on_sidebar_key));
         if let Some(handle) = &self.sidebar_focus {
             let handle = handle.clone();
@@ -9330,6 +10213,7 @@ impl Render for WorkspaceView {
                 .relative()
                 .size_full()
                 .text_color(theme.text)
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_insp_outside_click))
                 .child(root)
                 .child(stack);
             if let Some(overlay) = self.dialog_overlay(cx) {
@@ -9346,6 +10230,9 @@ impl Render for WorkspaceView {
             }
             if let Some(search) = self.search_modal_overlay(window, cx) {
                 wrapper = wrapper.child(search);
+            }
+            if let Some(trash) = self.trash_modal_overlay(window, cx) {
+                wrapper = wrapper.child(trash);
             }
             wrapper
         }
@@ -10810,6 +11697,187 @@ mod tests {
         assert!(
             !ws.try_open_search_modal(),
             "palette aberta bloqueia o modal"
+        );
+    }
+
+    #[test]
+    fn tag_click_core_opens_modal_with_hash_tag() {
+        // BUG-G27-01: o clique de mouse em tag (inline na leitura e linha
+        // do painel Tags) roda a mesma sequência do Enter — apply_tag +
+        // abrir o modal com a query "#tag". O gesto físico do mouse é da
+        // sessão manual da QA; aqui fica coberta a sequência dos handlers.
+        let (mut ws, _dir) = seeded_ws("tag-click-modal");
+        ws.panels.apply_tag("cozinha");
+        assert!(ws.try_open_search_modal(), "clique de tag abre o modal");
+        assert!(ws.search_modal_open);
+        assert_eq!(ws.panels.query, "#cozinha");
+    }
+
+    // ---------- Inspetor de arquivos v3 (ordenação, favoritos, lixeira)
+
+    fn insp_node(name: &str, rel: &str, is_dir: bool, children: Vec<TreeNode>) -> TreeNode {
+        TreeNode {
+            name: name.to_string(),
+            rel: rel.to_string(),
+            is_dir,
+            children,
+        }
+    }
+
+    #[test]
+    fn tree_sort_folders_first_then_mode_at_every_level() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut mtimes: HashMap<String, SystemTime> = HashMap::new();
+        mtimes.insert("b.md".to_string(), now);
+        mtimes.insert("a.md".to_string(), now - Duration::from_secs(10 * 86_400));
+        mtimes.insert("pasta/x.md".to_string(), now - Duration::from_secs(86_400));
+        mtimes.insert(
+            "pasta/y.md".to_string(),
+            now - Duration::from_secs(3 * 86_400),
+        );
+        let base = || {
+            vec![
+                insp_node("b", "b.md", false, vec![]),
+                insp_node(
+                    "pasta",
+                    "pasta",
+                    true,
+                    vec![
+                        insp_node("y", "pasta/y.md", false, vec![]),
+                        insp_node("x", "pasta/x.md", false, vec![]),
+                    ],
+                ),
+                insp_node("a", "a.md", false, vec![]),
+            ]
+        };
+        let names = |nodes: &[TreeNode]| nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+
+        let mut nodes = base();
+        sort_tree_nodes(&mut nodes, TreeSort::NameAsc, &mtimes);
+        assert_eq!(names(&nodes), ["pasta", "a", "b"]);
+        assert_eq!(
+            names(&nodes[0].children),
+            ["x", "y"],
+            "filhos ordenam junto"
+        );
+
+        let mut nodes = base();
+        sort_tree_nodes(&mut nodes, TreeSort::NameDesc, &mtimes);
+        assert_eq!(names(&nodes), ["pasta", "b", "a"]);
+
+        let mut nodes = base();
+        sort_tree_nodes(&mut nodes, TreeSort::Recent, &mtimes);
+        assert_eq!(names(&nodes), ["pasta", "b", "a"], "b é a mais recente");
+
+        let mut nodes = base();
+        sort_tree_nodes(&mut nodes, TreeSort::Oldest, &mtimes);
+        assert_eq!(names(&nodes), ["pasta", "a", "b"], "a é a mais antiga");
+    }
+
+    #[test]
+    fn trashed_ago_and_row_texts() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let day = Duration::from_secs(86_400);
+        assert_eq!(trashed_ago_label(Some(now), now), "apagada hoje");
+        assert_eq!(trashed_ago_label(Some(now - day), now), "apagada ontem");
+        assert_eq!(
+            trashed_ago_label(Some(now - 2 * day), now),
+            "apagada há 2 dias"
+        );
+        assert_eq!(
+            trashed_ago_label(Some(now - 40 * day), now),
+            "apagada há 1 mês"
+        );
+        assert_eq!(
+            trashed_ago_label(Some(now - 400 * day), now),
+            "apagada há 1 ano"
+        );
+        assert_eq!(trashed_ago_label(None, now), "apagada recentemente");
+        // Futuro (relógio do arquivo adiantado) não quebra: cai em "hoje".
+        assert_eq!(trashed_ago_label(Some(now + day), now), "apagada hoje");
+
+        let entry = TrashEntry {
+            trash_name: "123-lista.md".to_string(),
+            original_rel: Some("mercado/lista.md".to_string()),
+            trashed_at: Some(now - 2 * day),
+            is_dir: false,
+        };
+        let (name, subtitle) = trash_row_texts(&entry, now);
+        assert_eq!(name, "lista");
+        assert_eq!(subtitle, "mercado · apagada há 2 dias");
+
+        let root = TrashEntry {
+            trash_name: "123-receita-antiga.md".to_string(),
+            original_rel: Some("receita-antiga.md".to_string()),
+            trashed_at: Some(now),
+            is_dir: false,
+        };
+        let (name, subtitle) = trash_row_texts(&root, now);
+        assert_eq!(name, "receita-antiga");
+        assert_eq!(subtitle, "apagada hoje");
+    }
+
+    #[test]
+    fn trash_modal_core_lists_restores_and_purges() {
+        // Ciclo completo pelo serviço: apagar nota (vai para a lixeira),
+        // abrir o modal (lista com o item), restaurar (volta ao vault),
+        // apagar de novo e excluir para sempre (some de vez).
+        let (mut ws, dir) = seeded_ws("insp-trash");
+        ws.service_trash("receitas.md").unwrap();
+        assert!(!dir.join("receitas.md").exists());
+
+        assert!(ws.try_open_trash_modal(), "a lixeira abre o modal");
+        assert!(!ws.search_modal_open, "modal de busca fica fechado");
+        assert_eq!(ws.trash_entries.len(), 1);
+        let trash_name = ws.trash_entries[0].trash_name.clone();
+        assert!(trash_name.contains("receitas"));
+
+        let restored = ws.service_restore_trash(&trash_name).unwrap();
+        assert_eq!(restored, "receitas.md");
+        assert!(dir.join("receitas.md").exists(), "restaurou ao vault");
+        assert!(ws.trash_entries.is_empty(), "saiu da lista da lixeira");
+
+        ws.service_trash("receitas.md").unwrap();
+        let again = ws.service.borrow().trash_entries().unwrap();
+        assert_eq!(again.len(), 1);
+        ws.service_purge_trash(&again[0].trash_name).unwrap();
+        assert!(!dir.join("receitas.md").exists());
+        assert!(ws.service.borrow().trash_entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn favs_only_and_sort_shape_the_visible_rows() {
+        let (mut ws, _dir) = seeded_ws("insp-favs");
+        assert!(
+            ws.mtimes.contains_key("receitas.md"),
+            "mtime colhido na abertura"
+        );
+        ws.service.borrow_mut().toggle_favorite("receitas.md");
+        ws.panels.invalidate();
+        let mut svc = ws.service.borrow_mut();
+        ws.panels.refresh(&mut svc, None);
+        drop(svc);
+        assert!(
+            ws.is_favorite_rel("receitas.md"),
+            "painéis recarregam favoritos"
+        );
+
+        ws.favs_only = true;
+        let rows = ws.filtered_tree_rows();
+        let rels: Vec<&str> = rows.iter().map(|r| r.rel.as_str()).collect();
+        assert!(rels.contains(&"receitas.md"), "favorita fica visível");
+        assert!(!rels.contains(&"pasta/nota.md"), "não favorita some");
+        assert!(!rels.contains(&"Templates/base.md"));
+        assert!(rows.iter().any(|r| r.is_dir), "pastas continuam na árvore");
+
+        ws.favs_only = false;
+        ws.tree_sort = TreeSort::NameAsc;
+        let rows = ws.filtered_tree_rows();
+        assert!(rows.first().is_some_and(|r| r.is_dir), "pastas primeiro");
+        assert_eq!(
+            rows.last().map(|r| r.rel.as_str()),
+            Some("receitas.md"),
+            "arquivo da raiz fecha a lista"
         );
     }
 
