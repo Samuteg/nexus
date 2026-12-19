@@ -3,7 +3,7 @@
 //! F2: spike do editor. F3: casca P0 mínima (Welcome + workspace com
 //! sidebar/abas/estado, modo leitura).
 //!
-//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=tags|outline|connections|favorites|today|tasks] [--search=<query>] [--search-modal=<query>] [--trash-modal] [--inspector-menu] [--tasks-done] [--tasks-project=<nome>] [--tasks-priority=<all|high|medium|low|none>] [--palette=<notes|actions|links>] [--palette-query=<texto>] [--settings=<appearance|editor|general>] [--settings-accent=<0-3>] [--graph] [--graph-large] [--graph-orphans] [--session=conflict|external|recovery|save-error]`
+//! Uso: `nexus-gpui [caminho] [--bench] [--quit-after-ms=N] [--theme=dark|light] [--read] [--shot <png>] [--demo-widgets] [--panels] [--panel=tags|outline|connections|favorites|today|tasks] [--search=<query>] [--search-modal=<query>] [--trash-modal] [--inspector-menu] [--tasks-done] [--tasks-project=<nome>] [--tasks-priority=<all|high|medium|low|none>] [--palette=<notes|actions|links>] [--palette-query=<texto>] [--settings=<appearance|editor|general>] [--settings-accent=<0-3>] [--graph] [--graph-rail] [--graph-panel] [--assistant] [--graph-large] [--graph-orphans] [--session=conflict|external|recovery|save-error]`
 //! - Sem caminho, abre o Welcome (ou a demo, com `--bench`).
 //! - Caminho para pasta abre o vault; para arquivo `.md`, o vault da pasta
 //!   pai com a nota aberta em aba (igual ao `nexus <vault>` do egui).
@@ -93,6 +93,9 @@ struct Cli {
     settings_tab: Option<settings::SettingsTab>,
     settings_accent: Option<usize>,
     graph_demo: bool,
+    graph_rail_demo: bool,
+    graph_panel_demo: bool,
+    assistant_demo: bool,
     graph_large: bool,
     graph_orphans: bool,
     session_demo: Option<shell::SessionDemoKind>,
@@ -126,6 +129,9 @@ fn parse_cli() -> Cli {
     let mut settings_tab: Option<settings::SettingsTab> = None;
     let mut settings_accent: Option<usize> = None;
     let mut graph_demo = false;
+    let mut graph_rail_demo = false;
+    let mut graph_panel_demo = false;
+    let mut assistant_demo = false;
     let mut graph_large = false;
     let mut graph_orphans = false;
     let mut session_demo: Option<shell::SessionDemoKind> = None;
@@ -188,6 +194,17 @@ fn parse_cli() -> Cli {
         } else if arg == "--graph" {
             // Dev/smoke (fatia 11): grafo aberto sobre o vault dos painéis.
             graph_demo = true;
+        } else if arg == "--graph-rail" {
+            // Dev/smoke (sidebar v2.1): grafo pelo rail em Global, com
+            // o painel direito aberto como numa sessão real.
+            graph_rail_demo = true;
+        } else if arg == "--graph-panel" {
+            // Dev/smoke (sidebar v2.1): grafo pelo Ver Graph do painel
+            // Conexões, em foco local na nota ativa.
+            graph_panel_demo = true;
+        } else if arg == "--assistant" {
+            // Dev/smoke (sidebar v2): assistente central aberto.
+            assistant_demo = true;
         } else if arg == "--graph-large" {
             // Dev/smoke (fatia 11): grafo sobre o vault sintético grande
             // (640 notas; bench de prepaint com NEXUS_GPUI_METRICS=1).
@@ -254,6 +271,9 @@ fn parse_cli() -> Cli {
         settings_tab,
         settings_accent,
         graph_demo,
+        graph_rail_demo,
+        graph_panel_demo,
+        assistant_demo,
         graph_large,
         graph_orphans,
         session_demo,
@@ -311,7 +331,10 @@ fn main() {
             || args.session_demo.is_some()
             || args.trash_modal_demo
             || args.inspector_menu_demo
-            || args.graph_demo =>
+            || args.graph_demo
+            || args.graph_rail_demo
+            || args.graph_panel_demo
+            || args.assistant_demo =>
         {
             let file = if args.graph_large {
                 shell::graph_large_vault_dir().join("comeco.md")
@@ -322,7 +345,10 @@ fn main() {
                 || args.session_demo.is_some()
                 || args.trash_modal_demo
                 || args.inspector_menu_demo
-                || args.graph_demo)
+                || args.graph_demo
+                || args.graph_rail_demo
+                || args.graph_panel_demo
+                || args.assistant_demo)
                 && !args.bench
                 && !args.demo_widgets
             {
@@ -352,6 +378,9 @@ fn main() {
                 || args.palette_tab.is_some()
                 || args.search_modal_seed.is_some()
                 || args.settings_tab.is_some()
+                || args.graph_rail_demo
+                || args.graph_panel_demo
+                || args.assistant_demo
             {
                 ws_view.set_panels_enabled(true);
                 ws_view.set_panel_shot_focus(true);
@@ -410,6 +439,15 @@ fn main() {
             }
             if args.graph_demo {
                 ws_view.set_initial_graph(args.graph_orphans);
+            }
+            if args.graph_rail_demo {
+                ws_view.set_initial_graph_rail();
+            }
+            if args.graph_panel_demo {
+                ws_view.set_initial_graph_panel();
+            }
+            if args.assistant_demo {
+                ws_view.set_initial_assistant();
             }
             if let Some(kind) = args.session_demo {
                 ws_view.set_initial_session(kind);

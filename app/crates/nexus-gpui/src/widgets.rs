@@ -304,18 +304,26 @@ pub fn loading_state(
 // ------------------------------------------------------------------ list rows
 
 fn row_texts(title: &str, subtitle: Option<&str>, active: bool, theme: &Theme) -> Div {
-    let mut col = div().flex_1().flex().flex_col().justify_center().child(
-        div()
-            .text_size(tsz(theme, 13.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if active { theme.strong } else { theme.text })
-            .child(title.to_string()),
-    );
+    let mut col = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .child(
+            div()
+                .text_size(tsz(theme, 13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if active { theme.strong } else { theme.text })
+                .truncate()
+                .child(title.to_string()),
+        );
     if let Some(sub) = subtitle {
         col = col.child(
             div()
                 .text_size(tsz(theme, 11.0))
                 .text_color(theme.faint)
+                .truncate()
                 .child(sub.to_string()),
         );
     }
@@ -428,6 +436,86 @@ pub fn list_row_dyn(
         )
 }
 
+fn row_badge(text: &str, fg: Hsla, theme: &Theme) -> Div {
+    div()
+        .flex_shrink_0()
+        .rounded(px(8.0))
+        .bg(theme.accent_soft)
+        .px(px(6.0))
+        .py(px(1.0))
+        .text_size(tsz(theme, 11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .child(text.to_string())
+}
+
+/// Linha dos painéis redesenhados (sidebar v2): pastilha de ícone (ou
+/// rótulo curto, ex.: nível H2 da Estrutura) + título/subtítulo + selo
+/// à direita ("aberta", "no cursor", contagem). Mesma casca de card,
+/// foco e clique das `list_row_dyn`.
+#[allow(clippy::too_many_arguments)]
+pub fn panel_row_dyn(
+    id: gpui::ElementId,
+    title: &str,
+    subtitle: Option<&str>,
+    active: bool,
+    focused: bool,
+    indent_px: f32,
+    leading_icon: Option<Icon>,
+    leading_color: Hsla,
+    leading_text: Option<String>,
+    badge: Option<&str>,
+    theme: &Theme,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let height = if subtitle.is_some() {
+        ROW_HEIGHT_WITH_SUBTITLE
+    } else {
+        ROW_HEIGHT_SINGLE
+    };
+    let mut inner = row_container_indented(theme, active, focused, height, indent_px)
+        .child(row_bar(active, theme, height));
+    if let Some(text) = leading_text {
+        inner = inner.child(
+            div()
+                .size(px(26.0))
+                .flex_shrink_0()
+                .rounded(px(7.0))
+                .bg(theme.hover)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(tsz(theme, 10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted)
+                .child(text),
+        );
+    } else if let Some(icon) = leading_icon {
+        inner = inner.child(
+            div()
+                .size(px(26.0))
+                .flex_shrink_0()
+                .rounded(px(7.0))
+                .bg(theme.hover)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon.element(14.0, leading_color)),
+        );
+    }
+    inner = inner.child(row_texts(title, subtitle, active, theme));
+    if let Some(badge) = badge {
+        inner = inner.child(row_badge(badge, theme.accent_text, theme));
+    }
+    div()
+        .id(id)
+        .cursor(CursorStyle::PointingHand)
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            on_click(ev, window, cx)
+        })
+        .child(inner)
+}
+
 /// Linha com ícone trailing clicável (estrela de Favoritos, fechar…).
 /// Clique da linha e do ícone são irmãos, nunca o mesmo alvo.
 #[allow(clippy::too_many_arguments)]
@@ -493,6 +581,7 @@ pub fn list_row_trailing_dyn(
     subtitle: Option<&str>,
     active: bool,
     focused: bool,
+    badge: Option<&str>,
     trailing: Icon,
     trailing_color: Hsla,
     theme: &Theme,
@@ -505,6 +594,12 @@ pub fn list_row_trailing_dyn(
         ROW_HEIGHT_SINGLE
     };
     let hover = theme.hover;
+    let mut container = row_container(theme, active, focused, height)
+        .child(row_bar(active, theme, height))
+        .child(row_texts(title, subtitle, active, theme));
+    if let Some(badge) = badge {
+        container = container.child(row_badge(badge, theme.accent_text, theme));
+    }
     div()
         .id(id)
         .w_full()
@@ -518,11 +613,7 @@ pub fn list_row_trailing_dyn(
                 .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                     on_click(ev, window, cx)
                 })
-                .child(
-                    row_container(theme, active, focused, height)
-                        .child(row_bar(active, theme, height))
-                        .child(row_texts(title, subtitle, active, theme)),
-                ),
+                .child(container),
         )
         .child(
             div()
@@ -642,6 +733,7 @@ pub fn task_row_dyn(
     done: bool,
     overdue: bool,
     focused: bool,
+    badge: Option<&str>,
     theme: &Theme,
     on_click_row: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     on_click_check: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
@@ -655,6 +747,7 @@ pub fn task_row_dyn(
     };
     let texts = div()
         .flex_1()
+        .min_w(px(0.0))
         .flex()
         .flex_col()
         .justify_center()
@@ -685,6 +778,17 @@ pub fn task_row_dyn(
     if done {
         checkbox = checkbox.child(Icon::Check.element(11.0, theme.on_accent));
     }
+    let mut row_box = row_container(theme, false, focused, height)
+        .child(row_bar(false, theme, height))
+        .child(texts);
+    if let Some(badge) = badge {
+        let fg = match badge {
+            "!p1" => theme.danger,
+            "!p2" => theme.warning,
+            _ => theme.muted,
+        };
+        row_box = row_box.child(row_badge(badge, fg, theme));
+    }
     div()
         .id(id)
         .w_full()
@@ -706,15 +810,12 @@ pub fn task_row_dyn(
         .child(
             div()
                 .flex_1()
+                .min_w(px(0.0))
                 .cursor(CursorStyle::PointingHand)
                 .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                     on_click_row(ev, window, cx)
                 })
-                .child(
-                    row_container(theme, false, focused, height)
-                        .child(row_bar(false, theme, height))
-                        .child(texts),
-                ),
+                .child(row_box),
         )
 }
 

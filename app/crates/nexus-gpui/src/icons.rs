@@ -43,6 +43,12 @@ const FILES: &str = svg_data!(
 const NETWORK: &str = svg_data!(
     "<circle cx='18' cy='5' r='3'/><circle cx='6' cy='12' r='3'/><circle cx='18' cy='19' r='3'/><path d='m8.59 13.51 6.83 3.98M15.41 6.51l-6.82 3.98'/>"
 );
+// Grafo (sidebar direita v2.1: ícone próprio do rail + "Ver Graph"):
+// nó central ligado a quatro satélites — distinto do Network do painel
+// Conexões para os dois destinos não se confundirem no rail.
+const GRAPH: &str = svg_data!(
+    "<circle cx='12' cy='12' r='3'/><circle cx='5' cy='5' r='2'/><circle cx='19' cy='5' r='2'/><circle cx='5' cy='19' r='2'/><circle cx='19' cy='19' r='2'/><path d='M10.2 10.2 6.5 6.5M13.8 10.2l3.7-3.7M10.2 13.8l-3.7 3.7M13.8 13.8l3.7 3.7'/>"
+);
 const LIST_TREE: &str =
     svg_data!("<path d='M9 6h12M9 12h12M9 18h12'/><path d='M4 6h.01M4 12h.01M4 18h.01'/>");
 const ARROW_RIGHT: &str = svg_data!("<path d='M5 12h14M13 6l6 6-6 6'/>");
@@ -112,6 +118,8 @@ pub enum Icon {
     Calendar,
     File,
     Network,
+    /// Grafo (rail da sidebar direita v2.1 + botão "Ver Graph").
+    Graph,
     ListTree,
     ArrowRight,
     ArrowLeft,
@@ -159,6 +167,7 @@ impl Icon {
         Icon::Calendar,
         Icon::File,
         Icon::Network,
+        Icon::Graph,
         Icon::ListTree,
         Icon::ArrowRight,
         Icon::ArrowLeft,
@@ -198,6 +207,7 @@ impl Icon {
             Icon::Calendar => CALENDAR,
             Icon::File => FILE,
             Icon::Network => NETWORK,
+            Icon::Graph => GRAPH,
             Icon::ListTree => LIST_TREE,
             Icon::ArrowRight => ARROW_RIGHT,
             Icon::ArrowLeft => ARROW_LEFT,
@@ -277,6 +287,7 @@ mod tests {
             "Calendar",
             "File",
             "Network",
+            "Graph",
             "ListTree",
             "ArrowRight",
             "Hash",

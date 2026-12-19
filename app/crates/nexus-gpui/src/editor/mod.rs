@@ -555,6 +555,13 @@ impl EditorView {
         self.text.split_whitespace().count()
     }
 
+    /// Linha (zero-based) do cursor no texto de trabalho — o painel
+    /// Estrutura marca com ela o título "no cursor" (sidebar v2).
+    pub fn cursor_line(&self) -> usize {
+        let cursor = self.buffer.cursor().min(self.text.len());
+        self.text[..cursor].matches('\n').count()
+    }
+
     /// Troca os tokens visuais (comando "Alternar tema" da palette, fatia 9):
     /// as cores são relidas a cada prepaint de `self.theme`, então basta
     /// guardar e redesenhar — layout/buffers não dependem da paleta.

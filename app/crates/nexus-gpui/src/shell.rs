@@ -746,6 +746,21 @@ pub struct WorkspaceView {
     settings_focus: Option<FocusHandle>,
     settings_focus_pending: bool,
     settings_return_focus: Option<FocusHandle>,
+    settings_scroll: ScrollHandle,
+    // Assistente/chat central (sidebar v2): sem serviço de agente hoje —
+    // a view é o estado honesto ("não disponível"), nunca uma conversa
+    // fingida. Ocupa o centro no lugar do editor, como grafo/config.
+    assistant_open: bool,
+    assistant_focus: Option<FocusHandle>,
+    assistant_focus_pending: bool,
+    // Sementes dev de destino central (`--graph*`/`--assistant`/
+    // `--settings`): registradas antes da janela, aplicadas no fim da
+    // abertura inicial — abrir a nota pendente fecharia os destinos.
+    initial_graph_global: bool,
+    initial_graph_panel: bool,
+    initial_graph_dev: Option<bool>,
+    initial_assistant: bool,
+    initial_settings: Option<SettingsTab>,
     // Grafo (§2.7, fatia 11): modelo puro em `graph_layout.rs` (câmera,
     // filtros e cache por assinatura em `Rc<RefCell>` para o elemento do
     // canvas poder aplicar o fit no prepaint, como o layout do editor);
@@ -1265,6 +1280,15 @@ impl WorkspaceView {
             settings_focus: None,
             settings_focus_pending: false,
             settings_return_focus: None,
+            settings_scroll: ScrollHandle::default(),
+            assistant_open: false,
+            assistant_focus: None,
+            assistant_focus_pending: false,
+            initial_graph_global: false,
+            initial_graph_panel: false,
+            initial_graph_dev: None,
+            initial_assistant: false,
+            initial_settings: None,
             graph_open: false,
             graph: Rc::new(RefCell::new(GraphUiState::default())),
             graph_cache: GraphCache::default(),
@@ -1524,6 +1548,11 @@ impl WorkspaceView {
     fn activate_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         if i < self.tabs.len() {
             self.active = Some(i);
+            // Clicar numa aba de nota volta ao editor (sidebar v2):
+            // grafo/config/assistente fecham sem tocar nas abas.
+            if self.center_open() {
+                self.close_center_dests();
+            }
             self.focus_active(window, cx);
             self.persist_workspace(cx);
             cx.notify();
@@ -1627,6 +1656,9 @@ impl WorkspaceView {
             confirm_close: false,
         });
         self.active = Some(self.tabs.len() - 1);
+        if self.center_open() {
+            self.close_center_dests();
+        }
         if record {
             self.history.push(rel);
         }
@@ -2498,15 +2530,180 @@ impl WorkspaceView {
         }
     }
 
+    /// Algum destino central (grafo/config/assistente) no lugar do
+    /// editor? As abas da nota continuam lá, intactas.
+    fn center_open(&self) -> bool {
+        self.graph_open || self.settings_open || self.assistant_open
+    }
+
+    /// Volta ao editor fechando os três destinos centrais (clique na
+    /// aba da nota): nenhuma aba/texto é tocado.
+    fn close_center_dests(&mut self) {
+        self.graph_open = false;
+        self.graph_drag = None;
+        self.assistant_open = false;
+        let _ = self.settings_close_state();
+    }
+
+    fn dismiss_settings_and_assistant(&mut self) {
+        self.assistant_open = false;
+        let _ = self.settings_close_state();
+    }
+
+    fn dismiss_graph_and_settings(&mut self) {
+        self.graph_open = false;
+        self.graph_drag = None;
+        let _ = self.settings_close_state();
+    }
+
     /// Núcleo do alternar (sem janela, testável): abre consumindo o
     /// snapshot do serviço, ou fecha sem tocar em abas/texto/seleção —
     /// voltar ao editor é só não renderizar o grafo no lugar dele.
     fn toggle_graph_core(&mut self) -> bool {
         self.graph_open = !self.graph_open;
         if self.graph_open {
+            // Destino central novo dispensa os outros dois (config/
+            // assistente voltam sem tocar nas abas).
+            self.dismiss_settings_and_assistant();
             self.refresh_graph_cache();
         }
         self.graph_open
+    }
+
+    /// Abre o grafo em visão Global (rail, sidebar v2.1): sem foco
+    /// local nem seleção herdada; se já aberto, só recentra o pedido
+    /// de enquadramento, sem alternar fechando.
+    fn open_graph_global_core(&mut self) {
+        {
+            let mut graph = self.graph.borrow_mut();
+            graph.selected = None;
+            graph.filters.local_focus = false;
+        }
+        self.dismiss_settings_and_assistant();
+        if !self.graph_open {
+            self.graph_open = true;
+            self.refresh_graph_cache();
+        }
+        self.graph.borrow_mut().fit_requested = true;
+    }
+
+    fn open_graph_global(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.open_graph_global_core();
+        self.graph_focus_pending = true;
+        cx.notify();
+    }
+
+    /// Rail §2.2 (sidebar v2.1): ícone de Graph alterna o destino
+    /// central — abre em Global ou volta ao editor.
+    fn on_rail_graph(&mut self, _ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.graph_open {
+            self.close_graph(window, cx);
+        } else {
+            self.open_graph_global(window, cx);
+        }
+    }
+
+    /// Núcleo do assistente central (sem janela, testável): alterna a
+    /// view honesta de indisponibilidade; abrir dispensa grafo/config.
+    /// Não há serviço de agente — nenhum envio/resposta é fingido.
+    fn toggle_assistant_core(&mut self) -> bool {
+        self.assistant_open = !self.assistant_open;
+        if self.assistant_open {
+            self.dismiss_graph_and_settings();
+        }
+        self.assistant_open
+    }
+
+    fn toggle_assistant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.toggle_assistant_core() {
+            self.assistant_focus_pending = true;
+        } else {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_assistant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.assistant_open = false;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn on_assistant_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.assistant_open && ev.keystroke.key.as_str() == "escape" {
+            self.close_assistant(window, cx);
+        }
+    }
+
+    /// Dev para captura (`--assistant`): chat central aberto, honesto.
+    pub fn set_initial_assistant(&mut self) {
+        self.initial_assistant = true;
+    }
+
+    fn apply_initial_assistant(&mut self) {
+        self.dismiss_graph_and_settings();
+        self.assistant_open = true;
+        self.assistant_focus_pending = true;
+    }
+
+    /// Dev para captura (`--graph-rail`): grafo pelo rail em Global,
+    /// com o painel direito como está (não fecha).
+    pub fn set_initial_graph_rail(&mut self) {
+        self.initial_graph_global = true;
+    }
+
+    fn apply_initial_graph_global(&mut self) {
+        self.open_graph_global_core();
+        self.graph_focus_pending = true;
+    }
+
+    /// Dev para captura (`--graph-panel`): grafo pelo botão Ver Graph
+    /// do painel Conexões — foco local na nota ativa, painel aberto
+    /// como na sessão real; o clique físico fica para o QA.
+    pub fn set_initial_graph_panel(&mut self) {
+        self.initial_graph_panel = true;
+    }
+
+    fn apply_initial_graph_panel(&mut self) {
+        let Some(rel) = self.active_tab().map(|tab| tab.rel.clone()) else {
+            return;
+        };
+        self.dismiss_settings_and_assistant();
+        {
+            let mut graph = self.graph.borrow_mut();
+            graph.selected = Some(rel);
+            graph.filters.local_focus = true;
+        }
+        if !self.graph_open {
+            self.graph_open = true;
+            self.refresh_graph_cache();
+        }
+        self.graph.borrow_mut().fit_requested = true;
+        self.graph_focus_pending = true;
+    }
+
+    /// Aplica as sementes dev de destino central registradas antes da
+    /// janela (fim da abertura inicial, depois da aba pendente aberta —
+    /// `open_rel` fecha os destinos centrais ao trocar de nota).
+    fn apply_initial_center(&mut self) {
+        if self.initial_graph_global {
+            self.initial_graph_global = false;
+            self.apply_initial_graph_global();
+        }
+        if self.initial_graph_panel {
+            self.initial_graph_panel = false;
+            self.apply_initial_graph_panel();
+        }
+        if let Some(orphans_only) = self.initial_graph_dev.take() {
+            self.apply_initial_graph_dev(orphans_only);
+        }
+        if self.initial_assistant {
+            self.initial_assistant = false;
+            self.apply_initial_assistant();
+        }
+        if let Some(tab) = self.initial_settings.take() {
+            self.apply_initial_settings(tab);
+        }
     }
 
     fn toggle_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2532,6 +2729,10 @@ impl WorkspaceView {
     /// Dev para captura (`--graph[|-large|-orphans]`, fatia 11): grafo
     /// aberto (com o filtro de órfãs se pedido) sobre o vault demo.
     pub fn set_initial_graph(&mut self, orphans_only: bool) {
+        self.initial_graph_dev = Some(orphans_only);
+    }
+
+    fn apply_initial_graph_dev(&mut self, orphans_only: bool) {
         // Captura dev: o inspector do grafo ocupa a lateral; o painel
         // direito de painéis fecharia a tela só para a foto.
         self.panels.open = false;
@@ -4109,6 +4310,11 @@ impl WorkspaceView {
         if self.settings_blocked() || self.settings_open {
             return false;
         }
+        // Página central (sidebar v2): abrir dispensa grafo/assistente
+        // antes de registrar o foco de retorno.
+        self.dismiss_settings_and_assistant();
+        self.graph_open = false;
+        self.graph_drag = None;
         self.settings_working =
             settings_from_applied(&self.service.borrow().settings().clone(), &self.theme);
         self.settings_ui.resync(&self.settings_working);
@@ -4137,6 +4343,11 @@ impl WorkspaceView {
     /// Dev para captura (`--settings=<aba>`, fatia 10): tela aberta já na
     /// aba pedida.
     pub fn set_initial_settings(&mut self, tab: SettingsTab) {
+        self.initial_settings = Some(tab);
+    }
+
+    fn apply_initial_settings(&mut self, tab: SettingsTab) {
+        self.dismiss_graph_and_settings();
         self.settings_working =
             settings_from_applied(&self.service.borrow().settings().clone(), &self.theme);
         self.settings_ui.tab = tab;
@@ -4395,15 +4606,6 @@ impl WorkspaceView {
         }
     }
 
-    fn on_settings_backdrop_click(
-        &mut self,
-        _ev: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_settings(window, cx);
-    }
-
     fn settings_step_button(
         &self,
         id: &'static str,
@@ -4489,24 +4691,18 @@ impl WorkspaceView {
         out
     }
 
-    /// Overlay modal das Settings (§2.10): backdrop que fecha ao clicar
-    /// fora, cartão de 560px centrado no topo, 3 abas fiéis ao egui e
+    /// Página central das Settings (§2.10, sidebar v2): ocupa o centro
+    /// no lugar do editor (a aba da nota continua lá), com exatamente
+    /// os mesmos campos do antigo modal — 3 abas fiéis ao egui e
     /// aplicação imediata de cada gesto (salva pelo serviço na hora).
-    fn settings_overlay(
+    /// Esc/botão de volta à nota devolvem o foco ao editor.
+    fn settings_page(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
-        if !self.settings_open {
-            return None;
-        }
+    ) -> impl gpui::IntoElement {
         let theme = self.theme.clone();
-        let backdrop_color = {
-            let mut color = theme.bg;
-            color.a = 0.55;
-            color
-        };
-        let width = (window.viewport_size().width - px(48.0)).min(px(560.0));
+        let width = (window.viewport_size().width - px(48.0)).min(px(680.0));
         let working = self.settings_working.clone();
         let dark_now = working.theme == ThemeMode::Dark;
         let tab = self.settings_ui.tab;
@@ -4519,6 +4715,10 @@ impl WorkspaceView {
                 .child(label)
         };
 
+        let back_label = self
+            .active_tab()
+            .map(|tab| tab.title.clone())
+            .unwrap_or_else(|| "Voltar ao editor".to_string());
         let header = div()
             .flex()
             .items_center()
@@ -4531,6 +4731,31 @@ impl WorkspaceView {
                     .child("Configurações"),
             )
             .child(div().flex_1())
+            .child(
+                div()
+                    .id("settings-back-to-note")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.panel)
+                    .text_size(tsz(&theme, 12.0))
+                    .text_color(theme.muted)
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|this| this.bg(theme.hover))
+                    .child(Icon::ArrowLeft.element(13.0, theme.muted))
+                    .child(back_label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, window, cx| {
+                            this.close_settings(window, cx);
+                        }),
+                    ),
+            )
             .child(widgets::kbd("ESC", &theme));
 
         let mut tabs_row = div().flex().items_center().gap(px(8.0));
@@ -4908,21 +5133,138 @@ impl WorkspaceView {
             let handle = handle.clone();
             card = card.track_focus(&handle);
         }
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .bg(backdrop_color)
-                .flex()
-                .justify_center()
-                .items_start()
-                .pt(px(48.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(Self::on_settings_backdrop_click),
-                )
-                .child(card),
-        )
+        div()
+            .id("nexus-gpui-settings-scroll")
+            .flex_1()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.settings_scroll)
+            .flex()
+            .justify_center()
+            .items_start()
+            .px(px(24.0))
+            .py(px(20.0))
+            .bg(theme.bg)
+            .child(card)
+    }
+
+    /// Assistente/chat central (sidebar v2): ocupa o centro no lugar
+    /// do editor, como grafo/config. Hoje não existe serviço de
+    /// agente, então a view é só o estado honesto de indisponibilidade
+    /// (o antigo toast do rail) — sem campo de digitar nem conversa
+    /// fingida. Voltar/Esc/aba da nota retomam o editor intacto.
+    fn assistant_view(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl gpui::IntoElement {
+        let theme = self.theme.clone();
+        let back_label = self
+            .active_tab()
+            .map(|tab| tab.title.clone())
+            .unwrap_or_else(|| "Voltar ao editor".to_string());
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .size(px(32.0))
+                    .flex_shrink_0()
+                    .rounded(px(8.0))
+                    .bg(theme.accent_soft)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::Sparkles.element(16.0, theme.accent_text)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(tsz(&theme, 15.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.strong)
+                            .child("Assistente"),
+                    )
+                    .child(
+                        div()
+                            .text_size(tsz(&theme, 11.0))
+                            .text_color(theme.muted)
+                            .child("A nota continua na sua aba — nada se perde aqui"),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("assistant-back-to-note")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.panel)
+                    .text_size(tsz(&theme, 12.0))
+                    .text_color(theme.muted)
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|this| this.bg(theme.hover))
+                    .child(Icon::ArrowLeft.element(13.0, theme.muted))
+                    .child(back_label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, window, cx| {
+                            this.close_assistant(window, cx);
+                        }),
+                    ),
+            );
+        let mut root = div()
+            .id("nexus-gpui-assistant")
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .px(px(24.0))
+            .py(px(20.0))
+            .bg(theme.bg)
+            .on_key_down(cx.listener(Self::on_assistant_key))
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(480.0))
+                            .rounded(px(12.0))
+                            .border_1()
+                            .border_color(theme.border_soft)
+                            .bg(theme.card)
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .child(widgets::empty_state(
+                                Icon::Sparkles,
+                                "Assistente não disponível",
+                                "Ainda não há conversa com o agente neste app. \
+                                 Quando ele existir, a conversa abre aqui no centro \
+                                 e a nota continua na sua aba.",
+                                &theme,
+                            )),
+                    ),
+            );
+        if let Some(handle) = &self.assistant_focus {
+            let handle = handle.clone();
+            root = root.track_focus(&handle);
+        }
+        root
     }
 
     // ---------- menu de contexto da árvore (§2.3)
@@ -6270,6 +6612,7 @@ impl WorkspaceView {
     /// ativa (seleção + `local_focus` do estado do grafo, fatia 11); se já
     /// estiver aberto, só recentra o foco, sem alternar fechando.
     fn open_graph_at(&mut self, rel: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_settings_and_assistant();
         {
             let mut graph = self.graph.borrow_mut();
             graph.selected = Some(rel.to_string());
@@ -6811,8 +7154,9 @@ impl WorkspaceView {
             )
     }
 
-    /// Painel direito real (F4): seletor dos sete painéis + o conteúdo do
-    /// painel ativo sobre o índice/workspace reais do serviço.
+    /// Painel direito real (F4): cabeçalho único do painel ativo
+    /// (sidebar v2 — o rail é o único seletor, sem grade de texto) +
+    /// o conteúdo sobre o índice/workspace reais do serviço.
     fn right_panel(
         &mut self,
         window: &mut Window,
@@ -6825,48 +7169,128 @@ impl WorkspaceView {
             .is_some_and(|h| h.is_focused(window));
         let active_rel = self.active_tab().map(|t| t.rel.clone());
 
-        // Seletor de painel (com os dois slots aguardando contrato).
-        let mut selector = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .px(px(10.0))
-            .py(px(10.0));
-        // Grade 2×2: os quatro rótulos não cabem numa linha só de 300px.
-        let add_kind_row = |kinds: &[PanelKind]| {
-            let mut row = div().flex().items_center().gap(px(6.0));
-            for &kind in kinds {
-                row = row.child(widgets::ghost_button(
-                    match kind {
-                        PanelKind::Tags => "panel-sel-tags",
-                        PanelKind::Outline => "panel-sel-outline",
-                        PanelKind::Connections => "panel-sel-connections",
-                        PanelKind::Favorites => "panel-sel-favorites",
-                        PanelKind::Today => "panel-sel-today",
-                        PanelKind::Tasks => "panel-sel-tasks",
+        // Cabeçalho único: ícone em pastilha + título + subtítulo de
+        // contexto/contagem + × que fecha (devolve o foco ao editor).
+        let (kind_icon, kind_subtitle) = match self.panels.active {
+            PanelKind::Tags => (
+                Icon::Tag,
+                format!(
+                    "{} tags · {} notas",
+                    self.panels.tags.len(),
+                    self.notes_count
+                ),
+            ),
+            PanelKind::Outline => (
+                Icon::ListTree,
+                match &active_rel {
+                    Some(rel) => format!(
+                        "{} · {} {}",
+                        rel_file_name(rel),
+                        self.panels.headings.len(),
+                        if self.panels.headings.len() == 1 {
+                            "título"
+                        } else {
+                            "títulos"
+                        }
+                    ),
+                    None => "sem nota aberta".to_string(),
+                },
+            ),
+            PanelKind::Connections => (
+                Icon::Network,
+                match &active_rel {
+                    Some(rel) => format!(
+                        "{} · {} conexões",
+                        rel_file_name(rel),
+                        self.panels.conn_badge
+                    ),
+                    None => "sem nota aberta".to_string(),
+                },
+            ),
+            PanelKind::Favorites => {
+                let n = self.panels.favorites.len();
+                (
+                    Icon::Star,
+                    if n == 0 {
+                        "0 favoritas".to_string()
+                    } else if n == 1 {
+                        "1 nota favorita".to_string()
+                    } else {
+                        format!("{n} notas favoritas")
                     },
-                    kind.label(),
-                    &theme,
-                    self.panels.active == kind,
-                    cx.listener(move |this, _ev, window, cx| {
-                        this.panels.active = kind;
-                        this.panels.open = true;
-                        this.focus_panel(window, cx);
-                        this.persist_workspace(cx);
-                        cx.notify();
-                    }),
-                ));
+                )
             }
-            row
+            PanelKind::Today => (
+                Icon::Calendar,
+                if self.panels.today_key.is_empty() {
+                    // Chave do dia no refresh é do serviço; enquanto não
+                    // carregou, o rótulo honesto é o próprio dia.
+                    nexus_storage::vault::today_key()
+                } else {
+                    self.panels.today_key.clone()
+                },
+            ),
+            PanelKind::Tasks => (
+                Icon::Check,
+                format!(
+                    "{} de {} concluídas",
+                    self.panels.tasks_done_count, self.panels.tasks_total
+                ),
+            ),
         };
-        selector = selector
-            .child(add_kind_row(&[PanelKind::Tags, PanelKind::Outline]))
-            .child(add_kind_row(&[
-                PanelKind::Connections,
-                PanelKind::Favorites,
-            ]))
-            .child(add_kind_row(&[PanelKind::Today, PanelKind::Tasks]))
-            .child(widgets::divider(&theme));
+        let panel_header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .border_b_1()
+            .border_color(theme.border_soft)
+            .child(
+                div()
+                    .size(px(32.0))
+                    .flex_shrink_0()
+                    .rounded(px(8.0))
+                    .bg(theme.accent_soft)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(kind_icon.element(16.0, theme.accent_text)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(tsz(&theme, 14.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.strong)
+                            .truncate()
+                            .child(self.panels.active.label()),
+                    )
+                    .child(
+                        div()
+                            .text_size(tsz(&theme, 11.0))
+                            .text_color(theme.muted)
+                            .truncate()
+                            .child(kind_subtitle),
+                    ),
+            )
+            .child(widgets::icon_button(
+                "panel-close",
+                Icon::Close,
+                14.0,
+                theme.muted,
+                &theme,
+                cx.listener(|this, _ev, window, cx| {
+                    this.panels.open = false;
+                    this.focus_active(window, cx);
+                    this.persist_workspace(cx);
+                    cx.notify();
+                }),
+            ));
 
         // Conteúdo do painel ativo.
         let building = self.panels.building_status();
@@ -6970,7 +7394,7 @@ impl WorkspaceView {
             .border_l_1()
             .border_color(theme.border)
             .on_key_down(cx.listener(Self::on_panel_key))
-            .child(selector)
+            .child(panel_header)
             .child(
                 div()
                     .id("nexus-gpui-panels-scroll")
@@ -6998,13 +7422,7 @@ impl WorkspaceView {
         panel_focused: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = col.child(widgets::section_label("Tags", theme)).child(
-            div()
-                .text_size(tsz(theme, 14.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.strong)
-                .child("Tags do vault"),
-        );
+        let mut col = col;
         if self.panels.tags_status() == PanelStatus::Empty {
             return col.child(widgets::empty_state(
                 Icon::Tag,
@@ -7019,13 +7437,17 @@ impl WorkspaceView {
             let label = format!("#{tag}");
             let count_label = tag_count_label(*count);
             let tag_owned = tag.clone();
-            col = col.child(widgets::list_row_dyn(
+            col = col.child(widgets::panel_row_dyn(
                 ElementId::Name(format!("panel-tag-{i}").into()),
                 &label,
-                Some(&count_label),
+                None,
                 false,
                 panel_focused && i == selected,
                 0.0,
+                Some(Icon::Hash),
+                theme.muted,
+                None,
+                Some(&count_label),
                 theme,
                 cx.listener(move |this, _ev, window, cx| {
                     this.panels.tags_nav.select(i);
@@ -7047,13 +7469,7 @@ impl WorkspaceView {
         panel_focused: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = col.child(widgets::section_label("Estrutura", theme)).child(
-            div()
-                .text_size(tsz(theme, 14.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.strong)
-                .child("Títulos da nota"),
-        );
+        let mut col = col;
         if !self.panels.has_active() {
             return col.child(widgets::empty_state(
                 Icon::ListTree,
@@ -7072,17 +7488,31 @@ impl WorkspaceView {
         }
         let headings = self.panels.headings.clone();
         let selected = self.panels.outline_nav.selected();
+        // Título "no cursor": o último heading até a linha do cursor da
+        // aba ativa (estado vivo do editor, sem fonte nova).
+        let cursor_line = self
+            .active_tab()
+            .map(|tab| tab.view.read(cx).cursor_line())
+            .unwrap_or(0);
+        let cursor_heading = headings
+            .iter()
+            .rposition(|heading| heading.line <= cursor_line);
         for (i, heading) in headings.iter().enumerate() {
             let title = truncate_heading(&heading.text);
             let indent = (heading.level.saturating_sub(1) as f32) * 14.0;
             let line = heading.line;
-            col = col.child(widgets::list_row_dyn(
+            let at_cursor = cursor_heading == Some(i);
+            col = col.child(widgets::panel_row_dyn(
                 ElementId::Name(format!("panel-outline-{i}").into()),
                 &title,
                 None,
-                false,
+                at_cursor,
                 panel_focused && i == selected,
                 indent,
+                None,
+                theme.muted,
+                Some(format!("H{}", heading.level)),
+                if at_cursor { Some("no cursor") } else { None },
                 theme,
                 cx.listener(move |this, _ev, window, cx| {
                     this.panels.outline_nav.select(i);
@@ -7101,28 +7531,7 @@ impl WorkspaceView {
         active_rel: &Option<String>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = col.child(widgets::section_label("Conexões", theme));
-        let mut title_row = div().flex().items_center().gap(px(8.0)).child(
-            div()
-                .text_size(tsz(theme, 14.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.strong)
-                .child("Conexões da nota"),
-        );
-        if self.panels.conn_badge > 0 {
-            title_row = title_row.child(
-                div()
-                    .rounded(px(8.0))
-                    .bg(theme.accent_soft)
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .text_size(tsz(theme, 11.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.accent_text)
-                    .child(self.panels.conn_badge.to_string()),
-            );
-        }
-        col = col.child(title_row);
+        let mut col = col;
         if !self.panels.has_active() {
             return col.child(widgets::empty_state(
                 Icon::Network,
@@ -7130,6 +7539,38 @@ impl WorkspaceView {
                 "Abra uma nota para ver backlinks, links de saída e relacionadas.",
                 theme,
             ));
+        }
+
+        // ------------------------------------------ Ver Graph (destaque v2.1)
+        // Botão primário em largura total logo abaixo do cabeçalho,
+        // antes de Propriedades; abre o grafo no centro com foco local
+        // na nota ativa. O cartão apagado do rodapé saiu daqui.
+        if let Some(active_rel) = active_rel.clone() {
+            col = col.child(
+                div()
+                    .id("panel-ver-graph")
+                    .w_full()
+                    .h(px(38.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme.accent)
+                    .text_color(theme.on_accent)
+                    .text_size(tsz(theme, 13.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|this| this.bg(theme.accent))
+                    .child(Icon::Graph.element(16.0, theme.on_accent))
+                    .child("Ver Graph")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, window, cx| {
+                            this.open_graph_at(&active_rel, window, cx);
+                        }),
+                    ),
+            );
         }
 
         // ------------------------------------------------ Propriedades
@@ -7198,6 +7639,7 @@ impl WorkspaceView {
                             row.subtitle.as_deref(),
                             false,
                             focused,
+                            None,
                             Icon::Plus,
                             theme.accent,
                             theme,
@@ -7213,13 +7655,23 @@ impl WorkspaceView {
                     }
                     action => {
                         let action = action.clone();
-                        col = col.child(widgets::list_row_dyn(
+                        let leading_icon = match row.section {
+                            crate::panels::SECTION_BACKLINKS => Icon::Link,
+                            crate::panels::SECTION_OUTGOING => Icon::ArrowRight,
+                            crate::panels::SECTION_RELATED => Icon::Network,
+                            _ => Icon::File,
+                        };
+                        col = col.child(widgets::panel_row_dyn(
                             ElementId::Name(format!("panel-conn-{i}").into()),
                             &row.label,
                             row.subtitle.as_deref(),
                             is_active_row,
                             focused,
                             0.0,
+                            Some(leading_icon),
+                            theme.muted,
+                            None,
+                            if is_active_row { Some("aberta") } else { None },
                             theme,
                             cx.listener(move |this, _ev, window, cx| {
                                 this.panels.conn_nav.select(i);
@@ -7242,48 +7694,8 @@ impl WorkspaceView {
             }
         }
 
-        // ------------------------------------------ Abrir no Graph →
-        if let Some(active_rel) = active_rel.clone() {
-            col = col.child(
-                div()
-                    .w_full()
-                    .rounded(px(10.0))
-                    .bg(theme.accent_soft)
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(tsz(theme, 13.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.strong)
-                            .child("Explore as conexões"),
-                    )
-                    .child(
-                        div()
-                            .text_size(tsz(theme, 12.0))
-                            .text_color(theme.muted)
-                            .child("Veja como esta nota se liga ao resto do Vault no Grafo."),
-                    )
-                    .child(
-                        div()
-                            .id("panel-open-graph")
-                            .cursor(CursorStyle::PointingHand)
-                            .text_size(tsz(theme, 12.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.accent_text)
-                            .child("Abrir no Graph →")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, window, cx| {
-                                    this.open_graph_at(&active_rel, window, cx);
-                                }),
-                            ),
-                    ),
-            );
-        }
+        // O acesso ao grafo é só o "Ver Graph" primário no topo deste
+        // painel (v2.1) — o cartão "Explore as conexões" do rodapé saiu.
         col
     }
 
@@ -7557,13 +7969,7 @@ impl WorkspaceView {
         active_rel: &Option<String>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = col.child(widgets::section_label("Favoritos", theme)).child(
-            div()
-                .text_size(tsz(theme, 14.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.strong)
-                .child("Notas favoritas"),
-        );
+        let mut col = col;
         if self.panels.favorites_status() == PanelStatus::Empty {
             return col.child(widgets::empty_state(
                 Icon::Star,
@@ -7578,12 +7984,14 @@ impl WorkspaceView {
             let title = widgets::note_title(rel);
             let rel_open = rel.clone();
             let rel_star = rel.clone();
+            let is_open = active_rel.as_deref() == Some(rel.as_str());
             col = col.child(widgets::list_row_trailing_dyn(
                 ElementId::Name(format!("panel-fav-{i}").into()),
                 &title,
                 Some(rel.as_str()),
-                active_rel.as_deref() == Some(rel.as_str()),
+                is_open,
                 panel_focused && i == selected,
+                if is_open { Some("aberta") } else { None },
                 Icon::StarFilled,
                 theme.warning,
                 theme,
@@ -7609,13 +8017,7 @@ impl WorkspaceView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = col.child(widgets::section_label("Hoje", theme)).child(
-            div()
-                .text_size(tsz(theme, 14.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.strong)
-                .child(self.panels.today_key.clone()),
-        );
+        let mut col = col;
         col = col.child(widgets::primary_button(
             "today-open-daily",
             "Nota de hoje",
@@ -7636,16 +8038,22 @@ impl WorkspaceView {
         }
         let recents = self.panels.recents.clone();
         let selected = self.panels.today_nav.selected();
+        let active_rel = self.active_tab().map(|t| t.rel.clone());
         for (i, rel) in recents.iter().enumerate() {
             let title = widgets::note_title(rel);
             let rel_open = rel.clone();
-            col = col.child(widgets::list_row_dyn(
+            let is_open = active_rel.as_deref() == Some(rel.as_str());
+            col = col.child(widgets::panel_row_dyn(
                 ElementId::Name(format!("panel-today-recent-{i}").into()),
                 &title,
                 Some(rel.as_str()),
-                false,
+                is_open,
                 panel_focused && i == selected,
                 0.0,
+                Some(Icon::Clock),
+                theme.muted,
+                None,
+                if is_open { Some("aberta") } else { None },
                 theme,
                 cx.listener(move |this, _ev, window, cx| {
                     this.panels.today_nav.select(i);
@@ -7670,13 +8078,17 @@ impl WorkspaceView {
             let rel_open = task.rel.clone();
             let line = task.line;
             let subtitle = widgets::note_title(&task.rel);
-            col = col.child(widgets::list_row_dyn(
+            col = col.child(widgets::panel_row_dyn(
                 ElementId::Name(format!("panel-today-task-{j}").into()),
                 &task.text,
                 Some(&subtitle),
                 false,
                 panel_focused && i == selected,
                 0.0,
+                Some(Icon::Check),
+                theme.muted,
+                None,
+                None,
                 theme,
                 cx.listener(move |this, _ev, window, cx| {
                     this.panels.today_nav.select(i);
@@ -7823,7 +8235,7 @@ impl WorkspaceView {
         panel_focused: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = col.child(widgets::section_label("Tarefas", theme));
+        let mut col = col;
         if self.panels.tasks_status() == PanelStatus::Empty && self.panels.tasks_total == 0 {
             // Como no egui: sem nenhuma tarefa, nem os filtros aparecem.
             return col.child(widgets::empty_state(
@@ -7834,15 +8246,37 @@ impl WorkspaceView {
             ));
         }
         col = col.child(self.task_filter_controls(theme, cx));
-        col = col.child(
-            div()
-                .text_size(tsz(theme, 11.0))
-                .text_color(theme.faint)
-                .child(format!(
-                    "{} de {} concluídas",
-                    self.panels.tasks_done_count, self.panels.tasks_total
-                )),
-        );
+        // Progresso (sidebar v2): barra sobre os contadores que já
+        // existem no modelo + o mesmo contador em texto.
+        let progress_pct = if self.panels.tasks_total > 0 {
+            self.panels.tasks_done_count as f32 / self.panels.tasks_total as f32
+        } else {
+            0.0
+        };
+        col = col
+            .child(
+                div()
+                    .w_full()
+                    .h(px(6.0))
+                    .rounded(px(3.0))
+                    .bg(theme.hover)
+                    .child(
+                        div()
+                            .h(px(6.0))
+                            .rounded(px(3.0))
+                            .bg(theme.accent)
+                            .w(px((progress_pct * 252.0).clamp(0.0, 252.0))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(tsz(theme, 11.0))
+                    .text_color(theme.faint)
+                    .child(format!(
+                        "{} de {} concluídas",
+                        self.panels.tasks_done_count, self.panels.tasks_total
+                    )),
+            );
         if self.panels.tasks.is_empty() {
             let message = self
                 .panels
@@ -7871,6 +8305,7 @@ impl WorkspaceView {
             let subtitle = one_line_truncate(&task_secondary(task, &today), 42);
             let title = one_line_truncate(&task.text, 36);
             let overdue = task_is_overdue(task, &today);
+            let prio_badge = task.priority.map(|p| format!("!p{p}"));
             col = col.child(widgets::task_row_dyn(
                 ElementId::Name(format!("panel-task-{i}").into()),
                 &title,
@@ -7878,6 +8313,7 @@ impl WorkspaceView {
                 task.done,
                 overdue,
                 panel_focused && i == selected,
+                prio_badge.as_deref(),
                 theme,
                 cx.listener(move |this, _ev, window, cx| {
                     this.panels.tasks_nav.select(i);
@@ -7940,6 +8376,35 @@ impl WorkspaceView {
                 )),
         );
         rail = rail.child(div().w(px(24.0)).h(px(1.0)).bg(theme.border_soft));
+        // Graph (sidebar v2.1): destino central no topo do grupo de
+        // painéis — abre em Global sem precisar abrir Conexões antes;
+        // minimizado/apagado quando o grafo é o centro atual.
+        rail = rail.child(
+            div()
+                .size(px(38.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.0))
+                .bg(if self.graph_open {
+                    theme.accent_soft
+                } else {
+                    theme.panel
+                })
+                .child(widgets::icon_button(
+                    "rail-graph",
+                    Icon::Graph,
+                    16.0,
+                    if self.graph_open {
+                        theme.accent_text
+                    } else {
+                        theme.muted
+                    },
+                    &theme,
+                    cx.listener(Self::on_rail_graph),
+                )),
+        );
+        rail = rail.child(div().w(px(24.0)).h(px(1.0)).bg(theme.border_soft));
         let kinds: [(&'static str, Icon, PanelKind); 6] = [
             ("rail-tags", Icon::Tag, PanelKind::Tags),
             ("rail-outline", Icon::ListTree, PanelKind::Outline),
@@ -7979,6 +8444,9 @@ impl WorkspaceView {
             );
         }
         rail = rail.child(div().flex_1());
+        // Assistente e Configurações abrem destinos CENTRAIS (sidebar
+        // v2), substituindo o editor sem fechar a aba da nota. O
+        // assistente é a view honesta sem serviço (ver `assistant_view`).
         rail = rail.child(
             div()
                 .size(px(38.0))
@@ -7986,15 +8454,23 @@ impl WorkspaceView {
                 .items_center()
                 .justify_center()
                 .rounded(px(8.0))
+                .bg(if self.assistant_open {
+                    theme.accent_soft
+                } else {
+                    theme.panel
+                })
                 .child(widgets::icon_button(
                     "rail-assistant",
                     Icon::Sparkles,
                     16.0,
-                    theme.faint,
+                    if self.assistant_open {
+                        theme.accent_text
+                    } else {
+                        theme.muted
+                    },
                     &theme,
-                    cx.listener(|this, _ev, _window, cx| {
-                        this.push_toast(ToastKind::Info, "Assistente não disponível", None);
-                        cx.notify();
+                    cx.listener(|this, _ev, window, cx| {
+                        this.toggle_assistant(window, cx);
                     }),
                 )),
         );
@@ -8005,19 +8481,27 @@ impl WorkspaceView {
                 .items_center()
                 .justify_center()
                 .rounded(px(8.0))
+                .bg(if self.settings_open {
+                    theme.accent_soft
+                } else {
+                    theme.panel
+                })
                 .child(widgets::icon_button(
                     "rail-settings",
                     Icon::Sliders,
                     16.0,
-                    theme.faint,
+                    if self.settings_open {
+                        theme.accent_text
+                    } else {
+                        theme.muted
+                    },
                     &theme,
-                    cx.listener(|this, _ev, _window, cx| {
-                        this.push_toast(
-                            ToastKind::Info,
-                            "Configurações",
-                            Some("chega na próxima fatia".to_string()),
-                        );
-                        cx.notify();
+                    cx.listener(|this, _ev, window, cx| {
+                        if this.settings_open {
+                            this.close_settings(window, cx);
+                        } else {
+                            this.open_settings(window, cx);
+                        }
                     }),
                 )),
         )
@@ -9115,6 +9599,18 @@ impl Render for WorkspaceView {
                 }
             }
         }
+        // Foco do assistente central recém-aberto (mesmo padrão).
+        if self.assistant_focus_pending {
+            self.assistant_focus_pending = false;
+            if self.assistant_open && self.assistant_focus.is_none() {
+                self.assistant_focus = Some(cx.focus_handle());
+            }
+            if self.assistant_open {
+                if let Some(handle) = self.assistant_focus.clone() {
+                    window.focus(&handle, cx);
+                }
+            }
+        }
         if self.ctx_focus_pending {
             self.ctx_focus_pending = false;
             if self.ctx_menu.is_some() && self.ctx_focus.is_none() {
@@ -9721,7 +10217,10 @@ impl Render for WorkspaceView {
             ))
             .child(div().w(px(4.0)));
         for (i, tab) in self.tabs.iter().enumerate() {
-            let is_active = self.active == Some(i);
+            // Com um destino central aberto, o destaque vai para a aba
+            // do destino (logo abaixo); a da nota só perde o sublinhado,
+            // nunca some — clicá-la volta ao editor.
+            let is_active = self.active == Some(i) && !self.center_open();
             let dirty = tab.view.read(cx).is_dirty();
             let confirm = tab.confirm_close && dirty;
             let title = tab.title.clone();
@@ -9784,6 +10283,53 @@ impl Render for WorkspaceView {
                         .bg(theme.accent),
                 );
             }
+            tabbar = tabbar.child(chip);
+        }
+        // Aba própria do destino central aberto (sidebar v2): grafo,
+        // configurações ou assistente ao lado das abas de nota.
+        let dest_tab: Option<(Icon, &'static str)> = if self.graph_open {
+            Some((Icon::Graph, "Graph"))
+        } else if self.settings_open {
+            Some((Icon::Sliders, "Configurações"))
+        } else if self.assistant_open {
+            Some((Icon::Sparkles, "Assistente"))
+        } else {
+            None
+        };
+        if let Some((dest_icon, dest_label)) = dest_tab {
+            let chip = div()
+                .relative()
+                .h(px(28.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .rounded(px(6.0))
+                .bg(theme.card)
+                .border_1()
+                .border_color(theme.border)
+                .text_size(tsz(&theme, 13.0))
+                .text_color(theme.strong)
+                .cursor(CursorStyle::PointingHand)
+                .child(dest_icon.element(13.0, theme.accent_text))
+                .child(div().child(dest_label).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, window, cx| {
+                        this.close_center_dests();
+                        this.focus_active(window, cx);
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(1.0))
+                        .left(px(8.0))
+                        .right(px(8.0))
+                        .h(px(2.0))
+                        .rounded(px(1.0))
+                        .bg(theme.accent),
+                );
             tabbar = tabbar.child(chip);
         }
         // Botão "+" de nova nota (§2.5): o mesmo diálogo Nova nota do egui.
@@ -10029,10 +10575,14 @@ impl Render for WorkspaceView {
                     cx.listener(move |this, _ev, _window, cx| this.set_active_read(read, cx)),
                 )
         };
-        breadcrumb = breadcrumb
-            .child(div().flex_1())
-            .child(seg(!read_active, "Edição", false, cx))
-            .child(seg(read_active, "Leitura", true, cx));
+        breadcrumb = breadcrumb.child(div().flex_1());
+        // Edição|Leitura é da nota: com destino central aberto o
+        // breadcrumb não oferece modo de leitura (a nota não está lá).
+        if !self.center_open() {
+            breadcrumb = breadcrumb
+                .child(seg(!read_active, "Edição", false, cx))
+                .child(seg(read_active, "Leitura", true, cx));
+        }
 
         // A navbar mora na raiz (linha própria, largura total); o miolo
         // (main_col) começa nas abas, já abaixo dela.
@@ -10043,7 +10593,13 @@ impl Render for WorkspaceView {
             .flex_col()
             .child(tabbar)
             .child(breadcrumb);
-        if self.graph_open {
+        if self.settings_open {
+            // Configurações como página central (sidebar v2): mesmos
+            // campos do antigo modal, sem backdrop sobre o editor.
+            main_col = main_col.child(self.settings_page(window, cx));
+        } else if self.assistant_open {
+            main_col = main_col.child(self.assistant_view(window, cx));
+        } else if self.graph_open {
             // O grafo abre no lugar do editor (§2.7): as abas ficam como
             // estão (não renderizam, não fecham) e voltam intactas.
             main_col = main_col.child(self.graph_view(window, cx));
@@ -10234,9 +10790,6 @@ impl Render for WorkspaceView {
             if let Some(palette) = self.palette_overlay(window, cx) {
                 wrapper = wrapper.child(palette);
             }
-            if let Some(settings) = self.settings_overlay(window, cx) {
-                wrapper = wrapper.child(settings);
-            }
             if let Some(search) = self.search_modal_overlay(window, cx) {
                 wrapper = wrapper.child(search);
             }
@@ -10420,6 +10973,10 @@ impl RootView {
                 // captura mostrar o anel; fora dele, foco é do editor.
                 ws.focus_demo_panel_if_enabled(window, cx);
                 ws.focus_panel_if_enabled(window, cx);
+                // Destino central dev (--graph*/--assistant/--settings):
+                // por último, depois da aba inicial — abrir nota fecha
+                // os destinos centrais (ver `open_rel`).
+                ws.apply_initial_center();
             });
         }
     }
@@ -11518,6 +12075,42 @@ mod tests {
     }
 
     #[test]
+    fn center_destinations_are_mutually_exclusive() {
+        // Sidebar v2: grafo/config/assistente ocupam o centro um de
+        // cada vez; abrir um dispensa os outros sem tocar nas abas.
+        let (mut ws, _dir) = seeded_ws("center-dests");
+        let tabs_before = ws.tabs.len();
+
+        ws.graph_open = true;
+        ws.settings_open = true;
+        assert!(ws.toggle_assistant_core(), "assistente abre");
+        assert!(ws.assistant_open);
+        assert!(!ws.graph_open && !ws.settings_open, "dispensa os outros");
+
+        // Rail (Global): nasce sem foco local nem seleção herdada.
+        ws.graph.borrow_mut().filters.local_focus = true;
+        ws.graph.borrow_mut().selected = Some("receitas.md".to_string());
+        ws.open_graph_global_core();
+        assert!(ws.graph_open && !ws.assistant_open);
+        assert!(!ws.graph.borrow().filters.local_focus);
+        assert!(ws.graph.borrow().selected.is_none());
+
+        // Configurações (núcleo): dispensa grafo e assistente.
+        ws.assistant_open = true;
+        assert!(ws.try_open_settings(None));
+        assert!(ws.settings_open && !ws.graph_open && !ws.assistant_open);
+
+        // Ctrl+G/palette dispensa as configurações.
+        assert!(ws.toggle_graph_core());
+        assert!(ws.graph_open && !ws.settings_open);
+
+        // Voltar ao editor (aba da nota): fecha tudo, abas intactas.
+        ws.close_center_dests();
+        assert!(!ws.center_open());
+        assert_eq!(ws.tabs.len(), tabs_before);
+    }
+
+    #[test]
     fn graph_toggle_loads_snapshot_once_and_cache_skips_relayout() {
         let (mut ws, _dir) = seeded_ws("graph-cache");
         assert!(ws.toggle_graph_core());
@@ -11981,6 +12574,7 @@ mod tests {
         ws.dialog = None;
 
         ws.set_initial_settings(SettingsTab::General);
+        ws.apply_initial_center();
         assert!(ws.settings_open);
         assert_eq!(ws.settings_ui.tab, SettingsTab::General);
         assert!(ws.settings_focus_pending);
