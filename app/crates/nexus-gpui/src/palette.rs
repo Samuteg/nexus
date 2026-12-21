@@ -1,7 +1,8 @@
 //! Palette de comandos (spec §2.8, fatia 9 da F4) — modelo puro.
 //!
 //! Espelha `nexus-ui/src/ui/palette.rs::{COMMANDS,build_rows,select_notes,
-//! rows_for_tab}`: a tabela de 17 comandos é EXATA (rótulo + atalho), a
+//! rows_for_tab}`: a tabela de comandos é EXATA (rótulo + atalho) — 17 do
+//! egui mais 2 de inserção da spec do editor estilo Obsidian (P1 aprovado), a
 //! seleção de notas usa o mesmo cap de candidatos (60) e exibição (12) com
 //! ordenação `(lower_title, rel)`, e os links da nota ativa vêm de saída
 //! resolvidos + backlinks sem duplicar (quebrados NÃO entram, como no egui).
@@ -27,8 +28,9 @@ pub const MAX_NOTES: usize = 12;
 /// Recentes mostrados com a query vazia (o egui toma os 6 primeiros).
 pub const RECENTS_TAKE: usize = 6;
 
-/// Os 17 comandos da palette, na ordem e com os rótulos/atalhos exatos de
-/// `nexus-ui/src/ui/palette.rs::COMMANDS` (linhas 70-100).
+/// Os comandos da palette: os 17 do egui (`nexus-ui/.../palette.rs::COMMANDS`,
+/// linhas 70-100) na ordem/rótulo exatos, mais Inserir tabela/callout da spec
+/// do editor estilo Obsidian (P1) no fim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PaletteCommand {
     NewNote,
@@ -48,7 +50,17 @@ pub enum PaletteCommand {
     ToggleOutline,
     Settings,
     Home,
+    /// Inserção de esqueleto de formatação (spec do editor estilo Obsidian,
+    /// P1 aprovado): tabela 2×2 e callout no cursor da nota ativa.
+    InsertTable,
+    InsertCallout,
 }
+
+/// Esqueleto inserido pelo comando de tabela (2 colunas, cabeçalho+linha).
+pub const INSERT_TABLE_SNIPPET: &str =
+    "| Coluna 1 | Coluna 2 |\n| --- | --- |\n| célula | célula |\n";
+/// Esqueleto inserido pelo comando de callout (tipo note, título editável).
+pub const INSERT_CALLOUT_SNIPPET: &str = "> [!note] Título\n> texto\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandSpec {
@@ -161,6 +173,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         label: "Voltar à tela inicial",
         shortcut: "",
     },
+    CommandSpec {
+        command: PaletteCommand::InsertTable,
+        label: "Inserir tabela",
+        shortcut: "",
+    },
+    CommandSpec {
+        command: PaletteCommand::InsertCallout,
+        label: "Inserir callout",
+        shortcut: "",
+    },
 ];
 
 /// Comandos SEM superfície no GPUI ainda (ruling do CTO, fatia 9): a linha
@@ -169,7 +191,7 @@ pub const COMMANDS: &[CommandSpec] = &[
 /// painel direito NÃO estão aqui: têm superfície real na casca (painel
 /// Search do §2.4 e `panels.open`), então foram ligados de verdade.
 /// Configurações saiu na fatia 10 (§2.10) e o grafo na fatia 11 (§2.7):
-/// o conjunto pendente está VAZIO — os 17 comandos têm superfície real.
+/// o conjunto pendente está VAZIO — todos os comandos têm superfície real.
 /// Consumido pelo teste do conjunto pendente; o despacho usa o efeito.
 #[allow(dead_code)] // só o teste do conjunto (vazio) o lê fora dos testes
 pub const PENDING_COMMANDS: &[PaletteCommand] = &[];
@@ -195,6 +217,8 @@ pub enum PaletteEffect {
     GoHome,
     OpenSettings,
     ToggleGraph,
+    InsertTable,
+    InsertCallout,
     #[allow(dead_code)] // nenhum comando mapeia mais para cá (conjunto vazio)
     Pending,
 }
@@ -219,6 +243,8 @@ pub fn effect_for(command: PaletteCommand) -> PaletteEffect {
         C::Home => PaletteEffect::GoHome,
         C::Settings => PaletteEffect::OpenSettings,
         C::ToggleGraph => PaletteEffect::ToggleGraph,
+        C::InsertTable => PaletteEffect::InsertTable,
+        C::InsertCallout => PaletteEffect::InsertCallout,
     }
 }
 
@@ -558,7 +584,7 @@ mod tests {
             ("Configurações", "Ctrl+,"),
             ("Voltar à tela inicial", ""),
         ];
-        assert_eq!(COMMANDS.len(), 17);
+        assert_eq!(COMMANDS.len(), 19);
         for (spec, (label, shortcut)) in COMMANDS.iter().zip(expected) {
             assert_eq!(spec.label, label);
             assert_eq!(spec.shortcut, shortcut);

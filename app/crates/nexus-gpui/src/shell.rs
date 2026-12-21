@@ -1156,6 +1156,8 @@ enum PaletteOutcome {
     OpenSettings,
     /// Alternar o grafo (§2.7, fatia 11) — a palette alterna como o Ctrl+G.
     ToggleGraph,
+    /// Inserir esqueleto de formatação no cursor da aba ativa (tabela/callout).
+    InsertSnippet(&'static str),
     /// Resolvido por inteiro no núcleo (reindexar, pendente honesto, sem aba).
     Handled,
 }
@@ -2428,6 +2430,24 @@ impl WorkspaceView {
                 PaletteEffect::GoHome => PaletteOutcome::GoHome,
                 PaletteEffect::OpenSettings => PaletteOutcome::OpenSettings,
                 PaletteEffect::ToggleGraph => PaletteOutcome::ToggleGraph,
+                PaletteEffect::InsertTable | PaletteEffect::InsertCallout => {
+                    if self.active.is_some() {
+                        PaletteOutcome::InsertSnippet(
+                            if command == crate::palette::PaletteCommand::InsertTable {
+                                crate::palette::INSERT_TABLE_SNIPPET
+                            } else {
+                                crate::palette::INSERT_CALLOUT_SNIPPET
+                            },
+                        )
+                    } else {
+                        self.push_toast(
+                            ToastKind::Info,
+                            "Nada para inserir",
+                            Some("Abra uma nota primeiro".to_string()),
+                        );
+                        PaletteOutcome::Handled
+                    }
+                }
                 PaletteEffect::Pending => {
                     let label = COMMANDS
                         .iter()
@@ -2985,6 +3005,18 @@ impl WorkspaceView {
             }
             PaletteOutcome::OpenSettings => self.open_settings(window, cx),
             PaletteOutcome::ToggleGraph => self.toggle_graph(window, cx),
+            PaletteOutcome::InsertSnippet(snippet) => {
+                // Inserir exige edição: sai da leitura antes, insere no
+                // cursor da aba ativa (funil único da aba) e foca o editor.
+                if self.active_is_read(cx) {
+                    self.set_active_read(false, cx);
+                }
+                if let Some(view) = self.active_tab().map(|tab| tab.view.clone()) {
+                    view.update(cx, |view, cx| view.insert_snippet(snippet, cx));
+                    self.focus_active(window, cx);
+                }
+                cx.notify();
+            }
             PaletteOutcome::Handled => cx.notify(),
         }
     }

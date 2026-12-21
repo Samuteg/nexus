@@ -9,6 +9,12 @@ pub struct InlineStyle {
     pub highlight: bool,
     pub tag: bool,
     pub link: Option<LinkTarget>,
+    /// Comentário `%%…%%` (oculto na leitura; ver `comment_ranges`).
+    pub comment: bool,
+    /// Referência de nota de rodapé `[^rótulo]` (só o rótulo é o texto).
+    pub footnote: bool,
+    /// Matemática `$…$` / `$$…$$` inline (conteúdo sem os `$`).
+    pub math: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -827,6 +833,90 @@ fn parse_inner(text: &str, style: &InlineStyle, out: &mut Vec<InlineSpan>, depth
             }
         }
 
+        // Comentário %%…%%: opaco (nada dentro é sintaxe), some na leitura.
+        if !matched && rest.starts_with("%%") {
+            if let Some(end) = text[i + 2..].find("%%") {
+                if end > 0 {
+                    if i > plain_start {
+                        push_span(out, &text[plain_start..i], style);
+                    }
+                    let mut s = style.clone();
+                    s.comment = true;
+                    push_span(out, &text[i + 2..i + 2 + end], &s);
+                    i = i + 2 + end + 2;
+                    plain_start = i;
+                    matched = true;
+                }
+            }
+        }
+
+        // Matemática $$…$$ (inline no parágrafo) e $…$ (sem espaço junto
+        // aos cifrões, para não comer preço): opaca, sem recursão.
+        if !matched && rest.starts_with("$$") {
+            if let Some(end) = text[i + 2..].find("$$") {
+                if end > 0 {
+                    if i > plain_start {
+                        push_span(out, &text[plain_start..i], style);
+                    }
+                    let mut s = style.clone();
+                    s.math = true;
+                    push_span(out, &text[i + 2..i + 2 + end], &s);
+                    i = i + 2 + end + 2;
+                    plain_start = i;
+                    matched = true;
+                }
+            }
+        }
+        if !matched && rest.starts_with('$') && !rest.starts_with("$$") {
+            let after_open = &text[i + 1..];
+            let opens = after_open
+                .chars()
+                .next()
+                .map(|c| !c.is_whitespace())
+                .unwrap_or(false);
+            if opens {
+                if let Some(end_rel) = after_open.find('$') {
+                    let content = &after_open[..end_rel];
+                    let closes = !content.is_empty()
+                        && !content.ends_with(char::is_whitespace)
+                        && !content.contains('\n');
+                    if closes {
+                        if i > plain_start {
+                            push_span(out, &text[plain_start..i], style);
+                        }
+                        let mut s = style.clone();
+                        s.math = true;
+                        push_span(out, content, &s);
+                        i = i + 1 + end_rel + 1;
+                        plain_start = i;
+                        matched = true;
+                    }
+                }
+            }
+        }
+
+        // Referência de rodapé [^rótulo]: o texto do span é o rótulo.
+        if !matched && rest.starts_with("[^") {
+            if let Some(rel) = rest.find(']') {
+                let label = &rest[2..rel];
+                if !label.is_empty()
+                    && label
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+                {
+                    if i > plain_start {
+                        push_span(out, &text[plain_start..i], style);
+                    }
+                    let mut s = style.clone();
+                    s.footnote = true;
+                    push_span(out, label, &s);
+                    i += rel + 1;
+                    plain_start = i;
+                    matched = true;
+                }
+            }
+        }
+
         if !matched && (rest.starts_with("**") || rest.starts_with("__")) {
             let marker = &rest[..2];
             let underscore = marker == "__";
@@ -908,6 +998,24 @@ fn parse_inner(text: &str, style: &InlineStyle, out: &mut Vec<InlineSpan>, depth
                         matched = true;
                     }
                 }
+            }
+        }
+
+        // Embed ![[alvo|tamanho]] inline: o texto exibido é o alvo (o
+        // tamanho só tem efeito no bloco de imagem autônomo).
+        if !matched && rest.starts_with("![[") {
+            if let Some(end) = rest.find("]]") {
+                if i > plain_start {
+                    push_span(out, &text[plain_start..i], style);
+                }
+                let inner = &rest[3..end];
+                let target = inner.split('|').next().unwrap_or(inner).trim();
+                let mut s = style.clone();
+                s.link = Some(LinkTarget::Image(target.to_string()));
+                push_span(out, target, &s);
+                i += end + 2;
+                plain_start = i;
+                matched = true;
             }
         }
 
@@ -1039,6 +1147,18 @@ pub enum HighlightKind {
     Tag,
     Task,
     Quote,
+    /// `~~texto~~` (formatação Obsidian/GFM).
+    Strikethrough,
+    /// `==texto==` (marcador de destaque do Obsidian).
+    Highlight,
+    /// `%%…%%` e bloco de comentário (discreto na edição, oculto na leitura).
+    Comment,
+    /// `[^rótulo]` (referência de nota de rodapé).
+    Footnote,
+    /// `$…$` / `$$…$$` e bloco matemático `$$`.
+    Math,
+    /// Linha de título de callout (`> [!tipo] Título`), da marca `[!` ao fim.
+    CalloutTitle,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1079,9 +1199,17 @@ fn task_checkbox(rest: &str) -> Option<(usize, usize)> {
 }
 
 /// Paint inline emphasis, links, code spans and tags inside one source line.
-fn scan_highlight_inline(line: &str, base: usize, kinds: &mut [HighlightKind], map: &[usize]) {
+/// Returns `true` when an unclosed `%%` opened a block comment that runs to
+/// the end of the line (the caller keeps painting `Comment` on following
+/// lines until a `%%` closes it).
+fn scan_highlight_inline(
+    line: &str,
+    base: usize,
+    kinds: &mut [HighlightKind],
+    map: &[usize],
+) -> bool {
     let mut i = 0usize;
-    while i < line.len() {
+    'scan: while i < line.len() {
         let rest = &line[i..];
 
         // Inline code wins over everything else: no nested syntax inside it.
@@ -1089,6 +1217,103 @@ fn scan_highlight_inline(line: &str, base: usize, kinds: &mut [HighlightKind], m
             if let Some(end) = after.find('`') {
                 let total = end + 2;
                 paint_highlight(kinds, map, base + i, base + i + total, HighlightKind::Code);
+                i += total;
+                continue;
+            }
+        }
+
+        // Comentário %%…%%: opaco; sem fecho na linha, o resto é comentário
+        // e as linhas seguintes seguem comentário (estado no chamador).
+        if let Some(after_comment) = rest.strip_prefix("%%") {
+            match after_comment.find("%%") {
+                Some(end) if end > 0 => {
+                    let total = end + 4;
+                    paint_highlight(
+                        kinds,
+                        map,
+                        base + i,
+                        base + i + total,
+                        HighlightKind::Comment,
+                    );
+                    i += total;
+                    continue;
+                }
+                _ => {
+                    paint_highlight(
+                        kinds,
+                        map,
+                        base + i,
+                        base + line.len(),
+                        HighlightKind::Comment,
+                    );
+                    return true;
+                }
+            }
+        }
+
+        // Matemática $$…$$ / $…$ na linha (mesmas regras do parse_inner).
+        if let Some(after_pair) = rest.strip_prefix("$$") {
+            if let Some(end) = after_pair.find("$$") {
+                if end > 0 {
+                    let total = end + 4;
+                    paint_highlight(kinds, map, base + i, base + i + total, HighlightKind::Math);
+                    i += total;
+                    continue;
+                }
+            }
+        } else if let Some(after_open) = rest.strip_prefix('$') {
+            let opens = after_open
+                .chars()
+                .next()
+                .map(|c| !c.is_whitespace())
+                .unwrap_or(false);
+            if opens {
+                if let Some(end_rel) = after_open.find('$') {
+                    let content = &after_open[..end_rel];
+                    if !content.is_empty() && !content.ends_with(char::is_whitespace) {
+                        let total = end_rel + 2;
+                        paint_highlight(
+                            kinds,
+                            map,
+                            base + i,
+                            base + i + total,
+                            HighlightKind::Math,
+                        );
+                        i += total;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Referência de rodapé [^rótulo] (antes do link genérico).
+        if rest.starts_with("[^") {
+            if let Some(rel) = rest.find(']') {
+                let label = &rest[2..rel];
+                if !label.is_empty()
+                    && label
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+                {
+                    paint_highlight(
+                        kinds,
+                        map,
+                        base + i,
+                        base + i + rel + 1,
+                        HighlightKind::Footnote,
+                    );
+                    i += rel + 1;
+                    continue;
+                }
+            }
+        }
+
+        // Embed ![[alvo|tamanho]]: pinta como link (o bloco autônomo ganha
+        // tratamento próprio na leitura).
+        if rest.starts_with("![[") {
+            if let Some(end) = rest.find("]]") {
+                let total = end + 2;
+                paint_highlight(kinds, map, base + i, base + i + total, HighlightKind::Link);
                 i += total;
                 continue;
             }
@@ -1195,6 +1420,25 @@ fn scan_highlight_inline(line: &str, base: usize, kinds: &mut [HighlightKind], m
             }
         }
 
+        // Strikethrough ~~…~~ e highlight ==…== (marcadores inclusos, como
+        // o negrito; o conteúdo com emoji de cor `==🔴x==` é aceito e a cor
+        // do emoji é ignorada — o fundo vem do tema).
+        for (marker, kind) in [
+            ("~~", HighlightKind::Strikethrough),
+            ("==", HighlightKind::Highlight),
+        ] {
+            if rest.starts_with(marker) {
+                if let Some(end) = rest[2..].find(marker) {
+                    if end > 0 {
+                        let total = end + 4;
+                        paint_highlight(kinds, map, base + i, base + i + total, kind);
+                        i += total;
+                        continue 'scan;
+                    }
+                }
+            }
+        }
+
         if rest.starts_with('#') {
             let prev = if i == 0 {
                 None
@@ -1224,6 +1468,7 @@ fn scan_highlight_inline(line: &str, base: usize, kinds: &mut [HighlightKind], m
 
         i += line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
     }
+    false
 }
 
 /// Non-overlapping style ranges covering the whole raw Markdown text.
@@ -1251,6 +1496,8 @@ pub fn highlight_ranges(text: &str) -> Vec<HighlightSpan> {
     let mut kinds = vec![HighlightKind::Plain; char_count];
     let mut offset = 0usize;
     let mut fence: Option<String> = None;
+    let mut in_comment = false;
+    let mut in_math = false;
 
     for raw in text.split_inclusive('\n') {
         let line_end = offset + raw.len();
@@ -1285,6 +1532,72 @@ pub fn highlight_ranges(text: &str) -> Vec<HighlightSpan> {
             continue;
         }
 
+        // Bloco matemático $$…$$ em linhas próprias (o inline de uma linha
+        // só o scanner resolve): pinta Math até a linha do fecho.
+        if in_math {
+            paint_highlight(
+                &mut kinds,
+                &byte_to_char,
+                offset,
+                line_end,
+                HighlightKind::Math,
+            );
+            if trimmed.contains("$$") {
+                in_math = false;
+            }
+            offset = line_end;
+            continue;
+        }
+        if trimmed.starts_with("$$") && !trimmed[2..].contains("$$") {
+            in_math = true;
+            paint_highlight(
+                &mut kinds,
+                &byte_to_char,
+                offset,
+                line_end,
+                HighlightKind::Math,
+            );
+            offset = line_end;
+            continue;
+        }
+
+        // Comentário de bloco %%…%% aberto em linha anterior: pinta Comment
+        // até o fecho e retoma o scanner no resto da linha do fecho.
+        if in_comment {
+            match line.find("%%") {
+                Some(end) => {
+                    paint_highlight(
+                        &mut kinds,
+                        &byte_to_char,
+                        offset,
+                        offset + end + 2,
+                        HighlightKind::Comment,
+                    );
+                    in_comment = false;
+                    let rest_from = end + 2;
+                    if rest_from < line.len() {
+                        in_comment = scan_highlight_inline(
+                            &line[rest_from..],
+                            offset + rest_from,
+                            &mut kinds,
+                            &byte_to_char,
+                        );
+                    }
+                }
+                None => {
+                    paint_highlight(
+                        &mut kinds,
+                        &byte_to_char,
+                        offset,
+                        line_end,
+                        HighlightKind::Comment,
+                    );
+                }
+            }
+            offset = line_end;
+            continue;
+        }
+
         if heading_of(line).is_some() {
             // A heading marker is only meaningful at the start of the line;
             // colour the whole line and skip inline `#` tag detection on it.
@@ -1300,37 +1613,63 @@ pub fn highlight_ranges(text: &str) -> Vec<HighlightSpan> {
         }
 
         let mut from = indent;
+        let mut callout_title = false;
         if trimmed.starts_with('>') {
-            let markers = trimmed.chars().take_while(|c| *c == '>').count();
-            let mut marker_bytes = markers; // `>` is one byte
-            if trimmed[markers..].starts_with(' ') {
-                marker_bytes += 1;
+            if let Some(head) = callout_head(line) {
+                // Título de callout: marcadores em Quote, o resto da linha
+                // (tipo+fold+título) em CalloutTitle; sem scanner inline
+                // (o título é tinta única no modo edição; a leitura aponta
+                // o tipo pela cor do bloco).
+                paint_highlight(
+                    &mut kinds,
+                    &byte_to_char,
+                    offset + indent,
+                    offset + head.marker_end,
+                    HighlightKind::Quote,
+                );
+                paint_highlight(
+                    &mut kinds,
+                    &byte_to_char,
+                    offset + head.marker_end,
+                    offset + line.len(),
+                    HighlightKind::CalloutTitle,
+                );
+                callout_title = true;
+                from = line.len();
+            } else {
+                let markers = trimmed.chars().take_while(|c| *c == '>').count();
+                let mut marker_bytes = markers; // `>` is one byte
+                if trimmed[markers..].starts_with(' ') {
+                    marker_bytes += 1;
+                }
+                paint_highlight(
+                    &mut kinds,
+                    &byte_to_char,
+                    offset + from,
+                    offset + from + marker_bytes,
+                    HighlightKind::Quote,
+                );
+                from += marker_bytes;
             }
-            paint_highlight(
+        }
+        if !callout_title {
+            if let Some((checkbox, len)) = task_checkbox(&line[from..]) {
+                paint_highlight(
+                    &mut kinds,
+                    &byte_to_char,
+                    offset + from + checkbox,
+                    offset + from + checkbox + len,
+                    HighlightKind::Task,
+                );
+                from += checkbox + len + 1; // also skip the trailing space
+            }
+            in_comment = scan_highlight_inline(
+                &line[from.min(line.len())..],
+                offset + from.min(line.len()),
                 &mut kinds,
                 &byte_to_char,
-                offset + from,
-                offset + from + marker_bytes,
-                HighlightKind::Quote,
             );
-            from += marker_bytes;
         }
-        if let Some((checkbox, len)) = task_checkbox(&line[from..]) {
-            paint_highlight(
-                &mut kinds,
-                &byte_to_char,
-                offset + from + checkbox,
-                offset + from + checkbox + len,
-                HighlightKind::Task,
-            );
-            from += checkbox + len + 1; // also skip the trailing space
-        }
-        scan_highlight_inline(
-            &line[from.min(line.len())..],
-            offset + from.min(line.len()),
-            &mut kinds,
-            &byte_to_char,
-        );
         offset = line_end;
     }
 
@@ -1354,6 +1693,200 @@ pub fn highlight_ranges(text: &str) -> Vec<HighlightSpan> {
     spans
 }
 
+// ------------------------------------------------------------------ callouts
+
+/// Tipo de callout (`> [!tipo]`), com os aliases do Obsidian resolvidos;
+/// tipo desconhecido cai em `note` (comportamento oficial).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalloutType {
+    Note,
+    Info,
+    Tip,
+    Success,
+    Warning,
+    Danger,
+    Question,
+    Example,
+    Quote,
+    Abstract,
+    Todo,
+    Bug,
+    Failure,
+}
+
+impl CalloutType {
+    pub fn from_tag(tag: &str) -> Self {
+        match tag.trim().to_ascii_lowercase().as_str() {
+            "info" => CalloutType::Info,
+            "tip" | "hint" | "important" => CalloutType::Tip,
+            "success" | "check" | "done" => CalloutType::Success,
+            "warning" | "caution" | "attention" => CalloutType::Warning,
+            "failure" | "fail" | "missing" => CalloutType::Failure,
+            "danger" | "error" => CalloutType::Danger,
+            "question" | "help" | "faq" => CalloutType::Question,
+            "example" => CalloutType::Example,
+            "quote" | "cite" => CalloutType::Quote,
+            "abstract" | "summary" | "tldr" => CalloutType::Abstract,
+            "todo" => CalloutType::Todo,
+            "bug" => CalloutType::Bug,
+            // "note" e qualquer desconhecido: note (fallback do Obsidian).
+            _ => CalloutType::Note,
+        }
+    }
+
+    /// Nome canônico (título padrão quando o autor não escreve um).
+    pub fn canonical(self) -> &'static str {
+        match self {
+            CalloutType::Note => "note",
+            CalloutType::Info => "info",
+            CalloutType::Tip => "tip",
+            CalloutType::Success => "success",
+            CalloutType::Warning => "warning",
+            CalloutType::Danger => "danger",
+            CalloutType::Question => "question",
+            CalloutType::Example => "example",
+            CalloutType::Quote => "quote",
+            CalloutType::Abstract => "abstract",
+            CalloutType::Todo => "todo",
+            CalloutType::Bug => "bug",
+            CalloutType::Failure => "failure",
+        }
+    }
+}
+
+/// Cabeça de um callout detectada na linha: `> [!tipo]+ Título`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalloutHead {
+    pub ty: CalloutType,
+    pub title: Option<String>,
+    /// `Some(true)` = `+` (aberto), `Some(false)` = `-` (fechado),
+    /// `None` = sem marcador (sempre aberto).
+    pub fold: Option<bool>,
+    /// Quantidade de `>` da citação (aninhamento).
+    pub depth: usize,
+    /// Offset em bytes (na linha) logo após `]`/fold — onde o título mora.
+    pub marker_end: usize,
+}
+
+/// Reconhece a primeira linha de um callout (`> [!tipo] …`, `>> [!tipo] …`).
+/// Aceita recuo inicial e um espaço opcional após cada `>`.
+pub fn callout_head(line: &str) -> Option<CalloutHead> {
+    let mut i = line.len() - line.trim_start().len();
+    let mut depth = 0usize;
+    loop {
+        let rest = &line[i..];
+        if rest.starts_with('>') {
+            depth += 1;
+            i += 1;
+            if line[i..].starts_with(' ') {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    let rest = &line[i..];
+    if !rest.starts_with("[!") {
+        return None;
+    }
+    let close = rest.find(']')?;
+    let tag = &rest[2..close];
+    if tag.is_empty()
+        || !tag
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return None;
+    }
+    let mut end = i + close + 1;
+    let fold = match line[end..].chars().next() {
+        Some('+') => {
+            end += 1;
+            Some(true)
+        }
+        Some('-') => {
+            end += 1;
+            Some(false)
+        }
+        _ => None,
+    };
+    let title_text = line[end..].trim();
+    let title = if title_text.is_empty() {
+        None
+    } else {
+        Some(title_text.to_string())
+    };
+    Some(CalloutHead {
+        ty: CalloutType::from_tag(tag),
+        title,
+        fold,
+        depth,
+        marker_end: end,
+    })
+}
+
+/// Ranges (bytes, marcadores inclusos) de todos os comentários `%%…%%` do
+/// texto, inclusive blocos de várias linhas. Cercas de código são opacas e
+/// `%%` dentro de code span inline não abre comentário. Comentário sem
+/// fecho vai até o fim do texto.
+pub fn comment_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut fence: Option<String> = None;
+    let mut open: Option<usize> = None;
+    let mut offset = 0usize;
+    for raw in text.split_inclusive('\n') {
+        let line_end = offset + raw.len();
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start();
+        if let Some(marker) = fence.clone() {
+            if trimmed.starts_with(&marker) {
+                fence = None;
+            }
+            offset = line_end;
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = Some(trimmed.chars().take(3).collect());
+            offset = line_end;
+            continue;
+        }
+        let abs_end = offset + line.len();
+        let mut i = offset;
+        let mut in_code = false;
+        while i < abs_end {
+            let rest = &text[i..abs_end];
+            if open.is_none() && rest.starts_with('`') {
+                in_code = !in_code;
+                i += 1;
+                continue;
+            }
+            if in_code {
+                i += rest.chars().next().map(char::len_utf8).unwrap_or(1);
+                continue;
+            }
+            if open.is_none() && rest.starts_with("%%") {
+                open = Some(i);
+                i += 2;
+                continue;
+            }
+            if open.is_some() && rest.starts_with("%%") {
+                out.push(open.take().unwrap()..i + 2);
+                i += 2;
+                continue;
+            }
+            i += rest.chars().next().map(char::len_utf8).unwrap_or(1);
+        }
+        offset = line_end;
+    }
+    if let Some(start) = open {
+        out.push(start..text.len());
+    }
+    out
+}
+
 // ------------------------------------------------------------------ blocks
 
 /// A rendered Markdown block, produced by a pure parser so tests can cover it.
@@ -1373,6 +1906,30 @@ pub enum MdBlock {
         depth: usize,
         lines: Vec<String>,
     },
+    /// Callout (`> [!tipo] …`): corpo com UM nível de `>` removido por
+    /// linha (aninhado mantém o `>` interno); linhas vazias do corpo são
+    /// `>` sozinho na fonte.
+    Callout {
+        ty: CalloutType,
+        title: Option<String>,
+        fold: Option<bool>,
+        lines: Vec<String>,
+    },
+    /// Bloco matemático `$$…$$` (linhas de conteúdo, sem os delimitadores).
+    Math {
+        lines: Vec<String>,
+    },
+    /// Cerca ```mermaid: sem motor gráfico no stack — o GPUI renderiza o
+    /// bloco como código destacado com rótulo (ver GPUI), nunca um
+    /// diagrama fingido. Linhas de conteúdo, sem as cercas.
+    Mermaid {
+        lines: Vec<String>,
+    },
+    /// Definição de nota de rodapé `[^rótulo]: texto`.
+    FootnoteDef {
+        label: String,
+        text: String,
+    },
     Bullet {
         indent: usize,
         text: String,
@@ -1390,6 +1947,8 @@ pub enum MdBlock {
     Image {
         alt: String,
         target: String,
+        /// Tamanho do embed (`|100`, `|100x200`), quando escrito.
+        width: Option<String>,
     },
     Rule,
     Blank,
@@ -1406,12 +1965,80 @@ fn table_cells(line: &str) -> Option<Vec<String>> {
     }
     let body = trimmed.strip_prefix('|').unwrap_or(trimmed);
     let body = body.strip_suffix('|').unwrap_or(body);
-    let cells: Vec<String> = body.split('|').map(|c| c.trim().to_string()).collect();
+    // Divide só nos pipes não escapados; `\|` vira pipe literal na célula.
+    let mut cells: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek() == Some(&'|') {
+            cur.push('|');
+            chars.next();
+        } else if c == '|' {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    cells.push(cur.trim().to_string());
     if cells.is_empty() {
         None
     } else {
         Some(cells)
     }
+}
+
+/// Profundidade de uma linha de citação (`>` com um espaço opcional após
+/// cada marcador, como em `callout_head`).
+fn quote_line_depth(s: &str) -> usize {
+    let mut depth = 0usize;
+    let mut rest = s;
+    while let Some(r) = rest.strip_prefix('>') {
+        depth += 1;
+        rest = r.strip_prefix(' ').unwrap_or(r);
+    }
+    depth
+}
+
+/// Remove `levels` marcadores `>` do início (um espaço opcional após cada
+/// um), devolvendo o corpo da linha.
+fn strip_quote_levels(s: &str, levels: usize) -> String {
+    let mut rest = s.trim_start();
+    for _ in 0..levels {
+        match rest.strip_prefix('>') {
+            Some(r) => rest = r.strip_prefix(' ').unwrap_or(r),
+            None => break,
+        }
+    }
+    rest.to_string()
+}
+
+/// Rótulo/texto de uma definição de rodapé `[^rótulo]: texto`, se a linha
+/// começar com ela (recuo inicial tolerado).
+fn footnote_def_of(line: &str) -> Option<(String, String)> {
+    let t = line.trim_start();
+    if !t.starts_with("[^") {
+        return None;
+    }
+    let close = t.find(']')?;
+    let label = &t[2..close];
+    if label.is_empty()
+        || !label
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return None;
+    }
+    let rest = t[close + 1..].strip_prefix(':')?;
+    Some((label.to_string(), rest.trim().to_string()))
+}
+
+/// `100` / `100x200` depois do `|` de alt/embed (só dígitos e um `x`).
+fn looks_like_size(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty()
+        && s.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && s.chars().all(|c| c.is_ascii_digit() || c == 'x')
 }
 
 fn is_table_separator(cells: &[String]) -> bool {
@@ -1569,13 +2196,15 @@ pub fn parse_blocks(content: &str, frontmatter_end: usize) -> Vec<(usize, MdBloc
                 code_lines.push(inner.to_string());
                 i += 1;
             }
-            blocks.push((
-                line_no,
-                MdBlock::Code {
+            let block = match lang.as_str() {
+                "math" => MdBlock::Math { lines: code_lines },
+                "mermaid" => MdBlock::Mermaid { lines: code_lines },
+                _ => MdBlock::Code {
                     lang,
                     lines: code_lines,
                 },
-            ));
+            };
+            blocks.push((line_no, block));
             continue;
         }
 
@@ -1595,21 +2224,84 @@ pub fn parse_blocks(content: &str, frontmatter_end: usize) -> Vec<(usize, MdBloc
             continue;
         }
 
-        // Standalone image.
+        // Embed autônomo `![[alvo|tamanho]]`.
+        if trimmed.starts_with("![[") && trimmed.ends_with("]]") && trimmed.len() > 5 {
+            let inner = &trimmed[3..trimmed.len() - 2];
+            let (target, width) = match inner.split_once('|') {
+                Some((t, s)) if looks_like_size(s) => {
+                    (t.trim().to_string(), Some(s.trim().to_string()))
+                }
+                _ => (inner.trim().to_string(), None),
+            };
+            blocks.push((
+                line_no,
+                MdBlock::Image {
+                    alt: target.clone(),
+                    target,
+                    width,
+                },
+            ));
+            i += 1;
+            continue;
+        }
+
+        // Standalone image (`![alt|tamanho](alvo)` também é aceito).
         if trimmed.starts_with("![") {
             if let Some(close) = trimmed.find("](") {
                 if let Some(end) = trimmed[close + 2..].find(')') {
+                    let raw_alt = &trimmed[2..close];
+                    let (alt, width) = match raw_alt.split_once('|') {
+                        Some((a, s)) if looks_like_size(s) => {
+                            (a.to_string(), Some(s.trim().to_string()))
+                        }
+                        _ => (raw_alt.to_string(), None),
+                    };
                     blocks.push((
                         line_no,
                         MdBlock::Image {
-                            alt: trimmed[2..close].to_string(),
+                            alt,
                             target: trimmed[close + 2..close + 2 + end].to_string(),
+                            width,
                         },
                     ));
                     i += 1;
                     continue;
                 }
             }
+        }
+
+        // Bloco matemático $$…$$ (linha própria ou par na mesma linha).
+        if let Some(after) = trimmed.strip_prefix("$$") {
+            if let Some(end) = after.find("$$") {
+                blocks.push((
+                    line_no,
+                    MdBlock::Math {
+                        lines: vec![after[..end].trim().to_string()],
+                    },
+                ));
+                i += 1;
+                continue;
+            }
+            let mut math_lines: Vec<String> = Vec::new();
+            if !after.trim().is_empty() {
+                math_lines.push(after.to_string());
+            }
+            i += 1;
+            while i < lines.len() {
+                let inner = lines[i].trim_end_matches('\r');
+                line += 1;
+                i += 1;
+                if let Some(end) = inner.find("$$") {
+                    let before = &inner[..end];
+                    if !before.is_empty() {
+                        math_lines.push(before.to_string());
+                    }
+                    break;
+                }
+                math_lines.push(inner.to_string());
+            }
+            blocks.push((line_no, MdBlock::Math { lines: math_lines }));
+            continue;
         }
 
         // Tables.
@@ -1643,8 +2335,33 @@ pub fn parse_blocks(content: &str, frontmatter_end: usize) -> Vec<(usize, MdBloc
             }
         }
 
-        // Quotes.
+        // Quotes — e callouts quando a 1ª linha é `[!tipo]`.
         if trimmed.starts_with('>') {
+            if let Some(head) = callout_head(raw_trimmed) {
+                let mut body: Vec<String> = Vec::new();
+                i += 1;
+                while i < lines.len() {
+                    let next = lines[i].trim_end_matches('\r');
+                    let next_trimmed = next.trim_start();
+                    if !next_trimmed.starts_with('>') || quote_line_depth(next_trimmed) < head.depth
+                    {
+                        break;
+                    }
+                    body.push(strip_quote_levels(next_trimmed, head.depth));
+                    i += 1;
+                    line += 1;
+                }
+                blocks.push((
+                    line_no,
+                    MdBlock::Callout {
+                        ty: head.ty,
+                        title: head.title,
+                        fold: head.fold,
+                        lines: body,
+                    },
+                ));
+                continue;
+            }
             let depth = trimmed.chars().take_while(|c| *c == '>').count();
             let quote_body = trimmed[depth..].trim_start_matches(' ').to_string();
             match blocks.last_mut() {
@@ -1666,6 +2383,23 @@ pub fn parse_blocks(content: &str, frontmatter_end: usize) -> Vec<(usize, MdBloc
                 )),
             }
             i += 1;
+            continue;
+        }
+
+        // Definição de rodapé `[^rótulo]: texto` (+ continuações recuadas).
+        if let Some((label, mut text)) = footnote_def_of(raw_trimmed) {
+            i += 1;
+            while i < lines.len() {
+                let next = lines[i].trim_end_matches('\r');
+                if next.is_empty() || !(next.starts_with("    ") || next.starts_with('\t')) {
+                    break;
+                }
+                text.push(' ');
+                text.push_str(next.trim());
+                i += 1;
+                line += 1;
+            }
+            blocks.push((line_no, MdBlock::FootnoteDef { label, text }));
             continue;
         }
 
@@ -1760,6 +2494,9 @@ pub fn parse_blocks(content: &str, frontmatter_end: usize) -> Vec<(usize, MdBloc
                 || t.starts_with("* [")
                 || t.starts_with("|")
                 || t.starts_with("#")
+                || t.starts_with("$$")
+                || t.starts_with("![[")
+                || footnote_def_of(nxt).is_some()
             {
                 break;
             }
@@ -1964,6 +2701,174 @@ mod block_tests {
         assert_eq!(lines, vec![0, 3]);
         assert!(matches!(blocks[0].1, MdBlock::Table { .. }));
         assert!(matches!(blocks[1].1, MdBlock::Blank));
+    }
+
+    #[test]
+    fn callout_parses_type_title_and_fold() {
+        let note = "> [!warning]- Cuidado aqui\n> corpo um\n> corpo dois\n\ndepois\n";
+        let blocks = parse_blocks(note, 0);
+        assert!(
+            matches!(&blocks[0].1, MdBlock::Callout { ty: CalloutType::Warning, title: Some(t), fold: Some(false), lines }
+                if t == "Cuidado aqui" && lines == &vec!["corpo um".to_string(), "corpo dois".to_string()])
+        );
+        assert!(matches!(&blocks[2].1, MdBlock::Paragraph(p) if p[0] == "depois"));
+    }
+
+    #[test]
+    fn callout_aliases_and_unknown_type_fall_back_to_note() {
+        assert_eq!(CalloutType::from_tag("hint"), CalloutType::Tip);
+        assert_eq!(CalloutType::from_tag("CHECK"), CalloutType::Success);
+        assert_eq!(CalloutType::from_tag("tldr"), CalloutType::Abstract);
+        assert_eq!(CalloutType::from_tag("error"), CalloutType::Danger);
+        assert_eq!(CalloutType::from_tag("qualquercoisa"), CalloutType::Note);
+        let blocks = parse_blocks("> [!mistério]\n> corpo\n", 0);
+        assert!(matches!(
+            &blocks[0].1,
+            MdBlock::Callout {
+                ty: CalloutType::Note,
+                title: None,
+                fold: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn callout_nested_keeps_inner_marker_in_body() {
+        let note = "> [!note] Externo\n> texto\n> > [!tip] Interno\n> > dica\n> fim\n";
+        let blocks = parse_blocks(note, 0);
+        match &blocks[0].1 {
+            MdBlock::Callout { lines, .. } => {
+                assert_eq!(lines[1], "> [!tip] Interno");
+                assert_eq!(lines[2], "> dica");
+                assert_eq!(lines[3], "fim");
+            }
+            other => panic!("esperava callout, veio {other:?}"),
+        }
+        let head = callout_head("> > [!tip] Interno").expect("aninhado");
+        assert_eq!(head.ty, CalloutType::Tip);
+        assert_eq!(head.depth, 2);
+        assert_eq!(head.title.as_deref(), Some("Interno"));
+    }
+
+    #[test]
+    fn math_and_mermaid_fences_become_own_blocks() {
+        let note =
+            "```math\nx^2 + y^2\n```\n\n```mermaid\ngraph TD; A-->B\n```\n\n$$\nE = mc^2\n$$\n";
+        let blocks = parse_blocks(note, 0);
+        let kinds: Vec<&str> = blocks
+            .iter()
+            .map(|(_, b)| match b {
+                MdBlock::Math { .. } => "math",
+                MdBlock::Mermaid { .. } => "mermaid",
+                MdBlock::Blank => "blank",
+                _ => "outro",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["math", "blank", "mermaid", "blank", "math", "blank"]
+        );
+        assert!(
+            matches!(&blocks[4].1, MdBlock::Math { lines } if lines == &vec!["E = mc^2".to_string()])
+        );
+    }
+
+    #[test]
+    fn footnote_definition_block_parses() {
+        let blocks = parse_blocks("texto[^1] aqui\n\n[^1]: a nota de rodapé\n", 0);
+        assert!(matches!(
+            &blocks[2].1,
+            MdBlock::FootnoteDef { label, text }
+                if label == "1" && text == "a nota de rodapé"
+        ));
+    }
+
+    #[test]
+    fn table_escaped_pipe_stays_in_cell() {
+        let note = "| a \\| b | c |\n| --- | --- |\n| 1 | 2 |\n";
+        let blocks = parse_blocks(note, 0);
+        assert!(matches!(
+            &blocks[0].1,
+            MdBlock::Table { header, .. } if header == &vec!["a | b".to_string(), "c".to_string()]
+        ));
+    }
+
+    #[test]
+    fn embed_with_size_becomes_image_width() {
+        let blocks = parse_blocks("![[foto.png|100]]\n\n![alt|200x80](img/x.png)\n", 0);
+        assert!(matches!(
+            &blocks[0].1,
+            MdBlock::Image { target, width: Some(w), .. } if target == "foto.png" && w == "100"
+        ));
+        assert!(matches!(
+            &blocks[2].1,
+            MdBlock::Image { alt, width: Some(w), .. } if alt == "alt" && w == "200x80"
+        ));
+    }
+
+    #[test]
+    fn highlights_cover_strike_highlight_comment_footnote_math() {
+        let text = "um ~~velho~~ e ==novo== e %%nota%% e ref[^1] e $x+1$ fim";
+        let spans = highlight_ranges(text);
+        let kind_at = |needle: &str| {
+            let at = text.find(needle).unwrap();
+            spans
+                .iter()
+                .find(|s| s.byte_range.start <= at && at < s.byte_range.end)
+                .map(|s| s.kind)
+        };
+        assert_eq!(kind_at("velho"), Some(HighlightKind::Strikethrough));
+        assert_eq!(kind_at("novo"), Some(HighlightKind::Highlight));
+        assert_eq!(kind_at("nota"), Some(HighlightKind::Comment));
+        assert_eq!(kind_at("[^1]"), Some(HighlightKind::Footnote));
+        assert_eq!(kind_at("x+1"), Some(HighlightKind::Math));
+    }
+
+    #[test]
+    fn highlight_markup_inside_code_stays_code() {
+        let text = "rode `==não==` e `~~não~~` aqui";
+        let spans = highlight_ranges(text);
+        for needle in ["==não==", "~~não~~"] {
+            let at = text.find(needle).unwrap();
+            let span = spans
+                .iter()
+                .find(|s| s.byte_range.start <= at && at < s.byte_range.end)
+                .expect("span");
+            assert_eq!(span.kind, HighlightKind::Code, "{needle}");
+        }
+    }
+
+    #[test]
+    fn comment_ranges_cover_block_and_skip_fences() {
+        let text = "a %%um%% b\n%% bloco\ncontinua %% depois\n```\n%% não é\n```\n";
+        let ranges = comment_ranges(text);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].clone()], "%%um%%");
+        assert_eq!(&text[ranges[1].clone()], "%% bloco\ncontinua %%");
+    }
+
+    #[test]
+    fn block_comment_paints_following_lines() {
+        let text = "antes\n%% abre\nmeio\nfecha %% depois ==x==\n";
+        let spans = highlight_ranges(text);
+        let kind_at = |needle: &str| {
+            let at = text.find(needle).unwrap();
+            spans
+                .iter()
+                .find(|s| s.byte_range.start <= at && at < s.byte_range.end)
+                .map(|s| s.kind)
+        };
+        assert_eq!(kind_at("meio"), Some(HighlightKind::Comment));
+        assert_eq!(kind_at("x"), Some(HighlightKind::Highlight));
+    }
+
+    #[test]
+    fn parse_inline_marks_comment_footnote_and_math() {
+        let spans = parse_inline("a %%segredo%% b[^2] $y$");
+        assert!(spans.iter().any(|s| s.style.comment && s.text == "segredo"));
+        assert!(spans.iter().any(|s| s.style.footnote && s.text == "2"));
+        assert!(spans.iter().any(|s| s.style.math && s.text == "y"));
     }
 }
 

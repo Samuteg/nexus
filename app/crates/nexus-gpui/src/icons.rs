@@ -103,6 +103,34 @@ const DOTS_VERTICAL: &str = svg_data!(
 // Restaurar (lucide "rotate-ccw"): desfazer/excluir da lixeira e afins.
 const RESTORE: &str =
     svg_data!("<path d='M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8'/><path d='M3 3v5h5'/>");
+// Callouts do editor (tipos do Obsidian sem ícone próprio no conjunto):
+// lâmpada (tip), ajuda (question), inseto (bug), aspas (quote), lista com
+// checks (todo), arquivo com linhas (abstract), octógono com ! (danger) e
+// com x (failure).
+const LIGHTBULB: &str = svg_data!(
+    "<path d='M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5'/><path d='M9 18h6M10 22h4'/>"
+);
+const HELP_CIRCLE: &str = svg_data!(
+    "<circle cx='12' cy='12' r='9'/><path d='M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3M12 17h.01'/>"
+);
+const BUG: &str = svg_data!(
+    "<path d='m8 2 1.9 1.9M14.1 3.9 16 2'/><path d='M12 8a5 5 0 0 0-5 5v2h10v-2a5 5 0 0 0-5-5Z'/><path d='M7 12H3M21 12h-4M7.5 15.5 4 19M16.5 15.5 20 19M12 8V3'/>"
+);
+const QUOTE_MARK: &str = svg_data!(
+    "<path d='M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 2v6c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1c0 1 .008 1 .5 1z'/><path d='M15 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2h-4c-1.25 0-2 .75-2 2v6c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1c0 1 .008 1 .5 1z'/>"
+);
+const LIST_CHECKS: &str = svg_data!(
+    "<path d='m3 17 2 2 4-4'/><path d='m3 7 2 2 4-4'/><path d='M13 6h8M13 12h8M13 18h8'/>"
+);
+const FILE_TEXT: &str = svg_data!(
+    "<path d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/><path d='M14 2v6h6M16 13H8M16 17H8M10 9H8'/>"
+);
+const OCTAGON_ALERT: &str = svg_data!(
+    "<path d='M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86Z'/><path d='M12 8v4M12 16h.01'/>"
+);
+const OCTAGON_X: &str = svg_data!(
+    "<path d='M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86Z'/><path d='m9 9 6 6M15 9l-6 6'/>"
+);
 
 /// Mesmos nomes do `Icon` do egui (subconjunto da fatia 2; cresce com as telas).
 #[allow(dead_code)]
@@ -152,6 +180,22 @@ pub enum Icon {
     DotsVertical,
     /// Restaurar (lixeira do inspetor v3).
     Restore,
+    /// Callout tip (editor).
+    Lightbulb,
+    /// Callout question (editor).
+    HelpCircle,
+    /// Callout bug (editor).
+    Bug,
+    /// Callout quote (editor).
+    QuoteMark,
+    /// Callout todo (editor).
+    ListChecks,
+    /// Callout abstract (editor).
+    FileText,
+    /// Callout danger (editor).
+    OctagonAlert,
+    /// Callout failure (editor).
+    OctagonX,
 }
 
 impl Icon {
@@ -192,6 +236,14 @@ impl Icon {
         Icon::FolderPlus,
         Icon::DotsVertical,
         Icon::Restore,
+        Icon::Lightbulb,
+        Icon::HelpCircle,
+        Icon::Bug,
+        Icon::QuoteMark,
+        Icon::ListChecks,
+        Icon::FileText,
+        Icon::OctagonAlert,
+        Icon::OctagonX,
     ];
 
     /// Os bytes SVG inline deste ícone.
@@ -232,6 +284,14 @@ impl Icon {
             Icon::FolderPlus => FOLDER_PLUS,
             Icon::DotsVertical => DOTS_VERTICAL,
             Icon::Restore => RESTORE,
+            Icon::Lightbulb => LIGHTBULB,
+            Icon::HelpCircle => HELP_CIRCLE,
+            Icon::Bug => BUG,
+            Icon::QuoteMark => QUOTE_MARK,
+            Icon::ListChecks => LIST_CHECKS,
+            Icon::FileText => FILE_TEXT,
+            Icon::OctagonAlert => OCTAGON_ALERT,
+            Icon::OctagonX => OCTAGON_X,
         }
     }
 

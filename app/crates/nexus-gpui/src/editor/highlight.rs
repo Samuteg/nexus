@@ -6,7 +6,7 @@
 //! mono resolvidos pelo GPUI.
 
 use crate::editor::code_highlight::{color_for, Token};
-use crate::theme::{Theme, FONT_MONO, FONT_SANS};
+use crate::theme::{Theme, FONT_MONO, FONT_SANS, FONT_SERIF};
 use gpui::{px, Font, FontWeight, Hsla, StrikethroughStyle, TextRun, UnderlineStyle};
 use nexus_core::markdown::{HighlightKind, HighlightSpan};
 use std::collections::BTreeSet;
@@ -34,6 +34,12 @@ fn kind_bit(kind: HighlightKind) -> u16 {
         HighlightKind::Tag => 1 << 7,
         HighlightKind::Task => 1 << 8,
         HighlightKind::Quote => 1 << 9,
+        HighlightKind::Strikethrough => 1 << 10,
+        HighlightKind::Highlight => 1 << 11,
+        HighlightKind::Comment => 1 << 12,
+        HighlightKind::Footnote => 1 << 13,
+        HighlightKind::Math => 1 << 14,
+        HighlightKind::CalloutTitle => 1 << 15,
     }
 }
 
@@ -45,6 +51,8 @@ fn style_for(kinds: u16, theme: &Theme, marked: bool) -> SegmentStyle {
     let mut semibold = false;
     let mut italic = false;
     let mut mono = false;
+    let mut serif = false;
+    let mut strikethrough = None;
     let mut underline_color = None;
 
     if has(HighlightKind::Heading) {
@@ -79,12 +87,50 @@ fn style_for(kinds: u16, theme: &Theme, marked: bool) -> SegmentStyle {
         color = theme.muted;
         background = Some(theme.quote_bg);
     }
+    if has(HighlightKind::Strikethrough) {
+        strikethrough = Some(StrikethroughStyle {
+            thickness: px(1.0),
+            color: None,
+        });
+    }
+    if has(HighlightKind::Highlight) {
+        // `==…==`: fundo âmbar translúcido do tema (a cor do emoji
+        // `==🔴…==` é aceita na sintaxe e ignorada no MVP).
+        let mut bg = theme.warning;
+        bg.a *= 0.35;
+        background = Some(bg);
+    }
+    if has(HighlightKind::Comment) {
+        color = theme.faint;
+        italic = true;
+    }
+    if has(HighlightKind::Footnote) {
+        color = theme.accent_text;
+        semibold = true;
+    }
+    if has(HighlightKind::Math) {
+        color = theme.info;
+        background = Some(theme.code_bg);
+        serif = true;
+    }
+    if has(HighlightKind::CalloutTitle) {
+        // Título na edição: semibold forte; na leitura quem pinta por
+        // tipo é o estilo de bloco do mod.rs (cor do callout).
+        color = theme.strong;
+        semibold = true;
+    }
     if marked {
         // Composição IME: sublinhado no texto (padrão do exemplo do GPUI).
         underline_color = Some(color);
     }
 
-    let mut font = gpui::font(if mono { FONT_MONO } else { FONT_SANS });
+    let mut font = gpui::font(if mono {
+        FONT_MONO
+    } else if serif {
+        FONT_SERIF
+    } else {
+        FONT_SANS
+    });
     if bold {
         font.weight = FontWeight::BOLD;
     } else if semibold {
@@ -104,7 +150,7 @@ fn style_for(kinds: u16, theme: &Theme, marked: bool) -> SegmentStyle {
         background,
         font,
         underline,
-        strikethrough: None,
+        strikethrough,
     }
 }
 
@@ -389,6 +435,44 @@ mod tests {
             "fundo de código mantido"
         );
         assert_eq!(&*seg("let").font.family, FONT_MONO, "mono mantido");
+    }
+
+    #[test]
+    fn strike_highlight_and_comment_get_their_styles() {
+        let theme = Theme::dark();
+        let text = "um ~~velho~~ ==novo== %%seg%% fim";
+        let spans = nexus_core::markdown::highlight_ranges(text);
+        let runs = runs_for_line(0, text.len(), &spans, None, &theme, &[]);
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
+        let seg = |needle: &str| {
+            let at = text.find(needle).unwrap();
+            let mut off = 0usize;
+            runs.iter()
+                .find(|r| {
+                    let hit = off <= at && at < off + r.len;
+                    off += r.len;
+                    hit
+                })
+                .expect("run do trecho")
+                .clone()
+        };
+        assert!(seg("velho").strikethrough.is_some(), "strike riscado");
+        let hl = seg("novo");
+        assert_eq!(
+            hl.background_color,
+            Some({
+                let mut bg = theme.warning;
+                bg.a *= 0.35;
+                bg
+            })
+        );
+        let comment = seg("seg");
+        assert_eq!(comment.color, theme.faint, "comentário discreto");
+        assert_eq!(
+            comment.font.style,
+            gpui::FontStyle::Italic,
+            "comentário em itálico"
+        );
     }
 
     #[test]

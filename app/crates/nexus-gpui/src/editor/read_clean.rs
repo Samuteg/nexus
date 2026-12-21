@@ -26,7 +26,52 @@
 //!   `heading_of` do core). E se mesmo assim o display ficar vazio, o
 //!   chamador cai para a moldagem da fonte (nunca molda string vazia aqui).
 
+use nexus_core::markdown::TableAlignment;
 use std::ops::Range;
+
+/// Segmentos (bytes) das células de uma linha de tabela: separados por
+/// pipes não escapados fora de code spans (`\|` não separa).
+fn table_cell_segments(source: &str) -> Vec<Range<usize>> {
+    let mut segs: Vec<Range<usize>> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut in_code = false;
+    let mut i = 0usize;
+    while i < source.len() {
+        let c = source[i..].chars().next().unwrap_or('\0');
+        match c {
+            '`' => {
+                in_code = !in_code;
+                i += 1;
+            }
+            '\\' if !in_code && source[i + 1..].starts_with('|') => {
+                i += 2;
+            }
+            '|' if !in_code => {
+                segs.push(seg_start..i);
+                seg_start = i + 1;
+                i += 1;
+            }
+            _ => {
+                i += c.len_utf8();
+            }
+        }
+    }
+    segs.push(seg_start..source.len());
+    segs
+}
+
+/// Ordena e funde intervalos sobrepostos (invariante de `visible_ranges`).
+fn merge_hidden_ranges(mut hidden: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    hidden.sort_by_key(|r| r.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for r in hidden {
+        match merged.last_mut() {
+            Some(last) if r.start < last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    merged
+}
 
 /// Uma linha lógica projetada para leitura: texto visível + mapa de offsets.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,25 +100,129 @@ impl CleanLine {
     /// editor: a linha lógica sustenta a tabela como subtexto limpo).
     pub fn project_table(source: &str) -> Self {
         let mut hidden = hidden_ranges(source);
+        let chars: Vec<(usize, char)> = source.char_indices().collect();
         let mut in_code = false;
-        for (i, c) in source.char_indices() {
+        let mut k = 0usize;
+        while k < chars.len() {
+            let (i, c) = chars[k];
             match c {
                 '`' => in_code = !in_code,
+                '\\' if !in_code && chars.get(k + 1).map(|&(_, n)| n) == Some('|') => {
+                    // Pipe escapado `\|`: some a barra, o pipe fica visível.
+                    hidden.push(i..i + 1);
+                    k += 1;
+                }
                 '|' if !in_code => hidden.push(i..i + 1),
                 _ => {}
             }
+            k += 1;
         }
-        hidden.sort_by_key(|r| r.start);
-        // Funde sobreposições (o scanner inline nunca esconde `|`, mas a
-        // fusão mantém o invariante de `visible_ranges` para qualquer par).
-        let mut merged: Vec<Range<usize>> = Vec::new();
-        for r in hidden {
-            match merged.last_mut() {
-                Some(last) if r.start < last.end => last.end = last.end.max(r.end),
-                _ => merged.push(r),
+        Self::from_hidden(source, merge_hidden_ranges(hidden))
+    }
+
+    /// Projeta uma linha de tabela com colunas preenchidas ao alinhamento
+    /// declarado: cada célula limpa (inline como na prosa, `\|` virando
+    /// `|`) é preenchida com espaços até a largura da coluna, à esquerda,
+    /// centro ou direita. O mapa display→fonte é exato nos bytes de
+    /// conteúdo; bytes de preenchimento/separador caem na borda da célula
+    /// (na leitura não há cursor — cliques em link usam o conteúdo).
+    pub fn project_table_padded(
+        source: &str,
+        alignments: &[TableAlignment],
+        widths: &[usize],
+    ) -> Self {
+        let mut segs = table_cell_segments(source);
+        let trimmed = source.trim();
+        if segs.len() > 1 && trimmed.starts_with('|') && source[segs[0].clone()].trim().is_empty() {
+            segs.remove(0);
+        }
+        if segs.len() > 1
+            && trimmed.ends_with('|')
+            && source[segs[segs.len() - 1].clone()].trim().is_empty()
+        {
+            segs.pop();
+        }
+        if segs.is_empty() {
+            return Self::project_table(source);
+        }
+        let mut display = String::new();
+        let mut map: Vec<usize> = Vec::new();
+        let mut hidden: Vec<Range<usize>> = Vec::new();
+        for (ci, seg) in segs.iter().enumerate() {
+            if ci > 0 {
+                let pipe_at = segs[ci - 1].end;
+                hidden.push(pipe_at..pipe_at + 1);
+                for _ in 0..3 {
+                    display.push(' ');
+                    map.push(pipe_at);
+                }
+            }
+            let seg_src = &source[seg.clone()];
+            let clean = CleanLine::project(seg_src);
+            hidden.extend(
+                clean
+                    .hidden_ranges()
+                    .iter()
+                    .map(|r| (r.start + seg.start)..(r.end + seg.start)),
+            );
+            // Conteúdo limpo da célula (`\|` → `|`), com mapa por byte.
+            let mut content = String::new();
+            let mut content_map: Vec<usize> = Vec::new();
+            for vr in clean.visible_ranges() {
+                let abs_range = (seg.start + vr.start)..(seg.start + vr.end);
+                for (rel, ch) in source[abs_range.clone()].char_indices() {
+                    let abs = abs_range.start + rel;
+                    if ch == '\\' && source[abs + 1..].starts_with('|') {
+                        hidden.push(abs..abs + 1);
+                        continue;
+                    }
+                    for k in 0..ch.len_utf8() {
+                        content_map.push(abs + k);
+                    }
+                    content.push(ch);
+                }
+            }
+            // Recorta os espaços das bordas (o preenchimento os repõe).
+            let lead = content.bytes().take_while(|b| *b == b' ').count();
+            let trail = content.bytes().rev().take_while(|b| *b == b' ').count();
+            let inner_end = content_map.len().saturating_sub(trail);
+            let content_slice = &content[lead..inner_end];
+            let inner_map = &content_map[lead..inner_end];
+            let content_chars = content_slice.chars().count();
+            let target = widths.get(ci).copied().unwrap_or(content_chars);
+            let pad = target.saturating_sub(content_chars);
+            let (left_pad, right_pad) = match alignments.get(ci).copied().unwrap_or_default() {
+                TableAlignment::Right => (pad, 0),
+                TableAlignment::Center => (pad / 2, pad - pad / 2),
+                TableAlignment::Left | TableAlignment::None => (0, pad),
+            };
+            for _ in 0..left_pad {
+                display.push(' ');
+                map.push(seg.start);
+            }
+            display.push_str(content_slice);
+            map.extend(inner_map.iter().copied());
+            for _ in 0..right_pad {
+                display.push(' ');
+                map.push(seg.end.min(source.len()));
             }
         }
-        Self::from_hidden(source, merged)
+        map.push(source.len());
+        CleanLine {
+            display,
+            source_len: source.len(),
+            hidden: merge_hidden_ranges(hidden),
+            map,
+        }
+    }
+
+    /// Projeta escondendo também `extra` (ranges relativos à linha): o
+    /// prepaint usa para a parte da linha que cai dentro de um comentário
+    /// `%%…%%` de várias linhas (ranges do core, recortados à linha).
+    pub fn project_with(source: &str, extra: &[Range<usize>]) -> Self {
+        let mut hidden = hidden_ranges(source);
+        hidden.extend(extra.iter().cloned());
+        Self::from_hidden(source, merge_hidden_ranges(hidden))
     }
 
     fn from_hidden(source: &str, hidden: Vec<Range<usize>>) -> Self {
@@ -192,6 +341,17 @@ pub fn link_spans(source: &str) -> Vec<ReadLinkSpan> {
             if let Some(rel) = after_tick.find('`') {
                 i += rel + 2;
                 continue;
+            }
+        }
+
+        // Comentário %%…%% some na leitura: nada clicável dentro dele.
+        if let Some(after_comment) = rest.strip_prefix("%%") {
+            match after_comment.find("%%") {
+                Some(rel) => {
+                    i += rel + 4;
+                    continue;
+                }
+                None => break,
             }
         }
 
@@ -332,6 +492,26 @@ pub fn hidden_ranges(source: &str) -> Vec<Range<usize>> {
     }
 
     // Título (# …): somem os # e um espaço; o estilo de título continua.
+    // Definição de rodapé (`[^rótulo]: texto`): some o prefixo até os
+    // dois-pontos (e um espaço); a referência `[^rótulo]` no texto fica.
+    if source[i..].starts_with("[^") {
+        if let Some(close_rel) = source[i..].find("]:") {
+            let label = &source[i + 2..i + close_rel];
+            if !label.is_empty()
+                && label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                let mut e = i + close_rel + 2;
+                if source[e..].starts_with(' ') {
+                    e += 1;
+                }
+                hidden.push(i..e);
+                i = e;
+            }
+        }
+    }
+
     if let Some(next) = heading_prefix(source, i, &mut hidden) {
         i = next;
     }
@@ -437,6 +617,61 @@ fn scan_inline(source: &str, start: usize, end: usize, depth: u8, hidden: &mut V
             }
         }
 
+        // Comentário %%…%%: marcadores e conteúdo somem na leitura. Sem
+        // fecho na linha, o resto da linha é comentário (o bloco de várias
+        // linhas é pulado pelo prepaint via `comment_ranges` do core).
+        if let Some(after_comment) = rest.strip_prefix("%%") {
+            match after_comment.find("%%") {
+                Some(rel) if rel > 0 => {
+                    hidden.push(i..i + 2 + rel + 2);
+                    i += 2 + rel + 2;
+                    continue;
+                }
+                _ => {
+                    hidden.push(i..end);
+                    return;
+                }
+            }
+        }
+
+        // Matemática: os cifrões somem, o conteúdo fica opaco (nada dentro
+        // é limpo como prosa). Mesmas regras de abertura/fecho do core.
+        if let Some(after_pair) = rest.strip_prefix("$$") {
+            match after_pair.find("$$") {
+                Some(rel) if rel > 0 => {
+                    let close = i + 2 + rel;
+                    hidden.push(i..i + 2);
+                    hidden.push(close..close + 2);
+                    i = close + 2;
+                    continue;
+                }
+                // Delimitador de bloco em linha própria (abre ou fecha):
+                // some; o resto da linha é conteúdo matemático opaco.
+                _ => {
+                    hidden.push(i..i + 2);
+                    return;
+                }
+            }
+        } else if let Some(after_open) = rest.strip_prefix('$') {
+            let opens = after_open
+                .chars()
+                .next()
+                .map(|c| !c.is_whitespace())
+                .unwrap_or(false);
+            if opens {
+                if let Some(rel) = after_open.find('$') {
+                    let content = &after_open[..rel];
+                    if !content.is_empty() && !content.ends_with(char::is_whitespace) {
+                        let close = i + 1 + rel;
+                        hidden.push(i..i + 1);
+                        hidden.push(close..close + 1);
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
         // [[nota]] (e [[nota|rótulo]] → só o rótulo, como no reader).
         if let Some(after_brackets) = rest.strip_prefix("[[") {
             if let Some(rel) = after_brackets.find("]]") {
@@ -494,6 +729,23 @@ fn scan_inline(source: &str, start: usize, end: usize, depth: u8, hidden: &mut V
                             i = close + 3;
                             continue 'scan;
                         }
+                    }
+                }
+            }
+        }
+
+        // Strikethrough ~~…~~ e highlight ==…==: marcadores somem, o
+        // conteúdo é limpo recursivamente (como negrito/itálico).
+        for marker in ["~~", "=="] {
+            if rest.starts_with(marker) {
+                if let Some(rel) = rest[2..].find(marker) {
+                    let close = i + 2 + rel;
+                    if close > i + 2 {
+                        hidden.push(i..i + 2);
+                        scan_inline(source, i + 2, close, depth + 1, hidden);
+                        hidden.push(close..close + 2);
+                        i = close + 2;
+                        continue 'scan;
                     }
                 }
             }
@@ -838,6 +1090,47 @@ mod tests {
             CleanLine::project_table("**forte**").display,
             CleanLine::project("**forte**").display
         );
+    }
+
+    #[test]
+    fn strike_highlight_math_and_comment_markers_hide_in_read() {
+        assert_eq!(display("um ~~velho~~ aqui"), "um velho aqui");
+        assert_eq!(display("um ==novo== aqui"), "um novo aqui");
+        assert_eq!(display("rode `==não==` aqui"), "rode ==não== aqui");
+        assert_eq!(display("veja %%segredo%% aqui"), "veja  aqui");
+        assert_eq!(display("some %%inteiro"), "some ");
+        assert_eq!(display("a conta $x + 1$ vale"), "a conta x + 1 vale");
+        assert_eq!(display("bloco $$E = mc^2$$ aqui"), "bloco E = mc^2 aqui");
+    }
+
+    #[test]
+    fn footnote_definition_prefix_hides_but_reference_stays() {
+        assert_eq!(display("[^1]: a nota"), "a nota");
+        assert_eq!(display("texto[^1] aqui"), "texto[^1] aqui");
+    }
+
+    #[test]
+    fn table_padded_aligns_columns_and_unescapes_pipe() {
+        // Coluna 1 (esquerda, largura 16): "Bolo | cenoura" tem 14 chars →
+        // 2 de preenchimento; separador de 3 espaços; coluna 2 (direita,
+        // largura 3): "25" com 1 espaço antes.
+        let src = "| Bolo \\| cenoura | 25 |";
+        let clean = CleanLine::project_table_padded(
+            src,
+            &[TableAlignment::Left, TableAlignment::Right],
+            &[16, 3],
+        );
+        assert_eq!(
+            clean.display, "Bolo | cenoura      25",
+            "display: {:?}",
+            clean.display
+        );
+        // O pipe escapado cai no offset dele na fonte (mapa exato).
+        let pipe_src = src.find("\\|").unwrap() + 1;
+        assert_eq!(clean.display_to_source(5), pipe_src);
+        // Centro: preenchimento dividido dos dois lados.
+        let centered = CleanLine::project_table_padded("| x |", &[TableAlignment::Center], &[5]);
+        assert_eq!(centered.display, "  x  ");
     }
 
     #[test]

@@ -15,10 +15,11 @@ pub mod highlight;
 pub mod layout;
 pub mod read_clean;
 
+use crate::icons::Icon;
 use crate::session_ui::{
     autosave_due, recovery_decision, recovery_write_due, RecoveryDecision, TabBanners,
 };
-use crate::theme::{Theme, FONT_MONO, FONT_SANS};
+use crate::theme::{Theme, FONT_MONO, FONT_SANS, FONT_SERIF};
 use buffer::{spliced, Buffer, UndoRecord};
 use completion::CompletionPopup;
 use gpui::prelude::*;
@@ -30,8 +31,7 @@ use gpui::{
     ScrollDelta, ScrollEvent, Style, TextAlign, TextRun, UTF16Selection, Window, WrappedLine,
 };
 use layout::{visual_rows, LineIndex, WrapCache};
-use nexus_core::markdown::HighlightSpan;
-use nexus_core::markdown::MdBlock;
+use nexus_core::markdown::{callout_head, CalloutType, HighlightSpan, MdBlock, TableAlignment};
 use nexus_service::conflict::ResolutionChoice;
 use nexus_service::editor_cache::ReaderCache;
 use nexus_service::events::ServiceEvent;
@@ -283,6 +283,17 @@ struct PaintedLine {
     bg: Option<Hsla>,
     /// Filete esquerdo de 3px (citação na leitura).
     bar: Option<Hsla>,
+    /// Deslocamento horizontal da barra desde `text_x` (callout aninhado
+    /// recua a barra); −4 = filete padrão colado na coluna do texto.
+    bar_dx: f32,
+    /// Ícone da linha de título de callout (leitura), pintado à esquerda.
+    title_icon: Option<Icon>,
+    icon_color: Option<Hsla>,
+    /// Chevron de fold do título: `Some(true)` aberto, `Some(false)` fechado.
+    fold_open: Option<bool>,
+    /// O fundo abraça o conteúdo moldado (bloco matemático centrado) em
+    /// vez de nascer na coluna do texto.
+    bg_hug: bool,
     /// Linha de regra horizontal (`---`): o paint desenha o filete fino.
     rule: bool,
 }
@@ -428,6 +439,10 @@ pub struct EditorView {
     /// o editor não abre aba/diálogo/URL — só enfileira, e o
     /// `WorkspaceView` drena a cada render (`poll_service`).
     pending_read_actions: Vec<ReadClickAction>,
+    /// Fold de callout na sessão (leitura): linha do título → aberto?
+    /// Sem registro, vale o marcador do fonte (`+` aberto, `-` fechado,
+    /// sem marcador sempre aberto). Não persiste no arquivo.
+    callout_fold: std::collections::HashMap<usize, bool>,
     /// Banners de sessão (§3.5, fatia 15): classificação pura em
     /// `session_ui`; a casca pinta os da aba ativa e executa os botões
     /// chamando os métodos de sessão desta vista.
@@ -520,6 +535,7 @@ impl EditorView {
             metrics_enabled,
             body_px: FONT_SIZE_PX,
             pending_read_actions: Vec::new(),
+            callout_fold: std::collections::HashMap::new(),
             banners: TabBanners::default(),
             pending_save_text: None,
             last_change_at: None,
@@ -1978,6 +1994,17 @@ impl EditorView {
         result
     }
 
+    /// Insere um trecho no cursor substituindo a seleção (palette:
+    /// inserir tabela/callout): funil único com UM undo, cursor ao fim
+    /// do trecho inserido.
+    pub fn insert_snippet(&mut self, snippet: &str, cx: &mut Context<Self>) {
+        let range = self.buffer.selection.clone();
+        let cursor = range.start + snippet.len();
+        self.apply_replacement(range, snippet, cursor, true, None);
+        self.buffer.set_cursor(&self.text, cursor);
+        cx.notify();
+    }
+
     /// Texto vivo da aba (painel de Propriedades, fatia 12): o frontmatter
     /// é relido daqui a cada render, nunca de uma cópia do disco.
     pub fn working_text(&self) -> &str {
@@ -2228,6 +2255,19 @@ impl EditorView {
             (start, self.text[range].to_string())
         };
         let local = byte.saturating_sub(start).min(line_src.len());
+        // Título de callout com marcador de fold: o clique alterna
+        // recolher/abrir (estado só da sessão, ver `callout_fold`).
+        {
+            let lines: Vec<&str> = self.text.split('\n').collect();
+            let stack = callout_stack_for_line(&self.read_blocks, &lines, line_ix);
+            if let Some(cl) = stack.last().filter(|c| c.is_title && c.fold.is_some()) {
+                let next = !callout_is_open(&self.callout_fold, cl);
+                let start_line = cl.start_line;
+                self.callout_fold.insert(start_line, next);
+                cx.notify();
+                return;
+            }
+        }
         if read_clean::task_checkbox_at(&line_src, local).is_some() {
             // O erro de save mora no save_state da aba (barra de estado).
             let _ = self.toggle_task_line(line_ix, cx);
@@ -2235,7 +2275,7 @@ impl EditorView {
         }
         // Bloco de imagem no Read é só o alt: nada clicável nele.
         if matches!(
-            read_line_block(&self.read_blocks, line_ix),
+            read_line_block(&self.read_blocks, line_ix, &[]),
             Some(LineBlock::Image { .. })
         ) {
             return;
@@ -2455,6 +2495,10 @@ enum LineBlock {
         header: bool,
         separator: bool,
         row: usize,
+        /// Alinhamento por coluna (da linha separadora) e largura limpa
+        /// máxima de cada coluna — para a projeção preenchida da leitura.
+        alignments: Vec<TableAlignment>,
+        widths: Vec<usize>,
     },
     Image {
         alt: String,
@@ -2463,18 +2507,44 @@ enum LineBlock {
     Rule,
 }
 
-fn read_line_block(blocks: &[(usize, MdBlock)], line_ix: usize) -> Option<LineBlock> {
+fn read_line_block(
+    blocks: &[(usize, MdBlock)],
+    line_ix: usize,
+    table_aligns: &[Vec<TableAlignment>],
+) -> Option<LineBlock> {
     for (i, (start, block)) in blocks.iter().enumerate() {
         let end = blocks.get(i + 1).map(|(s, _)| *s).unwrap_or(usize::MAX);
         if line_ix < *start || line_ix >= end {
             continue;
         }
         return match block {
-            MdBlock::Table { .. } => Some(LineBlock::Table {
-                header: line_ix == *start,
-                separator: line_ix == *start + 1,
-                row: line_ix - *start,
-            }),
+            MdBlock::Table { header, rows } => {
+                let mut widths: Vec<usize> = Vec::new();
+                let mut grow = |cells: &[String]| {
+                    for (ci, cell) in cells.iter().enumerate() {
+                        let w = read_clean::CleanLine::project(cell)
+                            .display
+                            .trim()
+                            .chars()
+                            .count();
+                        if widths.len() <= ci {
+                            widths.resize(ci + 1, 0);
+                        }
+                        widths[ci] = widths[ci].max(w);
+                    }
+                };
+                grow(header);
+                for row in rows {
+                    grow(row);
+                }
+                Some(LineBlock::Table {
+                    header: line_ix == *start,
+                    separator: line_ix == *start + 1,
+                    row: line_ix - *start,
+                    alignments: table_aligns.get(i).cloned().unwrap_or_default(),
+                    widths,
+                })
+            }
             MdBlock::Image { alt, .. } => Some(LineBlock::Image { alt: alt.clone() }),
             MdBlock::Rule => Some(LineBlock::Rule),
             _ => None,
@@ -2499,6 +2569,219 @@ fn read_kind_for_line(blocks: &[(usize, MdBlock)], line_ix: usize) -> Option<Rea
                 _ => None,
             };
         }
+    }
+    None
+}
+
+/// Linha de um callout na leitura: tipo/nível resolvidos (aninhado incluso)
+/// para pintar barra, fundo, ícone e título por tipo.
+#[derive(Clone, Debug, PartialEq)]
+struct CalloutLine {
+    ty: CalloutType,
+    depth: usize,
+    is_title: bool,
+    /// Rótulo exibido: título do autor ou o tipo capitalizado (padrão Obsidian).
+    title: String,
+    fold: Option<bool>,
+    start_line: usize,
+}
+
+fn callout_display_title(ty: CalloutType, custom: &Option<String>) -> String {
+    if let Some(t) = custom {
+        return t.clone();
+    }
+    let canonical = ty.canonical();
+    let mut chars = canonical.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Ícone SVG por tipo de callout (sem emoji, tokens do tema tingem).
+fn callout_icon(ty: CalloutType) -> Icon {
+    match ty {
+        CalloutType::Note => Icon::Pencil,
+        CalloutType::Info => Icon::Info,
+        CalloutType::Tip => Icon::Lightbulb,
+        CalloutType::Success => Icon::Check,
+        CalloutType::Warning => Icon::Warning,
+        CalloutType::Danger => Icon::OctagonAlert,
+        CalloutType::Question => Icon::HelpCircle,
+        CalloutType::Example => Icon::ListTree,
+        CalloutType::Quote => Icon::QuoteMark,
+        CalloutType::Abstract => Icon::FileText,
+        CalloutType::Todo => Icon::ListChecks,
+        CalloutType::Bug => Icon::Bug,
+        CalloutType::Failure => Icon::OctagonX,
+    }
+}
+
+/// Cor da barra/título e fundo translúcido do tipo, dos tokens do tema
+/// (nenhuma cor nova de callout é inventada: reusam-se positive/warning/
+/// danger/info/accent_text/muted do tema).
+fn callout_colors(theme: &Theme, ty: CalloutType) -> (Hsla, Hsla) {
+    let base = match ty {
+        CalloutType::Note | CalloutType::Abstract => theme.info,
+        CalloutType::Info => theme.accent_text,
+        CalloutType::Tip | CalloutType::Success => theme.positive,
+        CalloutType::Warning | CalloutType::Question => theme.warning,
+        CalloutType::Danger | CalloutType::Bug | CalloutType::Failure => theme.danger,
+        CalloutType::Example | CalloutType::Todo => theme.accent,
+        CalloutType::Quote => theme.muted,
+    };
+    let mut bg = base;
+    bg.a *= 0.12;
+    (base, bg)
+}
+
+/// Profundidade de citação de uma linha-fonte (`>` + espaço opcional).
+fn quote_depth_of(line: &str) -> usize {
+    let mut depth = 0usize;
+    let mut rest = line.trim_start();
+    while let Some(r) = rest.strip_prefix('>') {
+        depth += 1;
+        rest = r.strip_prefix(' ').unwrap_or(r);
+    }
+    depth
+}
+
+/// Pilha de callouts (externo → interno) que contêm a linha: o primeiro é
+/// o bloco `MdBlock::Callout` do core; internos são detectados relendo as
+/// linhas-fonte com `callout_head` do core (sem parser paralelo novo).
+fn callout_stack_for_line(
+    blocks: &[(usize, MdBlock)],
+    lines: &[&str],
+    line_ix: usize,
+) -> Vec<CalloutLine> {
+    for (i, (start, block)) in blocks.iter().enumerate() {
+        let (ty, title, fold) = match block {
+            MdBlock::Callout {
+                ty, title, fold, ..
+            } => (*ty, title.clone(), *fold),
+            _ => continue,
+        };
+        let end = blocks.get(i + 1).map(|(s, _)| *s).unwrap_or(lines.len());
+        if line_ix < *start || line_ix >= end {
+            continue;
+        }
+        let outer_depth = lines
+            .get(*start)
+            .and_then(|l| callout_head(l))
+            .map(|h| h.depth)
+            .unwrap_or(1);
+        let mut stack = vec![CalloutLine {
+            ty,
+            depth: outer_depth,
+            is_title: line_ix == *start,
+            title: callout_display_title(ty, &title),
+            fold,
+            start_line: *start,
+        }];
+        if line_ix == *start {
+            return stack;
+        }
+        for (off, src) in lines[(*start + 1)..=line_ix].iter().enumerate() {
+            let ln = *start + 1 + off;
+            let src = *src;
+            if let Some(head) = callout_head(src) {
+                if head.depth > stack.last().expect("pilha").depth {
+                    let is_title = ln == line_ix;
+                    stack.push(CalloutLine {
+                        ty: head.ty,
+                        depth: head.depth,
+                        is_title,
+                        title: callout_display_title(head.ty, &head.title),
+                        fold: head.fold,
+                        start_line: ln,
+                    });
+                    if is_title {
+                        return stack;
+                    }
+                    continue;
+                }
+            }
+            let d = quote_depth_of(src);
+            while stack.len() > 1 && d < stack.last().expect("pilha").depth {
+                stack.pop();
+            }
+            if ln == line_ix {
+                if let Some(top) = stack.last_mut() {
+                    top.is_title = false;
+                }
+                return stack;
+            }
+        }
+        return stack;
+    }
+    Vec::new()
+}
+
+fn callout_is_open(overrides: &std::collections::HashMap<usize, bool>, line: &CalloutLine) -> bool {
+    overrides
+        .get(&line.start_line)
+        .copied()
+        .unwrap_or(line.fold.unwrap_or(true))
+}
+
+/// A linha é corpo de algum callout recolhido da pilha (título nunca é)? O
+/// prepaint pula essas linhas na leitura (fold de sessão).
+fn line_in_collapsed_callout(
+    stack: &[CalloutLine],
+    overrides: &std::collections::HashMap<usize, bool>,
+) -> bool {
+    stack
+        .iter()
+        .any(|cl| !cl.is_title && !callout_is_open(overrides, cl))
+}
+
+/// Papel de uma linha dentro de bloco matemático/mermaid na leitura.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MathMermaidLine {
+    /// Linha de `$$` (abre/fecha por linha própria).
+    MathDelim,
+    MathBody,
+    /// Abertura ```mermaid: vira o rótulo "Mermaid" (sem motor gráfico).
+    MermaidHeader,
+    MermaidBody,
+    /// Fecho ```mermaid.
+    MermaidDelim,
+}
+
+fn math_mermaid_for_line(
+    blocks: &[(usize, MdBlock)],
+    lines: &[&str],
+    line_ix: usize,
+) -> Option<MathMermaidLine> {
+    for (i, (start, block)) in blocks.iter().enumerate() {
+        let end = blocks.get(i + 1).map(|(s, _)| *s).unwrap_or(lines.len());
+        if line_ix < *start || line_ix >= end {
+            continue;
+        }
+        return match block {
+            MdBlock::Math { .. } => {
+                let opener = lines.get(*start).copied().unwrap_or("").trim_start();
+                let has_delim_lines =
+                    opener.starts_with("```") || (opener.starts_with("$$") && end - *start > 1);
+                if has_delim_lines && (line_ix == *start || line_ix == end - 1) {
+                    Some(MathMermaidLine::MathDelim)
+                } else {
+                    // Corpo — ou $$…$$ numa linha só, cuja limpeza esconde
+                    // os cifrões.
+                    Some(MathMermaidLine::MathBody)
+                }
+            }
+            MdBlock::Mermaid { .. } => {
+                if line_ix == *start {
+                    Some(MathMermaidLine::MermaidHeader)
+                } else if line_ix == end - 1 {
+                    Some(MathMermaidLine::MermaidDelim)
+                } else {
+                    Some(MathMermaidLine::MermaidBody)
+                }
+            }
+            _ => None,
+        };
     }
     None
 }
@@ -2622,6 +2905,19 @@ impl Element for EditorElement {
             state.scroll_sub_px = 0.0;
         }
         let ts = window.text_system().clone();
+        // Linhas-fonte e comentários do texto todo (leitura): callout/math/
+        // mermaid/comentário se resolvem por linha a partir daqui.
+        let source_lines: Vec<&str> = view.text.split('\n').collect();
+        let all_comment_ranges: Vec<Range<usize>> = if view.read_mode {
+            nexus_core::markdown::comment_ranges(&view.text)
+        } else {
+            Vec::new()
+        };
+        let table_aligns: Vec<Vec<TableAlignment>> = if view.read_mode {
+            nexus_core::markdown::table_alignments(&view.text, &view.read_blocks)
+        } else {
+            Vec::new()
+        };
         let mut painted_lines: Vec<PaintedLine> = Vec::new();
         let mut y = -state.scroll_sub_px;
         let mut line_ix = state.scroll_line;
@@ -2643,7 +2939,7 @@ impl Element for EditorElement {
             // sustentados pela linha lógica (sem shaping por bloco novo):
             // pipes some e a separação vira linha vazia; imagem vira o alt.
             let line_block = if view.read_mode {
-                read_line_block(&view.read_blocks, line_ix)
+                read_line_block(&view.read_blocks, line_ix, &table_aligns)
             } else {
                 None
             };
@@ -2653,41 +2949,121 @@ impl Element for EditorElement {
             } else {
                 None
             };
+            let callout_stack: Vec<CalloutLine> = if view.read_mode {
+                callout_stack_for_line(&view.read_blocks, &source_lines, line_ix)
+            } else {
+                Vec::new()
+            };
+            let callout_line = callout_stack.last().cloned();
+            let mm_line = if view.read_mode {
+                math_mermaid_for_line(&view.read_blocks, &source_lines, line_ix)
+            } else {
+                None
+            };
+            // Fold de callout (sessão) e linha inteira dentro de comentário
+            // de bloco: some da leitura (altura zero, sem moldar).
+            if view.read_mode {
+                let content_start =
+                    range.start + (source_slice.len() - source_slice.trim_start().len());
+                let fully_commented = shaped_len > 0
+                    && all_comment_ranges
+                        .iter()
+                        .any(|r| r.start <= content_start && shaped_end <= r.end);
+                if line_in_collapsed_callout(&callout_stack, &view.callout_fold) || fully_commented
+                {
+                    line_ix += 1;
+                    continue;
+                }
+            }
             let clean: Option<Arc<read_clean::CleanLine>> = if view.read_mode {
-                match &line_block {
-                    Some(LineBlock::Image { alt }) => {
-                        display_owned = Some(read_clean::image_block_display(alt));
-                        None
-                    }
-                    Some(LineBlock::Rule) => {
-                        // O filete é desenhado no paint; aqui um espaço.
-                        display_owned = Some(" ".to_string());
-                        None
-                    }
-                    Some(LineBlock::Table {
-                        separator: true, ..
-                    }) => {
-                        display_owned = Some(" ".to_string());
-                        None
-                    }
-                    Some(LineBlock::Table { .. }) => {
-                        let projected = read_clean::CleanLine::project_table(source_slice);
-                        if projected.display.is_empty() {
+                // Título de callout / delimitadores math-mermaid / rótulo
+                // mermaid: linha substituída no shaping (mermaid não tem
+                // motor gráfico no stack — bloco bonito com o código, sem
+                // diagrama fingido).
+                if matches!(
+                    mm_line,
+                    Some(MathMermaidLine::MathDelim | MathMermaidLine::MermaidDelim)
+                ) {
+                    display_owned = Some(" ".to_string());
+                    None
+                } else if matches!(mm_line, Some(MathMermaidLine::MermaidHeader)) {
+                    display_owned = Some("Mermaid".to_string());
+                    None
+                } else if let Some(cl) = callout_line.as_ref().filter(|c| c.is_title) {
+                    display_owned = Some(cl.title.clone());
+                    None
+                } else if matches!(mm_line, Some(MathMermaidLine::MermaidBody)) {
+                    None
+                } else {
+                    match &line_block {
+                        Some(LineBlock::Image { alt }) => {
+                            display_owned = Some(read_clean::image_block_display(alt));
                             None
-                        } else {
-                            Some(Arc::new(projected))
                         }
-                    }
-                    None => {
-                        if matches!(read_kind, Some(ReadKind::Code | ReadKind::Frontmatter)) {
+                        Some(LineBlock::Rule) => {
+                            // O filete é desenhado no paint; aqui um espaço.
+                            display_owned = Some(" ".to_string());
                             None
-                        } else {
-                            let projected = read_clean::CleanLine::project(source_slice);
-                            if projected.hidden_ranges().is_empty() || projected.display.is_empty()
-                            {
+                        }
+                        Some(LineBlock::Table {
+                            separator: true, ..
+                        }) => {
+                            display_owned = Some(" ".to_string());
+                            None
+                        }
+                        Some(LineBlock::Table {
+                            alignments, widths, ..
+                        }) => {
+                            let projected = read_clean::CleanLine::project_table_padded(
+                                source_slice,
+                                alignments,
+                                widths,
+                            );
+                            if projected.display.is_empty() {
                                 None
                             } else {
                                 Some(Arc::new(projected))
+                            }
+                        }
+                        None => {
+                            if matches!(read_kind, Some(ReadKind::Code | ReadKind::Frontmatter)) {
+                                None
+                            } else {
+                                // Parte da linha dentro de comentário de bloco
+                                // (início/fim) some junto via ranges do core.
+                                let content_start = range.start
+                                    + (source_slice.len() - source_slice.trim_start().len());
+                                let extra: Vec<Range<usize>> = all_comment_ranges
+                                    .iter()
+                                    .filter_map(|r| {
+                                        let s = r.start.max(content_start);
+                                        let e = r.end.min(shaped_end);
+                                        if s < e {
+                                            Some((s - range.start)..(e - range.start))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect();
+                                let projected = if extra.is_empty() {
+                                    read_clean::CleanLine::project(source_slice)
+                                } else {
+                                    read_clean::CleanLine::project_with(source_slice, &extra)
+                                };
+                                if projected.display.is_empty()
+                                    && !projected.hidden_ranges().is_empty()
+                                {
+                                    // Linha só de marcadores (ex.: `>` vazio da
+                                    // citação): um espaço, nunca a fonte crua.
+                                    display_owned = Some(" ".to_string());
+                                    None
+                                } else if projected.hidden_ranges().is_empty()
+                                    || projected.display.is_empty()
+                                {
+                                    None
+                                } else {
+                                    Some(Arc::new(projected))
+                                }
                             }
                         }
                     }
@@ -2750,6 +3126,44 @@ impl Element for EditorElement {
                     run.font.weight = FontWeight::BOLD;
                 }
             }
+            if view.read_mode {
+                // Título de callout na cor do tipo (semibold); corpo segue
+                // com os estilos inline da fonte. Math em serifada com
+                // fundo; mermaid como código destacado com rótulo.
+                if let Some(cl) = callout_line.as_ref().filter(|c| c.is_title) {
+                    let (tc, _) = callout_colors(&view.theme, cl.ty);
+                    for run in runs.iter_mut() {
+                        run.color = tc;
+                        run.font.weight = FontWeight::SEMIBOLD;
+                    }
+                }
+                match mm_line {
+                    Some(MathMermaidLine::MathBody) => {
+                        for run in runs.iter_mut() {
+                            run.font.family = FONT_SERIF.into();
+                            if run.background_color.is_none() {
+                                run.background_color = Some(view.theme.code_bg);
+                            }
+                        }
+                    }
+                    Some(MathMermaidLine::MermaidHeader) => {
+                        for run in runs.iter_mut() {
+                            run.font.weight = FontWeight::SEMIBOLD;
+                            run.color = view.theme.accent_text;
+                            run.background_color = Some(view.theme.accent_soft);
+                        }
+                    }
+                    Some(MathMermaidLine::MermaidBody) => {
+                        for run in runs.iter_mut() {
+                            run.font.family = FONT_MONO.into();
+                            if run.background_color.is_none() {
+                                run.background_color = Some(view.theme.code_bg);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let display_slice: &str = match (&clean, &display_owned) {
                 (Some(c), _) => c.display.as_str(),
                 (None, Some(s)) => s.as_str(),
@@ -2759,7 +3173,20 @@ impl Element for EditorElement {
             // altura próprias do título, ritmo 1.6 no corpo, fundos de
             // bloco e filete de citação. No modo Edição tudo continua
             // exatamente como antes (fonte/altura uniformes, sem fundo).
-            let (font_px, line_h, gap_before, indent_x, bg, bar, rule) = if view.read_mode {
+            let (
+                font_px,
+                line_h,
+                gap_before,
+                indent_x,
+                bg,
+                bar,
+                bar_dx,
+                title_icon,
+                icon_color,
+                fold_open,
+                bg_hug,
+                rule,
+            ) = if view.read_mode {
                 let (font_px, line_h, gap_before) = match read_kind {
                     Some(ReadKind::Heading(level)) => {
                         let (f, l, g) = read_heading_metrics(view.body_px, level);
@@ -2767,42 +3194,101 @@ impl Element for EditorElement {
                     }
                     _ => (view.body_px, read_body_line_px(view.body_px), 0.0),
                 };
-                let indent_x = if matches!(read_kind, Some(ReadKind::Quote)) {
+                let indent_x = if let Some(cl) = &callout_line {
+                    QUOTE_INDENT_PX * cl.depth as f32 + if cl.is_title { 12.0 } else { 0.0 }
+                } else if matches!(read_kind, Some(ReadKind::Quote)) {
                     QUOTE_INDENT_PX
                 } else {
                     0.0
                 };
-                let (bg, bar, rule) = match read_kind {
-                    Some(ReadKind::Code) => (Some(view.theme.code_bg), None, false),
-                    Some(ReadKind::Quote) => {
-                        (Some(view.theme.quote_bg), Some(view.theme.accent), false)
-                    }
-                    Some(ReadKind::Heading(_)) | Some(ReadKind::Frontmatter) | None => {
-                        match &line_block {
-                            Some(LineBlock::Table { header: true, .. }) => {
-                                (Some(view.theme.accent_soft), None, false)
+                let (bg, bar, rule) = if let Some(cl) = &callout_line {
+                    let (bar_color, tint) = callout_colors(&view.theme, cl.ty);
+                    (Some(tint), Some(bar_color), false)
+                } else if matches!(
+                    mm_line,
+                    Some(MathMermaidLine::MathBody | MathMermaidLine::MathDelim)
+                ) {
+                    (Some(view.theme.code_bg), None, false)
+                } else if matches!(mm_line, Some(MathMermaidLine::MermaidHeader)) {
+                    (Some(view.theme.accent_soft), None, false)
+                } else if matches!(
+                    mm_line,
+                    Some(MathMermaidLine::MermaidBody | MathMermaidLine::MermaidDelim)
+                ) {
+                    (Some(view.theme.code_bg), None, false)
+                } else {
+                    match read_kind {
+                        Some(ReadKind::Code) => (Some(view.theme.code_bg), None, false),
+                        Some(ReadKind::Quote) => {
+                            (Some(view.theme.quote_bg), Some(view.theme.accent), false)
+                        }
+                        Some(ReadKind::Heading(_)) | Some(ReadKind::Frontmatter) | None => {
+                            match &line_block {
+                                Some(LineBlock::Table { header: true, .. }) => {
+                                    (Some(view.theme.accent_soft), None, false)
+                                }
+                                Some(LineBlock::Table {
+                                    row,
+                                    separator: false,
+                                    ..
+                                }) if *row >= 3
+                                    && row % 2 == 1
+                                    && !source_slice.trim().is_empty() =>
+                                {
+                                    (Some(view.theme.panel), None, false)
+                                }
+                                Some(LineBlock::Rule) => (None, None, true),
+                                _ => (None, None, false),
                             }
-                            Some(LineBlock::Table {
-                                row,
-                                separator: false,
-                                ..
-                            }) if *row >= 3 && row % 2 == 1 && !source_slice.trim().is_empty() => {
-                                (Some(view.theme.panel), None, false)
-                            }
-                            Some(LineBlock::Rule) => (None, None, true),
-                            _ => (None, None, false),
                         }
                     }
                 };
-                (font_px, line_h, gap_before, indent_x, bg, bar, rule)
+                let bar_dx = callout_line
+                    .as_ref()
+                    .map(|cl| QUOTE_INDENT_PX * (cl.depth as f32 - 1.0) - 4.0)
+                    .unwrap_or(-4.0);
+                let title_icon = callout_line
+                    .as_ref()
+                    .filter(|c| c.is_title)
+                    .map(|cl| callout_icon(cl.ty));
+                let icon_color = if title_icon.is_some() { bar } else { None };
+                let fold_open = callout_line
+                    .as_ref()
+                    .filter(|c| c.is_title && c.fold.is_some())
+                    .map(|cl| callout_is_open(&view.callout_fold, cl));
+                let bg_hug = matches!(
+                    mm_line,
+                    Some(MathMermaidLine::MathBody | MathMermaidLine::MathDelim)
+                );
+                (
+                    font_px, line_h, gap_before, indent_x, bg, bar, bar_dx, title_icon, icon_color,
+                    fold_open, bg_hug, rule,
+                )
             } else {
+                // Edição: citação ganha a mesma barra/recuo da leitura
+                // (o mapeamento de clique usa o indent_x da linha).
+                let qdepth = quote_depth_of(source_slice);
+                let (indent_x, bg, bar) = if qdepth > 0 {
+                    (
+                        QUOTE_INDENT_PX * qdepth as f32,
+                        Some(view.theme.quote_bg),
+                        Some(view.theme.accent),
+                    )
+                } else {
+                    (0.0, None, None)
+                };
                 (
                     view.body_px,
                     view.body_line_px(),
                     0.0,
-                    0.0,
+                    indent_x,
+                    bg,
+                    bar,
+                    -4.0,
                     None,
                     None,
+                    None,
+                    false,
                     false,
                 )
             };
@@ -2825,6 +3311,17 @@ impl Element for EditorElement {
                 break;
             };
             let rows_h = visual_rows(&wrapped) as f32 * line_h;
+            // Bloco matemático centrado: o recuo nasce da largura moldada
+            // e o fundo abraça só o conteúdo (bg_hug no paint).
+            let (indent_x, width_px) = if matches!(
+                mm_line,
+                Some(MathMermaidLine::MathBody | MathMermaidLine::MathDelim)
+            ) {
+                let w = f32::from(wrapped.width());
+                (((avail_w - w) / 2.0).max(0.0), w)
+            } else {
+                (indent_x, avail_w)
+            };
             painted_lines.push(PaintedLine {
                 line_ix,
                 start_byte: range.start,
@@ -2834,9 +3331,14 @@ impl Element for EditorElement {
                 clean: clean.clone(),
                 height_px: line_h,
                 indent_x,
-                width_px: avail_w,
+                width_px,
                 bg,
                 bar,
+                bar_dx,
+                title_icon,
+                icon_color,
+                fold_open,
+                bg_hug,
                 rule,
             });
             y += rows_h;
@@ -3049,19 +3551,65 @@ impl Element for EditorElement {
             // então o bloco é um quad por linha lógica, sob o texto.
             if let Some(bg) = line.bg {
                 let pad = if line.bar.is_some() { 4.0 } else { 6.0 };
-                let bx = origin.x - px(line.indent_x + pad);
+                let bx = if line.bg_hug {
+                    origin.x - px(pad)
+                } else {
+                    origin.x - px(line.indent_x + pad)
+                };
+                let bw = if line.bg_hug {
+                    px(line.width_px + 2.0 * pad)
+                } else {
+                    px(line.indent_x + line.width_px + 2.0 * pad)
+                };
                 window.paint_quad(fill(
-                    Bounds::new(
-                        point(bx, origin.y),
-                        size(px(line.indent_x + line.width_px + 2.0 * pad), block_h),
-                    ),
+                    Bounds::new(point(bx, origin.y), size(bw, block_h)),
                     bg,
                 ));
+                let bar_x = bounds.left() + px(prepaint.text_x + line.bar_dx);
                 if let Some(bar) = line.bar {
                     window.paint_quad(fill(
-                        Bounds::new(point(bx, origin.y), size(px(3.0), block_h)),
+                        Bounds::new(point(bar_x, origin.y), size(px(3.0), block_h)),
                         bar,
                     ));
+                }
+                // Ícone do tipo (título de callout) e chevron de fold (SVG
+                // do sistema, tingido na cor do tipo).
+                if let Some(icon) = line.title_icon {
+                    if let Some(color) = line.icon_color.or(line.bar) {
+                        let ib = Bounds::new(
+                            point(bar_x + px(8.0), origin.y + (block_h - px(14.0)) / 2.0),
+                            size(px(14.0), px(14.0)),
+                        );
+                        let _ = window.paint_svg(
+                            ib,
+                            gpui::SharedString::from(format!("callout-{icon:?}")),
+                            Some(icon.svg_data().as_bytes()),
+                            gpui::TransformationMatrix::unit(),
+                            color,
+                            cx,
+                        );
+                    }
+                }
+                if let Some(open) = line.fold_open {
+                    let icon = if open {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    };
+                    let color = line.icon_color.or(line.bar).unwrap_or(rule_color);
+                    let right = origin.x + px(line.width_px) + px(2.0);
+                    let ib = Bounds::new(
+                        point(right - px(18.0), origin.y + (block_h - px(14.0)) / 2.0),
+                        size(px(14.0), px(14.0)),
+                    );
+                    let _ = window.paint_svg(
+                        ib,
+                        gpui::SharedString::from(format!("callout-fold-{icon:?}")),
+                        Some(icon.svg_data().as_bytes()),
+                        gpui::TransformationMatrix::unit(),
+                        color,
+                        cx,
+                    );
                 }
             }
             if line.rule {
@@ -3784,8 +4332,8 @@ mod tests {
             (3, MdBlock::Rule),
             (4, MdBlock::Paragraph(vec!["depois".into()])),
         ];
-        assert_eq!(read_line_block(&blocks, 3), Some(LineBlock::Rule));
-        assert_eq!(read_line_block(&blocks, 4), None);
+        assert_eq!(read_line_block(&blocks, 3, &[]), Some(LineBlock::Rule));
+        assert_eq!(read_line_block(&blocks, 4, &[]), None);
     }
 
     #[test]
@@ -3822,42 +4370,49 @@ mod tests {
                 MdBlock::Image {
                     alt: "foto".into(),
                     target: "img/1.png".into(),
+                    width: None,
                 },
             ),
             (6, MdBlock::Paragraph(vec!["depois".into()])),
         ];
-        assert_eq!(read_line_block(&blocks, 0), None);
+        assert_eq!(read_line_block(&blocks, 0, &[]), None);
         assert_eq!(
-            read_line_block(&blocks, 2),
+            read_line_block(&blocks, 2, &[]),
             Some(LineBlock::Table {
                 header: true,
                 separator: false,
-                row: 0
+                row: 0,
+                alignments: Vec::new(),
+                widths: vec![1, 1],
             })
         );
         assert_eq!(
-            read_line_block(&blocks, 3),
+            read_line_block(&blocks, 3, &[]),
             Some(LineBlock::Table {
                 header: false,
                 separator: true,
-                row: 1
+                row: 1,
+                alignments: Vec::new(),
+                widths: vec![1, 1],
             })
         );
         assert_eq!(
-            read_line_block(&blocks, 4),
+            read_line_block(&blocks, 4, &[]),
             Some(LineBlock::Table {
                 header: false,
                 separator: false,
-                row: 2
+                row: 2,
+                alignments: Vec::new(),
+                widths: vec![1, 1],
             }),
             "linha da única linha de dados"
         );
         assert_eq!(
-            read_line_block(&blocks, 5),
+            read_line_block(&blocks, 5, &[]),
             Some(LineBlock::Image { alt: "foto".into() })
         );
-        assert_eq!(read_line_block(&blocks, 6), None);
-        assert_eq!(read_line_block(&blocks, 99), None);
+        assert_eq!(read_line_block(&blocks, 6, &[]), None);
+        assert_eq!(read_line_block(&blocks, 99, &[]), None);
     }
 
     #[test]
